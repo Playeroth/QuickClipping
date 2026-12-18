@@ -327,18 +327,18 @@ impl CaptureEngine {
                 }));
             }
 
-            // Audio session watcher thread: polls Windows Volume Mixer every 1s to auto-bind new apps
+            // Audio session watcher thread: polls Windows Volume Mixer every 3s to auto-bind new apps
             {
                 let sf = Arc::clone(&stop_flag);
                 let slots = self.app_slots.clone();
                 let pref_exe = settings.isolated_app_exe.clone();
                 threads.push(std::thread::spawn(move || {
                     while !sf.load(Ordering::Relaxed) {
-                        for _ in 0..10 {
+                        for _ in 0..12 {
                             if sf.load(Ordering::Relaxed) {
                                 return;
                             }
-                            std::thread::sleep(Duration::from_millis(100));
+                            std::thread::sleep(Duration::from_millis(250));
                         }
                         let (procs, discovered) =
                             discover_audio_apps_with_preferred(pref_exe.as_deref());
@@ -776,6 +776,7 @@ impl std::io::Write for OverlappedPipeWriter {
 pub(crate) fn create_and_connect_named_pipe(
     pipe_name: &str,
     stop_flag: &Arc<AtomicBool>,
+    out_buffer_bytes: u32,
 ) -> std::io::Result<OverlappedPipeWriter> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
@@ -795,8 +796,8 @@ pub(crate) fn create_and_connect_named_pipe(
             PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             1,
-            2 * 1024 * 1024,
-            2 * 1024 * 1024,
+            out_buffer_bytes,
+            0,
             0,
             None,
         );
@@ -884,7 +885,7 @@ mod tests {
             sf_trigger.store(true, Ordering::Relaxed);
         });
         let start = Instant::now();
-        let res = create_and_connect_named_pipe(&cancel_pipe, &sf);
+        let res = create_and_connect_named_pipe(&cancel_pipe, &sf, 64 * 1024);
         t.join().unwrap();
         assert!(res.is_err());
         assert!(start.elapsed() < Duration::from_secs(2));
@@ -896,7 +897,7 @@ mod tests {
         let sf2_srv = Arc::clone(&sf2);
 
         let server = std::thread::spawn(move || {
-            let mut writer = create_and_connect_named_pipe(&rw_pipe, &sf2_srv).unwrap();
+            let mut writer = create_and_connect_named_pipe(&rw_pipe, &sf2_srv, 64 * 1024).unwrap();
             writer.write_all(b"QuickClipping-NV12-Payload").unwrap();
         });
 

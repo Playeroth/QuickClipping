@@ -16,7 +16,9 @@ pub fn run_video_pipe_writer(
 ) {
     use std::io::Write;
 
-    let Ok(mut pipe) = super::create_and_connect_named_pipe(&pipe_name, &stop_flag) else {
+    let Ok(mut pipe) =
+        super::create_and_connect_named_pipe(&pipe_name, &stop_flag, 4 * 1024 * 1024)
+    else {
         return;
     };
 
@@ -218,7 +220,7 @@ impl D3d11DuplicationCapturer {
             let mut resource = None;
             match self
                 .duplication
-                .AcquireNextFrame(5, &mut frame_info, &mut resource)
+                .AcquireNextFrame(1, &mut frame_info, &mut resource)
             {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -228,6 +230,12 @@ impl D3d11DuplicationCapturer {
                     return Err(DuplicationError::AccessLost);
                 }
                 Err(_) => return Err(DuplicationError::AccessLost),
+            }
+
+            // Skip GPU Blt + 3.1 MB CPU copy on cursor-only / zero-pixel-change DXGI notifications
+            if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
+                let _ = self.duplication.ReleaseFrame();
+                return Err(DuplicationError::Timeout);
             }
 
             let Some(res) = resource else {
@@ -294,16 +302,22 @@ impl D3d11DuplicationCapturer {
                         let src = mapped.pData as *const u8;
 
                         // Copy Y plane (h rows) + interleaved UV plane (h/2 rows)
-                        for row in 0..h {
-                            let s = std::slice::from_raw_parts(src.add(row * pitch), w);
-                            out_nv12[row * w..(row + 1) * w].copy_from_slice(s);
-                        }
-                        let y_bytes = w * h;
-                        let uv_src = src.add(h * pitch);
-                        for row in 0..(h / 2) {
-                            let s = std::slice::from_raw_parts(uv_src.add(row * pitch), w);
-                            out_nv12[y_bytes + row * w..y_bytes + (row + 1) * w]
-                                .copy_from_slice(s);
+                        let total_nv12 = w * h * 3 / 2;
+                        if pitch == w {
+                            let s = std::slice::from_raw_parts(src, total_nv12);
+                            out_nv12[..total_nv12].copy_from_slice(s);
+                        } else {
+                            for row in 0..h {
+                                let s = std::slice::from_raw_parts(src.add(row * pitch), w);
+                                out_nv12[row * w..(row + 1) * w].copy_from_slice(s);
+                            }
+                            let y_bytes = w * h;
+                            let uv_src = src.add(h * pitch);
+                            for row in 0..(h / 2) {
+                                let s = std::slice::from_raw_parts(uv_src.add(row * pitch), w);
+                                out_nv12[y_bytes + row * w..y_bytes + (row + 1) * w]
+                                    .copy_from_slice(s);
+                            }
                         }
                         self.context.Unmap(&self.nv12_staging_tex, 0);
                     }

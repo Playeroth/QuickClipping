@@ -6,13 +6,15 @@ use std::time::{Duration, Instant};
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
-/// 10 ms at 48 kHz stereo = 480 frames = 960 i16 samples = 1920 bytes
-pub const CHUNK_FRAMES: usize = 480;
+/// 40 ms at 48 kHz stereo = 1920 frames = 3840 i16 samples = 7680 bytes (4x fewer wakeups/syscalls than 10ms)
+pub const CHUNK_MS: u64 = 40;
+pub const CHUNK_FRAMES: usize = (AUDIO_SAMPLE_RATE as usize * CHUNK_MS as usize) / 1000;
 pub const CHUNK_SAMPLES: usize = CHUNK_FRAMES * (AUDIO_CHANNELS as usize);
 pub const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
+static SILENCE_CHUNK: [u8; CHUNK_BYTES] = [0u8; CHUNK_BYTES];
 /// Maximum simultaneous auto-isolated per-app audio tracks (+1 dedicated Microphone track).
 pub const MAX_APP_AUDIO_SLOTS: usize = 8;
-/// PCM peak magnitude above which a 10ms chunk is considered non-silent (~ -60 dBFS).
+/// PCM peak magnitude above which a chunk is considered non-silent (~ -60 dBFS).
 pub const AUDIBLE_PEAK_THRESHOLD: u16 = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -626,12 +628,12 @@ pub fn run_wasapi_pipe_writer(
 
     let _com = ComGuard::init_mta();
 
-    let Ok(mut pipe) = super::create_and_connect_named_pipe(&pipe_name, &stop_flag) else {
+    let Ok(mut pipe) = super::create_and_connect_named_pipe(&pipe_name, &stop_flag, 64 * 1024) else {
         return;
     };
 
-    let silence = [0u8; CHUNK_BYTES];
-    let mut pcm_queue: VecDeque<i16> = VecDeque::with_capacity(CHUNK_SAMPLES * 8);
+    let mut out_bytes = [0u8; CHUNK_BYTES];
+    let mut pcm_queue: VecDeque<i16> = VecDeque::with_capacity(CHUNK_SAMPLES * 4);
     let mut active_pid = slot.pid.load(Ordering::Relaxed);
     let mut client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
     let mut last_retry = Instant::now();
@@ -672,16 +674,15 @@ pub fn run_wasapi_pipe_writer(
             }
         }
 
-        // Pace strictly to 10ms intervals from shared QPC clock so A/V never drifts
-        let target_time = start_instant + Duration::from_millis((chunk_index + 1) * 10);
+        // Pace strictly to CHUNK_MS intervals from shared QPC clock so A/V never drifts
+        let target_time = start_instant + Duration::from_millis((chunk_index + 1) * CHUNK_MS);
         let now = Instant::now();
         if target_time > now {
-            std::thread::sleep((target_time - now).min(Duration::from_millis(10)));
+            std::thread::sleep((target_time - now).min(Duration::from_millis(CHUNK_MS)));
         }
 
-        let mut out_bytes = silence;
-        let mut peak: u16 = 0;
-        if pcm_queue.len() >= CHUNK_SAMPLES {
+        let payload: &[u8] = if pcm_queue.len() >= CHUNK_SAMPLES {
+            let mut peak: u16 = 0;
             for i in 0..CHUNK_SAMPLES {
                 let s = pcm_queue.pop_front().unwrap_or(0);
                 let mag = s.unsigned_abs();
@@ -692,19 +693,22 @@ pub fn run_wasapi_pipe_writer(
                 out_bytes[i * 2] = b[0];
                 out_bytes[i * 2 + 1] = b[1];
             }
-        }
-        if peak > AUDIBLE_PEAK_THRESHOLD {
-            let elapsed_ms = (start_instant.elapsed().as_millis() as u64).max(1);
-            slot.last_active_ms.store(elapsed_ms, Ordering::Relaxed);
-            slot.active_in_manual.store(true, Ordering::Relaxed);
-        }
-        // Prevent unbounded latency buildup if producer slightly outpaces 48kHz
-        if pcm_queue.len() > CHUNK_SAMPLES * 10 {
-            let drop_n = pcm_queue.len() - CHUNK_SAMPLES * 4;
-            pcm_queue.drain(..drop_n);
-        }
+            if peak > AUDIBLE_PEAK_THRESHOLD {
+                let elapsed_ms = (start_instant.elapsed().as_millis() as u64).max(1);
+                slot.last_active_ms.store(elapsed_ms, Ordering::Relaxed);
+                slot.active_in_manual.store(true, Ordering::Relaxed);
+            }
+            // Prevent unbounded latency buildup if producer slightly outpaces 48kHz
+            if pcm_queue.len() > CHUNK_SAMPLES * 4 {
+                let drop_n = pcm_queue.len() - CHUNK_SAMPLES * 2;
+                pcm_queue.drain(..drop_n);
+            }
+            &out_bytes
+        } else {
+            &SILENCE_CHUNK
+        };
 
-        if pipe.write_all(&out_bytes).is_err() {
+        if pipe.write_all(payload).is_err() {
             break;
         }
         chunk_index += 1;
@@ -814,7 +818,7 @@ fn open_wasapi_client(
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
                 client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500_000, 0, &fmt, None)
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)
                     .ok()?;
                 let capture: IAudioCaptureClient = client.GetService().ok()?;
                 client.Start().ok()?;
@@ -846,7 +850,7 @@ fn open_wasapi_client(
                 let flags =
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
                 client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500_000, 0, &fmt, None)
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)
                     .ok()?;
                 let capture: IAudioCaptureClient = client.GetService().ok()?;
                 client.Start().ok()?;
@@ -982,7 +986,7 @@ unsafe fn activate_process_loopback(
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     client
-        .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500_000, 0, &fmt, None)
+        .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)
         .ok()?;
     let capture: IAudioCaptureClient = client.GetService().ok()?;
     client.Start().ok()?;

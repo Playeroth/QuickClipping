@@ -42,8 +42,16 @@ export const App: React.FC = () => {
     refreshClips().catch(() => {});
 
     const poll = setInterval(() => {
+      if (document.hidden) return;
       api.getCaptureStatus().then(setStatus).catch(() => {});
     }, 1000);
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        api.getCaptureStatus().then(setStatus).catch(() => {});
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     const unlistenClipSaving = listen<{ id: string; label: string }>("clip-saving", (event) => {
       const { id, label } = event.payload;
@@ -100,6 +108,7 @@ export const App: React.FC = () => {
 
     return () => {
       clearInterval(poll);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unlistenClipSaving.then((fn) => fn());
       unlistenClipSaved.then((fn) => fn());
       unlistenThumbReady.then((fn) => fn());
