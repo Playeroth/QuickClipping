@@ -1,7 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, FolderOpen, Save, X } from "lucide-react";
+import { FolderOpen, Save, X } from "lucide-react";
 import { api, type AppSettings, type AudioDeviceInfo } from "../types/ipc";
 import { useBackHotkey } from "../hooks/useBackHotkey";
 import { cx, ui } from "../styles/ui";
@@ -19,8 +19,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
   const [apps, setApps] = useState<string[]>([]);
-  const [appMenuOpen, setAppMenuOpen] = useState(false);
-  const appPickerRef = useRef<HTMLDivElement>(null);
   const [saving, setSaving] = useState(false);
   const [recordingField, setRecordingField] = useState<HotkeyField | null>(null);
   const [capturedPreview, setCapturedPreview] = useState<string>("");
@@ -30,29 +28,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
     api.listRunningApps().then(setApps).catch(() => {});
   }, []);
 
-  useEffect(() => {
-    if (!appMenuOpen) return;
-    const onPointerDown = (e: MouseEvent) => {
-      if (appPickerRef.current && !appPickerRef.current.contains(e.target as Node)) {
-        setAppMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    return () => window.removeEventListener("mousedown", onPointerDown);
-  }, [appMenuOpen]);
-
-  const uniqueApps = useMemo(
-    () => Array.from(new Map(apps.map((a) => [a.toLowerCase(), a])).values()),
-    [apps]
-  );
-
-  const filteredApps = useMemo(() => {
-    const query = (draft.isolatedAppExe ?? "").trim().toLowerCase();
-    if (!query || uniqueApps.some((a) => a.toLowerCase() === query)) {
-      return uniqueApps;
+  const appOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const a of apps) {
+      map.set(a.toLowerCase(), a);
     }
-    return uniqueApps.filter((a) => a.toLowerCase().includes(query));
-  }, [uniqueApps, draft.isolatedAppExe]);
+    const current = draft.isolatedAppExe?.trim();
+    if (current && !map.has(current.toLowerCase())) {
+      map.set(current.toLowerCase(), current);
+    }
+    return Array.from(map.values());
+  }, [apps, draft.isolatedAppExe]);
 
   // Native Win32 GetAsyncKeyState capture while recording a hotkey so WebView2 browser
   // accelerators (Alt+F, Alt+E, Ctrl+W, F5, etc.) can never swallow the second key.
@@ -175,6 +161,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
     }
   };
 
+  const selectedIsolatedApp = useMemo(() => {
+    const current = draft.isolatedAppExe?.trim();
+    if (!current) return "";
+    return appOptions.find((a) => a.toLowerCase() === current.toLowerCase()) ?? current;
+  }, [appOptions, draft.isolatedAppExe]);
+
   return (
     <div className={ui.modal.backdrop}>
       <div className={ui.modal.shell}>
@@ -236,7 +228,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
                   const [w, h] = e.target.value.split("x").map(Number);
                   setDraft({ ...draft, width: w, height: h });
                 }}
-                className={cx(ui.input.field, "w-52 px-2.5 py-1.5")}
+                className={cx(ui.input.select, "w-52")}
               >
                 <option value="1920x1080">1080p (1920×1080)</option>
                 <option value="2560x1440">1440p (2560×1440)</option>
@@ -249,7 +241,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
               <select
                 value={draft.fps}
                 onChange={(e) => setDraft({ ...draft, fps: Number(e.target.value) })}
-                className={cx(ui.input.field, "w-52 px-2.5 py-1.5")}
+                className={cx(ui.input.select, "w-52")}
               >
                 <option value={60}>60 FPS</option>
                 <option value={30}>30 FPS</option>
@@ -289,7 +281,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
                 disabled={!draft.micEnabled}
                 value={draft.micDeviceId ?? ""}
                 onChange={(e) => setDraft({ ...draft, micDeviceId: e.target.value || null })}
-                className={cx(ui.input.field, "w-full px-2.5 py-1.5")}
+                className={cx(ui.input.select, "w-full")}
               >
                 <option value="">System Default Microphone</option>
                 {mics.map((m) => (
@@ -302,62 +294,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
 
             <div className="flex items-center justify-between gap-4">
               <label className="font-medium text-zinc-300">Priority Isolated App</label>
-              <div ref={appPickerRef} className="relative w-52">
-                <input
-                  value={draft.isolatedAppExe ?? ""}
-                  onFocus={() => setAppMenuOpen(true)}
-                  onChange={(e) => {
-                    setDraft({ ...draft, isolatedAppExe: e.target.value.trim() || null });
-                    setAppMenuOpen(true);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape" && appMenuOpen) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setAppMenuOpen(false);
-                    }
-                  }}
-                  placeholder="app.exe"
-                  className={cx(ui.input.field, "w-full py-1.5 pl-2.5 pr-7")}
-                />
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => setAppMenuOpen((o) => !o)}
-                  className="absolute inset-y-0 right-0 flex w-7 items-center justify-center text-zinc-400 transition hover:text-zinc-100"
-                  title="Show running apps"
-                >
-                  <ChevronDown
-                    className={cx("h-3.5 w-3.5 transition-transform", appMenuOpen && "rotate-180")}
-                  />
-                </button>
-                {appMenuOpen && filteredApps.length > 0 && (
-                  <div className={ui.dropdown.menu}>
-                    {filteredApps.map((a) => {
-                      const selected =
-                        (draft.isolatedAppExe ?? "").toLowerCase() === a.toLowerCase();
-                      return (
-                        <button
-                          key={a}
-                          type="button"
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => {
-                            setDraft({ ...draft, isolatedAppExe: a });
-                            setAppMenuOpen(false);
-                          }}
-                          className={cx(
-                            ui.dropdown.item,
-                            selected && ui.dropdown.itemSelected
-                          )}
-                        >
-                          <span className="truncate">{a}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+              <select
+                value={selectedIsolatedApp}
+                onChange={(e) =>
+                  setDraft({ ...draft, isolatedAppExe: e.target.value || null })
+                }
+                className={cx(ui.input.select, "w-52")}
+              >
+                <option value="">None</option>
+                {appOptions.map((a) => (
+                  <option key={a} value={a}>
+                    {a}
+                  </option>
+                ))}
+              </select>
             </div>
           </SectionCard>
 

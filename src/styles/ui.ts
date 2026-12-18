@@ -40,6 +40,8 @@ export const ui = {
   input: {
     field:
       "rounded-control border border-zinc-700 bg-zinc-900 text-zinc-100 outline-none focus:border-accent-border disabled:opacity-40",
+    select:
+      "ui-select rounded-control border border-zinc-700 bg-zinc-900 py-1.5 pl-2.5 pr-9 text-zinc-100 outline-none focus:border-accent-border disabled:opacity-40",
     search:
       "rounded-control border border-zinc-800 bg-zinc-900 text-zinc-100 placeholder-zinc-500 outline-none focus:border-accent-border",
     range: "accent-accent-bright",
@@ -55,10 +57,5 @@ export const ui = {
   modal: {
     backdrop: "fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm",
     shell: "flex max-h-[88vh] w-full max-w-lg flex-col overflow-hidden rounded-panel border border-zinc-800 bg-zinc-900 shadow-2xl",
-  },
-  dropdown: {
-    menu: "absolute right-0 top-full z-30 mt-1 max-h-44 w-full overflow-y-auto rounded-control border border-zinc-700 bg-zinc-900 py-1 shadow-xl",
-    item: "flex w-full items-center px-2.5 py-1.5 text-left text-xs text-zinc-200 transition hover:bg-zinc-800 hover:text-white",
-    itemSelected: "bg-accent/40 text-white",
   },
 } as const;
