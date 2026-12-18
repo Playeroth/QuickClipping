@@ -503,8 +503,59 @@ pub fn ensure_preview_audio_tracks(
 }
 
 pub fn delete_clip(clip_path: &Path) -> Result<(), LibraryError> {
-    if clip_path.exists() {
+    if !clip_path.exists() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        move_to_recycle_bin_win32(clip_path)?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
         fs::remove_file(clip_path)?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn encode_double_null_wide(s: &str) -> Vec<u16> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    OsStr::new(s)
+        .encode_wide()
+        .chain([0u16, 0u16])
+        .collect()
+}
+
+/// Moves a file to the Windows Recycle Bin silently via `SHFileOperationW`.
+#[cfg(windows)]
+fn move_to_recycle_bin_win32(path: &Path) -> Result<(), LibraryError> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+        SHFILEOPSTRUCTW,
+    };
+
+    let normalized = normalize_windows_shell_path(path);
+    let wide = encode_double_null_wide(&normalized);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    if rc != 0 {
+        return Err(LibraryError::Io(std::io::Error::other(format!(
+            "failed to move clip to Recycle Bin (shell error {rc})"
+        ))));
+    }
+    if op.fAnyOperationsAborted.as_bool() {
+        return Err(LibraryError::Io(std::io::Error::other(
+            "moving clip to Recycle Bin was aborted",
+        )));
     }
     Ok(())
 }
@@ -639,5 +690,21 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.extension().and_then(|e| e.to_str()), Some("m4a"));
         assert_eq!(b.extension().and_then(|e| e.to_str()), Some("m4a"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_encode_double_null_wide_terminates_with_two_nulls() {
+        let wide = encode_double_null_wide(r"C:\Clips\clip.mp4");
+        assert!(wide.len() >= 2);
+        assert_eq!(&wide[wide.len() - 2..], &[0u16, 0u16]);
+        assert!(!wide[..wide.len() - 2].contains(&0u16));
+    }
+
+    #[test]
+    fn test_delete_clip_nonexistent_is_ok() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("does_not_exist.mp4");
+        assert!(delete_clip(&missing).is_ok());
     }
 }

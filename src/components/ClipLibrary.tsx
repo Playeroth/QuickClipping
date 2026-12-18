@@ -635,7 +635,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                       <button
                         onClick={() => onDeleteClip(clip)}
                         className={ui.button.iconDanger}
-                        title="Delete clip"
+                        title="Move clip to Recycle Bin"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
