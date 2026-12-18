@@ -45,7 +45,7 @@ interface ClipLibraryProps {
   status: CaptureStatus | null;
   settings: AppSettings | null;
   hasCaptureBind: boolean;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<unknown>;
   onEditClip: (clip: ClipInfo, preview?: PreviewCacheEntry) => void;
   onCopyClip: (clip: ClipInfo) => void;
   onDeleteClip: (clip: ClipInfo) => void;
@@ -114,7 +114,28 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
   const [hoverProgress, setHoverProgress] = useState(0);
   const [scrubbingClipId, setScrubbingClipId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const [cacheVersion, setCacheVersion] = useState(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await Promise.all([
+        Promise.resolve(onRefresh()),
+        new Promise<void>((resolve) => setTimeout(resolve, 450)),
+      ]);
+    } finally {
+      if (mountedRef.current) setRefreshing(false);
+    }
+  };
   const hoverVideoRef = useRef<HTMLVideoElement | null>(null);
   const hoverCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const pendingInitialSeekRef = useRef(false);
@@ -388,11 +409,12 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
           </span>
           <span>• {filtered.length} clips</span>
           <button
-            onClick={onRefresh}
+            onClick={handleRefresh}
+            disabled={refreshing || loading}
             className={cx(ui.button.subtle, "flex items-center gap-1 px-2 py-1")}
           >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            Refresh
+            <RefreshCw className={`h-3 w-3 ${refreshing || loading ? "animate-spin" : ""}`} />
+            {refreshing || loading ? "Refreshing..." : "Refresh"}
           </button>
         </div>
       </div>
