@@ -1,8 +1,12 @@
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
+
+static REMUX_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum RingBufferError {
@@ -18,7 +22,14 @@ pub enum RingBufferError {
 
 #[derive(Debug, Clone)]
 pub struct GopFragment {
-    pub bytes: Vec<u8>,
+    pub bytes: Arc<[u8]>,
+    pub duration_secs: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RingBufferSnapshot {
+    pub init_segment: Vec<u8>,
+    pub fragments: Vec<Arc<[u8]>>,
     pub duration_secs: f64,
 }
 
@@ -34,6 +45,7 @@ pub struct FlushResult {
     pub duration_secs: f64,
     pub fragment_count: usize,
     pub bytes_written: u64,
+    pub audio_track_labels: Vec<String>,
 }
 
 /// Pure-Rust fragmented-MP4 GOP ring buffer.
@@ -212,7 +224,7 @@ impl GopRingBuffer {
         self.total_fragment_bytes += bytes.len();
         self.total_duration_secs += duration_secs;
         self.fragments.push_back(GopFragment {
-            bytes,
+            bytes: Arc::from(bytes),
             duration_secs,
         });
         self.evict_excess();
@@ -228,6 +240,19 @@ impl GopRingBuffer {
                 self.total_duration_secs = (self.total_duration_secs - old.duration_secs).max(0.0);
             }
         }
+    }
+
+    /// Zero-copy snapshot of `ftyp+moov` plus `Arc` handles to all surviving GOP fragments.
+    /// Completes in microseconds without copying hundreds of megabytes under the ring-buffer lock.
+    pub fn snapshot_fragments(&self) -> Result<RingBufferSnapshot, RingBufferError> {
+        if !self.has_init() || self.fragments.is_empty() {
+            return Err(RingBufferError::EmptyBuffer);
+        }
+        Ok(RingBufferSnapshot {
+            init_segment: self.init_segment.clone(),
+            fragments: self.fragments.iter().map(|f| Arc::clone(&f.bytes)).collect(),
+            duration_secs: self.total_duration_secs,
+        })
     }
 
     /// Snapshots `ftyp+moov` followed by all surviving GOP fragments (always starting at an IDR `moof`).
@@ -247,6 +272,7 @@ impl GopRingBuffer {
 
 enum RemuxInput<'a> {
     Bytes(&'a [u8]),
+    Fragments(&'a RingBufferSnapshot),
     File(&'a Path),
 }
 
@@ -265,6 +291,112 @@ fn append_remux_map_args(cmd: &mut Command, audio_tracks: Option<&[RemuxAudioTra
     }
 }
 
+fn run_remux_pass(
+    ffmpeg_exe: &Path,
+    input: &RemuxInput<'_>,
+    tmp_path: &Path,
+    audio_tracks: Option<&[RemuxAudioTrack]>,
+    moov_size_bytes: Option<u64>,
+) -> Result<std::process::Output, RingBufferError> {
+    let mut cmd = crate::sys::hidden_command(ffmpeg_exe);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "mp4", "-i"]);
+    match input {
+        RemuxInput::Bytes(_) | RemuxInput::Fragments(_) => {
+            cmd.arg("pipe:0");
+        }
+        RemuxInput::File(path) => {
+            cmd.arg(path);
+        }
+    }
+    append_remux_map_args(&mut cmd, audio_tracks);
+    cmd.args(["-c", "copy"]);
+    if let Some(moov_size) = moov_size_bytes {
+        // Pre-reserve moov space at byte 0 so FFmpeg writes mdat ONCE sequentially and
+        // patches moov in-place (eliminating the full-file second-pass +faststart copy).
+        cmd.args(["-moov_size", &moov_size.to_string()]);
+    } else {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.args(["-f", "mp4"]).arg(tmp_path).stderr(Stdio::piped());
+
+    let (status, stderr, write_err) = match input {
+        RemuxInput::Bytes(bytes) => {
+            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+            let stdin = child.stdin.take();
+            let stderr_pipe = child.stderr.take();
+            let (stderr_buf, write_err) = std::thread::scope(|s| {
+                let stderr_handle = s.spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(mut err) = stderr_pipe {
+                        let _ = err.read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let w_err = if let Some(stdin) = stdin {
+                    let mut writer = BufWriter::with_capacity(1024 * 1024, stdin);
+                    writer.write_all(bytes).and_then(|_| writer.flush()).err()
+                } else {
+                    None
+                };
+                let buf = stderr_handle.join().unwrap_or_default();
+                (buf, w_err)
+            });
+            let status = child.wait()?;
+            (status, stderr_buf, write_err)
+        }
+        RemuxInput::Fragments(snap) => {
+            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+            let stdin = child.stdin.take();
+            let stderr_pipe = child.stderr.take();
+            let (stderr_buf, write_err) = std::thread::scope(|s| {
+                let stderr_handle = s.spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(mut err) = stderr_pipe {
+                        let _ = err.read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let w_err = if let Some(stdin) = stdin {
+                    let mut writer = BufWriter::with_capacity(1024 * 1024, stdin);
+                    let mut res = writer.write_all(&snap.init_segment);
+                    if res.is_ok() {
+                        for frag in &snap.fragments {
+                            res = writer.write_all(frag);
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    if res.is_ok() {
+                        res = writer.flush();
+                    }
+                    res.err()
+                } else {
+                    None
+                };
+                let buf = stderr_handle.join().unwrap_or_default();
+                (buf, w_err)
+            });
+            let status = child.wait()?;
+            (status, stderr_buf, write_err)
+        }
+        RemuxInput::File(_) => {
+            let out = cmd.output()?;
+            (out.status, out.stderr, None)
+        }
+    };
+    if status.success() {
+        if let Some(err) = write_err {
+            return Err(RingBufferError::Io(err));
+        }
+    }
+    Ok(std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr,
+    })
+}
+
 fn remux_fmp4_to_mp4(
     ffmpeg_exe: &Path,
     input: RemuxInput<'_>,
@@ -276,34 +408,26 @@ fn remux_fmp4_to_mp4(
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp_path = output_path.with_extension("mp4.tmp");
+    let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = crate::sys::unique_temp_path(output_path, "remux", seq, "mp4");
 
-    let mut cmd = crate::sys::hidden_command(ffmpeg_exe);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "mp4", "-i"]);
-    match input {
-        RemuxInput::Bytes(_) => {
-            cmd.arg("pipe:0");
-        }
-        RemuxInput::File(path) => {
-            cmd.arg(path);
-        }
+    // Reserve generous moov space (~8 KB/s, min 256 KB, max 16 MB) for single-pass faststart.
+    // If moov ever exceeds the reservation, fall back seamlessly to two-pass +faststart.
+    let track_multiplier = audio_tracks.map(|t| t.len().max(1) as u64).unwrap_or(2);
+    let moov_reserve = ((duration_secs.ceil().max(10.0) as u64) * (4_000 + track_multiplier * 1_500))
+        .clamp(262_144, 16_777_216);
+
+    let mut output = run_remux_pass(
+        ffmpeg_exe,
+        &input,
+        &tmp_path,
+        audio_tracks,
+        Some(moov_reserve),
+    )?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        output = run_remux_pass(ffmpeg_exe, &input, &tmp_path, audio_tracks, None)?;
     }
-    append_remux_map_args(&mut cmd, audio_tracks);
-    cmd.args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
-        .arg(&tmp_path)
-        .stderr(Stdio::piped());
-
-    let output = match input {
-        RemuxInput::Bytes(bytes) => {
-            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(bytes)?;
-                stdin.flush()?;
-            }
-            child.wait_with_output()?
-        }
-        RemuxInput::File(_) => cmd.output()?,
-    };
 
     if !output.status.success() {
         let _ = std::fs::remove_file(&tmp_path);
@@ -313,12 +437,33 @@ fn remux_fmp4_to_mp4(
 
     crate::sys::replace_file_atomically(&tmp_path, output_path)?;
     let bytes_written = std::fs::metadata(output_path)?.len();
+    let audio_track_labels = audio_tracks
+        .map(|tracks| tracks.iter().map(|t| t.title.clone()).collect())
+        .unwrap_or_default();
     Ok(FlushResult {
         output_path: output_path.to_path_buf(),
         duration_secs,
         fragment_count,
         bytes_written,
+        audio_track_labels,
     })
+}
+
+/// Remuxes a zero-copy `RingBufferSnapshot` directly into a single-pass faststart MP4 atomically.
+pub fn remux_fmp4_fragments_to_mp4(
+    ffmpeg_exe: &Path,
+    snapshot: &RingBufferSnapshot,
+    output_path: &Path,
+    audio_tracks: Option<&[RemuxAudioTrack]>,
+) -> Result<FlushResult, RingBufferError> {
+    remux_fmp4_to_mp4(
+        ffmpeg_exe,
+        RemuxInput::Fragments(snapshot),
+        output_path,
+        snapshot.duration_secs,
+        snapshot.fragments.len(),
+        audio_tracks,
+    )
 }
 
 /// Remuxes fragmented MP4 bytes (`init + moof/mdat`) into a clean zero-PTS `+faststart` MP4 atomically.
@@ -438,6 +583,28 @@ mod tests {
     fn test_flush_empty_buffer_returns_error() {
         let rb = GopRingBuffer::new(30.0, 1024 * 1024, 2.0);
         assert!(matches!(rb.snapshot_bytes(), Err(RingBufferError::EmptyBuffer)));
+        assert!(matches!(rb.snapshot_fragments(), Err(RingBufferError::EmptyBuffer)));
+    }
+
+    #[test]
+    fn test_snapshot_fragments_matches_snapshot_bytes() {
+        let mut rb = GopRingBuffer::new(30.0, 1024 * 1024, 2.0);
+        rb.push_stream_bytes(&make_box(b"ftyp", b"isom")).unwrap();
+        rb.push_stream_bytes(&make_box(b"moov", b"init")).unwrap();
+        for i in 1..=3u8 {
+            rb.push_stream_bytes(&make_fragment(i, 48)).unwrap();
+        }
+
+        let (bytes, dur_b, count_b) = rb.snapshot_bytes().unwrap();
+        let snap = rb.snapshot_fragments().unwrap();
+        assert_eq!(snap.fragments.len(), count_b);
+        assert!((snap.duration_secs - dur_b).abs() < 1e-6);
+
+        let mut reassembled = snap.init_segment.clone();
+        for f in &snap.fragments {
+            reassembled.extend_from_slice(f);
+        }
+        assert_eq!(reassembled, bytes);
     }
 
     #[test]

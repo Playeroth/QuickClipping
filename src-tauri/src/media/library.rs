@@ -307,6 +307,9 @@ fn ensure_thumbnail(
         ])
         .arg(clip_path)
         .args([
+            "-an",
+            "-sn",
+            "-dn",
             "-frames:v",
             "1",
             "-vf",
@@ -386,6 +389,172 @@ pub fn ensure_timeline_filmstrip(
     Ok(strip_path)
 }
 
+/// Reads exact duration in seconds directly from an MP4 `moov -> mvhd` box (<0.1ms, zero subprocess).
+/// Handles both 32-bit and 64-bit (`size == 1`) boxes and both `mvhd` v0 and v1.
+fn read_mp4_mvhd_duration_secs(path: &Path) -> Option<f64> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+
+    fn read_box_header(
+        file: &mut fs::File,
+        pos: u64,
+        limit: u64,
+    ) -> Option<(u64, u64, [u8; 4])> {
+        if pos + 8 > limit {
+            return None;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_len) = if size32 == 1 {
+            if pos + 16 > limit {
+                return None;
+            }
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext).ok()?;
+            (u64::from_be_bytes(ext), 16)
+        } else if size32 == 0 {
+            (limit.saturating_sub(pos), 8)
+        } else {
+            (size32, 8)
+        };
+        let Some(end) = pos.checked_add(box_size) else {
+            return None;
+        };
+        if box_size < header_len || end > limit {
+            return None;
+        }
+        Some((pos + header_len, end, box_type))
+    }
+
+    let mut pos = 0u64;
+    while pos < file_len {
+        let (payload_start, box_end, box_type) = read_box_header(&mut file, pos, file_len)?;
+        if &box_type == b"moov" {
+            let mut child_pos = payload_start;
+            while child_pos < box_end {
+                let (c_payload, c_end, c_type) = read_box_header(&mut file, child_pos, box_end)?;
+                if &c_type == b"mvhd" {
+                    let avail = (c_end - c_payload) as usize;
+                    if avail < 20 {
+                        return None;
+                    }
+                    let to_read = avail.min(32);
+                    let mut buf = vec![0u8; to_read];
+                    file.seek(SeekFrom::Start(c_payload)).ok()?;
+                    file.read_exact(&mut buf).ok()?;
+                    let version = buf[0];
+                    if version == 0 && to_read >= 20 {
+                        let timescale = u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]]);
+                        let duration = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
+                        if timescale > 0 && duration > 0 {
+                            return Some(duration as f64 / timescale as f64);
+                        }
+                    } else if version == 1 && to_read >= 32 {
+                        let timescale = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                        let duration = u64::from_be_bytes([
+                            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+                        ]);
+                        if timescale > 0 && duration > 0 {
+                            return Some(duration as f64 / timescale as f64);
+                        }
+                    }
+                    return None;
+                }
+                child_pos = c_end;
+            }
+            return None;
+        }
+        pos = box_end;
+    }
+    None
+}
+
+/// Seeds `.probe.json` from already-known capture metadata + exact MP4 `mvhd` duration and builds
+/// a `ClipInfo` in <1ms without spawning `ffprobe` or rescanning the clips folder.
+/// If `mvhd` cannot be parsed, returns the immediate `ClipInfo` with `fallback_duration_secs`
+/// without writing `.probe.json` so background prewarm runs authoritative `ffprobe`.
+pub fn seed_clip_info_fast(
+    clip_path: &Path,
+    clip_folder: &Path,
+    fallback_duration_secs: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
+    audio_track_labels: Vec<String>,
+) -> Option<ClipInfo> {
+    let meta = fs::metadata(clip_path).ok()?;
+    let size_bytes = meta.len();
+    if size_bytes < 1024 {
+        return None;
+    }
+    let modified_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let cache_dir = cache_dir_for_clips(clip_folder);
+    let _ = fs::create_dir_all(&cache_dir);
+    let key = clip_cache_key(clip_path, size_bytes, modified_ms);
+
+    let exact_duration = read_mp4_mvhd_duration_secs(clip_path);
+    let duration_secs = exact_duration.unwrap_or(fallback_duration_secs).max(0.1);
+
+    if exact_duration.is_some() {
+        let entry = ProbeCacheEntry {
+            size_bytes,
+            modified_ms,
+            duration_secs,
+            width,
+            height,
+            fps,
+            audio_track_labels: audio_track_labels.clone(),
+        };
+        let cache_file = cache_dir.join(format!("{key}.probe.json"));
+        if let Ok(json) = serde_json::to_string(&entry) {
+            let tmp = unique_cache_temp_path(&cache_dir, &format!("{key}_probe"), "json");
+            if fs::write(&tmp, json).is_ok() {
+                if fs::rename(&tmp, &cache_file).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+
+    let thumb_path = cache_dir.join(format!("{key}_hd.jpg"));
+    let audio_tracks = audio_track_labels
+        .into_iter()
+        .enumerate()
+        .map(|(idx, label)| AudioTrackInfo {
+            track_index: idx,
+            label,
+            preview_path: None,
+        })
+        .collect();
+
+    Some(ClipInfo {
+        id: key,
+        file_name: clip_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        path: clip_path.to_string_lossy().to_string(),
+        created_ms: modified_ms,
+        size_bytes,
+        duration_secs,
+        width,
+        height,
+        fps,
+        thumbnail_path: is_non_empty_file(&thumb_path)
+            .then(|| thumb_path.to_string_lossy().to_string()),
+        audio_tracks,
+    })
+}
+
 /// Pre-warms probe metadata, thumbnail, 20-frame timeline filmstrip, and demuxed `.m4a`
 /// preview tracks in the background right after a clip is created so Quick Editor opens instantly.
 pub fn prewarm_clip_cache(
@@ -394,6 +563,20 @@ pub fn prewarm_clip_cache(
     ffprobe_exe: &Path,
     ffmpeg_exe: &Path,
 ) {
+    prewarm_clip_cache_with_thumb_cb(clip_path, clip_folder, ffprobe_exe, ffmpeg_exe, |_, _| {});
+}
+
+/// Same as `prewarm_clip_cache`, invoking `on_thumb(clip_id, thumb_path)` as soon as the HD
+/// thumbnail is ready, then generating the timeline filmstrip and `.m4a` audio tracks in parallel.
+pub fn prewarm_clip_cache_with_thumb_cb<F>(
+    clip_path: &Path,
+    clip_folder: &Path,
+    ffprobe_exe: &Path,
+    ffmpeg_exe: &Path,
+    on_thumb: F,
+) where
+    F: FnOnce(&str, &Path),
+{
     let Ok(meta) = fs::metadata(clip_path) else {
         return;
     };
@@ -412,24 +595,37 @@ pub fn prewarm_clip_cache(
     let key = clip_cache_key(clip_path, size_bytes, modified_ms);
 
     let probe = load_or_probe(clip_path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
-    let _ = ensure_thumbnail(clip_path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs);
-    let _ = ensure_timeline_filmstrip(
-        clip_path,
-        &key,
-        &cache_dir,
-        ffmpeg_exe,
-        probe.duration_secs,
-        20,
-    );
-    if !probe.audio_track_labels.is_empty() {
-        let _ = ensure_preview_audio_tracks(
-            clip_path,
-            &key,
-            &cache_dir,
-            ffmpeg_exe,
-            probe.audio_track_labels.len(),
-        );
+    if let Some(thumb) =
+        ensure_thumbnail(clip_path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs)
+    {
+        on_thumb(&key, &thumb);
     }
+
+    // Filmstrip and audio demux are independent read-only passes — run them concurrently.
+    let audio_count = probe.audio_track_labels.len();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let _ = ensure_timeline_filmstrip(
+                clip_path,
+                &key,
+                &cache_dir,
+                ffmpeg_exe,
+                probe.duration_secs,
+                20,
+            );
+        });
+        if audio_count > 0 {
+            s.spawn(|| {
+                let _ = ensure_preview_audio_tracks(
+                    clip_path,
+                    &key,
+                    &cache_dir,
+                    ffmpeg_exe,
+                    audio_count,
+                );
+            });
+        }
+    });
 }
 
 /// Demuxes each audio track via zero-reencode stream copy (`-c:a copy`) to `.m4a` (<50ms)
@@ -706,5 +902,67 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing = dir.path().join("does_not_exist.mp4");
         assert!(delete_clip(&missing).is_ok());
+    }
+
+    fn make_mp4_box(tag: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn test_read_mp4_mvhd_duration_and_seed_clip_info_fast() {
+        let dir = tempdir().unwrap();
+
+        // Small file (<1 KB) is rejected
+        let tiny = dir.path().join("tiny.mp4");
+        fs::write(&tiny, b"tiny").unwrap();
+        assert!(seed_clip_info_fast(&tiny, dir.path(), 5.0, 1920, 1080, 60.0, vec![]).is_none());
+
+        // Valid MP4 header with mvhd v0 (timescale=1000, duration=148750 -> 148.75s)
+        let mut mvhd_payload = vec![0u8; 20];
+        mvhd_payload[0] = 0; // version 0
+        mvhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_payload[16..20].copy_from_slice(&148_750u32.to_be_bytes());
+        let ftyp = make_mp4_box(*b"ftyp", b"isom");
+        let moov = make_mp4_box(*b"moov", &make_mp4_box(*b"mvhd", &mvhd_payload));
+        let mdat = make_mp4_box(*b"mdat", &vec![0u8; 2048]);
+        let clip_path = dir.path().join("clip.mp4");
+        fs::write(&clip_path, [ftyp, moov, mdat].concat()).unwrap();
+
+        let seeded = seed_clip_info_fast(
+            &clip_path,
+            dir.path(),
+            150.0, // fallback estimate should be overridden by exact mvhd 148.75s
+            1920,
+            1080,
+            60.0,
+            vec!["Game/System".into(), "Mic".into()],
+        )
+        .expect("expected seeded ClipInfo");
+        assert!((seeded.duration_secs - 148.75).abs() < 1e-6);
+        assert_eq!(seeded.audio_tracks.len(), 2);
+
+        // Verify load_or_probe hits the seeded .probe.json without invoking ffprobe
+        let meta = fs::metadata(&clip_path).unwrap();
+        let modified_ms = meta
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let cache_dir = cache_dir_for_clips(dir.path());
+        let cached = load_or_probe(
+            &clip_path,
+            meta.len(),
+            modified_ms,
+            &seeded.id,
+            &cache_dir,
+            Path::new("nonexistent-ffprobe"),
+        );
+        assert!((cached.duration_secs - 148.75).abs() < 1e-6);
+        assert_eq!(cached.audio_track_labels, vec!["Game/System", "Mic"]);
     }
 }

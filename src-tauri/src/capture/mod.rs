@@ -9,7 +9,8 @@ use audio::{
     WasapiMode, MAX_APP_AUDIO_SLOTS,
 };
 use ring_buffer::{
-    remux_fmp4_bytes_to_mp4, remux_fmp4_file_to_mp4, FlushResult, GopRingBuffer, RemuxAudioTrack,
+    remux_fmp4_file_to_mp4, remux_fmp4_fragments_to_mp4, FlushResult, GopRingBuffer,
+    RemuxAudioTrack, RingBufferSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -22,6 +23,25 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
+
+/// Zero-copy snapshot prepared under the capture lock so FFmpeg remux runs completely lock-free.
+pub struct PreparedInstantClip {
+    pub output_path: PathBuf,
+    pub snapshot: RingBufferSnapshot,
+    pub active_tracks: Vec<RemuxAudioTrack>,
+}
+
+impl PreparedInstantClip {
+    pub fn finish(self) -> Result<FlushResult, CaptureError> {
+        let res = remux_fmp4_fragments_to_mp4(
+            crate::sys::ffmpeg_exe(),
+            &self.snapshot,
+            &self.output_path,
+            Some(&self.active_tracks),
+        )?;
+        Ok(res)
+    }
+}
 
 fn discover_audio_apps_with_preferred(
     preferred_exe: Option<&str>,
@@ -517,28 +537,60 @@ impl CaptureEngine {
         self.state = CaptureState::Idle;
     }
 
-    /// Flushes the RAM GOP ring buffer to a clean zero-PTS `.mp4` clip in `<150ms`.
-    pub fn save_instant_clip(&self, settings: &AppSettings) -> Result<FlushResult, CaptureError> {
+    /// Captures a zero-copy `Arc` snapshot of the RAM GOP ring buffer in microseconds so callers
+    /// can drop the `CaptureManager` lock before running the FFmpeg remux.
+    pub fn prepare_instant_clip(
+        &self,
+        settings: &AppSettings,
+    ) -> Result<PreparedInstantClip, CaptureError> {
+        static LAST_STAMP: std::sync::OnceLock<Mutex<(String, u32)>> = std::sync::OnceLock::new();
         let clip_dir = settings
             .ensure_clip_folder()
             .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
-        let stamp = chrono::Local::now().format("Clip_d%d-m%m-y%y_%H-%M-%S");
-        let output_path = clip_dir.join(format!("{stamp}.mp4"));
-
-        let (bytes, dur, count) = {
-            let rb = self.ring_buffer.lock().unwrap();
-            rb.snapshot_bytes()?
+        let base_stamp = chrono::Local::now()
+            .format("Clip_d%d-m%m-y%y_%H-%M-%S")
+            .to_string();
+        let output_path = {
+            let mut guard = LAST_STAMP
+                .get_or_init(|| Mutex::new((String::new(), 0)))
+                .lock()
+                .unwrap();
+            let mut seq = if guard.0 == base_stamp {
+                guard.1 + 1
+            } else {
+                guard.0 = base_stamp.clone();
+                1
+            };
+            loop {
+                let candidate = if seq == 1 {
+                    clip_dir.join(format!("{base_stamp}.mp4"))
+                } else {
+                    clip_dir.join(format!("{base_stamp}_{seq}.mp4"))
+                };
+                if !candidate.exists() {
+                    guard.1 = seq;
+                    break candidate;
+                }
+                seq += 1;
+            }
         };
-        let active_tracks = self.collect_active_audio_tracks(Some(((dur + 5.0) * 1000.0) as u64));
-        let res = remux_fmp4_bytes_to_mp4(
-            crate::sys::ffmpeg_exe(),
-            &bytes,
-            &output_path,
-            dur,
-            count,
-            Some(&active_tracks),
-        )?;
-        Ok(res)
+
+        let snapshot = {
+            let rb = self.ring_buffer.lock().unwrap();
+            rb.snapshot_fragments()?
+        };
+        let active_tracks =
+            self.collect_active_audio_tracks(Some(((snapshot.duration_secs + 5.0) * 1000.0) as u64));
+        Ok(PreparedInstantClip {
+            output_path,
+            snapshot,
+            active_tracks,
+        })
+    }
+
+    /// Flushes the RAM GOP ring buffer to a clean zero-PTS `.mp4` clip.
+    pub fn save_instant_clip(&self, settings: &AppSettings) -> Result<FlushResult, CaptureError> {
+        self.prepare_instant_clip(settings)?.finish()
     }
 
     /// Starts manual recording by teeing the already-encoded fMP4 fragments from the single NVENC session.

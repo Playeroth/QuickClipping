@@ -12,7 +12,8 @@ use crate::media::compress::{
 };
 use crate::media::library::{
     cache_dir_for_clips, delete_clip, ensure_preview_audio_tracks, ensure_timeline_filmstrip,
-    prewarm_clip_cache, replace_file_atomically, reveal_in_explorer, scan_clip_folder, ClipInfo,
+    prewarm_clip_cache, prewarm_clip_cache_with_thumb_cb, replace_file_atomically,
+    reveal_in_explorer, scan_clip_folder, seed_clip_info_fast, ClipInfo,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -39,6 +40,15 @@ pub struct ClipSavingPayload {
 pub struct ClipSavedPayload {
     pub id: String,
     pub path: String,
+    pub clip: Option<ClipInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipThumbnailReadyPayload {
+    pub id: String,
+    pub path: String,
+    pub thumbnail_path: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -448,6 +458,32 @@ pub fn spawn_prewarm_clip_cache(clip_path: PathBuf, clip_folder: PathBuf) {
     });
 }
 
+pub fn spawn_prewarm_clip_cache_with_event(
+    app: AppHandle,
+    clip_path: PathBuf,
+    clip_folder: PathBuf,
+) {
+    std::thread::spawn(move || {
+        let clip_path_str = clip_path.to_string_lossy().to_string();
+        prewarm_clip_cache_with_thumb_cb(
+            &clip_path,
+            &clip_folder,
+            ffprobe_exe(),
+            ffmpeg_exe(),
+            |clip_id, thumb_path| {
+                let _ = app.emit(
+                    "clip-thumbnail-ready",
+                    ClipThumbnailReadyPayload {
+                        id: clip_id.to_string(),
+                        path: clip_path_str.clone(),
+                        thumbnail_path: thumb_path.to_string_lossy().to_string(),
+                    },
+                );
+            },
+        );
+    });
+}
+
 pub fn toggle_manual_recording_inner(
     app: &AppHandle,
     state: &AppState,
@@ -466,9 +502,15 @@ pub fn toggle_manual_recording_inner(
         match cap.stop_manual_recording() {
             Ok(res) => {
                 let path_str = res.output_path.to_string_lossy().to_string();
-                spawn_prewarm_clip_cache(
-                    res.output_path.clone(),
-                    PathBuf::from(&settings.clip_folder),
+                let clip_folder = PathBuf::from(&settings.clip_folder);
+                let clip_info = seed_clip_info_fast(
+                    &res.output_path,
+                    &clip_folder,
+                    res.duration_secs,
+                    settings.width,
+                    settings.height,
+                    settings.fps as f64,
+                    res.audio_track_labels,
                 );
                 *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
                 let _ = app.emit(
@@ -476,8 +518,10 @@ pub fn toggle_manual_recording_inner(
                     ClipSavedPayload {
                         id: pending_id,
                         path: path_str,
+                        clip: clip_info,
                     },
                 );
+                spawn_prewarm_clip_cache_with_event(app.clone(), res.output_path, clip_folder);
             }
             Err(e) => {
                 let err = e.to_string();
@@ -514,7 +558,10 @@ pub fn save_instant_clip(app: AppHandle, state: State<'_, AppState>) -> Result<S
 pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, String> {
     let settings = state.settings.lock().unwrap().clone();
     let pending_id = next_pending_clip_id();
-    let res = {
+
+    // Hold state.capture only for the microsecond zero-copy Arc snapshot, then release immediately
+    // so status polling, hotkeys, and UI commands never stall during FFmpeg remux.
+    let (is_active, prepared) = {
         let cap = state.capture.lock().unwrap();
         let is_active = cap.status().state != crate::capture::CaptureState::Idle;
         if is_active {
@@ -526,36 +573,49 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
                 },
             );
         }
-        match cap.save_instant_clip(&settings) {
-            Ok(r) => r,
-            Err(e) => {
-                let err = e.to_string();
-                if is_active {
-                    let _ = app.emit(
-                        "clip-save-failed",
-                        ClipSaveFailedPayload {
-                            id: pending_id,
-                            error: err.clone(),
-                        },
-                    );
-                }
-                return Err(err);
+        (is_active, cap.prepare_instant_clip(&settings))
+    };
+
+    let res = match prepared.and_then(|p| p.finish()) {
+        Ok(r) => r,
+        Err(e) => {
+            let err = e.to_string();
+            if is_active {
+                let _ = app.emit(
+                    "clip-save-failed",
+                    ClipSaveFailedPayload {
+                        id: pending_id,
+                        error: err.clone(),
+                    },
+                );
             }
+            return Err(err);
         }
     };
 
-    spawn_prewarm_clip_cache(res.output_path.clone(), PathBuf::from(&settings.clip_folder));
+    let clip_folder = PathBuf::from(&settings.clip_folder);
+    let clip_info = seed_clip_info_fast(
+        &res.output_path,
+        &clip_folder,
+        res.duration_secs,
+        settings.width,
+        settings.height,
+        settings.fps as f64,
+        res.audio_track_labels,
+    );
 
     let path_str = res.output_path.to_string_lossy().to_string();
-
     *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
     let _ = app.emit(
         "clip-saved",
         ClipSavedPayload {
             id: pending_id,
             path: path_str.clone(),
+            clip: clip_info,
         },
     );
+
+    spawn_prewarm_clip_cache_with_event(app.clone(), res.output_path, clip_folder);
 
     if settings.auto_open_editor {
         open_editor_for_clip(app, &path_str);

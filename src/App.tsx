@@ -53,16 +53,30 @@ export const App: React.FC = () => {
       });
     });
 
-    const unlistenClipSaved = listen<{ id: string; path: string }>(
+    const unlistenClipSaved = listen<{ id: string; path: string; clip?: ClipInfo | null }>(
       "clip-saved",
       async (event) => {
-        const { id } = event.payload;
+        const { id, clip } = event.payload;
         try {
-          const list = await api.listClips();
-          setClips(list);
+          if (clip) {
+            setClips((prev) => [clip, ...prev.filter((c) => c.path !== clip.path)]);
+          } else {
+            const list = await api.listClips();
+            setClips(list);
+          }
         } finally {
           setPendingClips((prev) => prev.filter((p) => p.id !== id));
         }
+      }
+    );
+
+    const unlistenThumbReady = listen<{ id: string; path: string; thumbnailPath: string }>(
+      "clip-thumbnail-ready",
+      (event) => {
+        const { path, thumbnailPath } = event.payload;
+        setClips((prev) =>
+          prev.map((c) => (c.path === path ? { ...c, thumbnailPath } : c))
+        );
       }
     );
 
@@ -88,6 +102,7 @@ export const App: React.FC = () => {
       clearInterval(poll);
       unlistenClipSaving.then((fn) => fn());
       unlistenClipSaved.then((fn) => fn());
+      unlistenThumbReady.then((fn) => fn());
       unlistenClipSaveFailed.then((fn) => fn());
       unlistenClips.then((fn) => fn());
       unlistenOpenEditor.then((fn) => fn());
