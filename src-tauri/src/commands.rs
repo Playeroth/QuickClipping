@@ -1007,10 +1007,10 @@ pub fn copy_clip_to_clipboard(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn delete_clip_file(app: AppHandle, path: String) -> Result<(), String> {
-    delete_clip(Path::new(&path)).map_err(|e| e.to_string())?;
-    let _ = app.emit("clips-changed", &path);
-    Ok(())
+pub async fn delete_clip_file(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || delete_clip(Path::new(&path)).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

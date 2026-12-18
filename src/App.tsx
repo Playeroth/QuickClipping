@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   api,
@@ -24,13 +24,15 @@ export const App: React.FC = () => {
     initialExportResult?: ExportResult | null;
   } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const deletingPathsRef = useRef<Set<string>>(new Set());
 
   const refreshClips = useCallback(async () => {
     setLoading(true);
     try {
       const list = await api.listClips();
-      setClips(list);
-      return list;
+      const visible = list.filter((c) => !deletingPathsRef.current.has(c.path));
+      setClips(visible);
+      return visible;
     } finally {
       setLoading(false);
     }
@@ -194,9 +196,18 @@ export const App: React.FC = () => {
           })
         }
         onCopyClip={(c) => api.copyClipToClipboard(c.path).catch(() => {})}
-        onDeleteClip={async (c) => {
-          await api.deleteClipFile(c.path);
-          await refreshClips();
+        onDeleteClip={(c) => {
+          deletingPathsRef.current.add(c.path);
+          setClips((prev) => prev.filter((item) => item.path !== c.path));
+          api
+            .deleteClipFile(c.path)
+            .then(() => {
+              deletingPathsRef.current.delete(c.path);
+            })
+            .catch(() => {
+              deletingPathsRef.current.delete(c.path);
+              refreshClips().catch(() => {});
+            });
         }}
         onRevealClip={(c) => api.revealClipInExplorer(c.path).catch(() => {})}
         onToggleBuffer={handleToggleBuffer}
