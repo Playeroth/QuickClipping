@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+/*
+ * Central Design System Tokens
+ * Edit any token here to update colors, radii, or scrollbars across the entire app.
+ */
+@theme {
+  /* Primary Accent (dark-purpleish brand accent) */
+  --color-accent: #482e6b;
+  --color-accent-hover: #583982;
+  --color-accent-border: #6d4aa1;
+  --color-accent-bright: #734eaa;
+  --color-accent-bright-hover: #5a3d84;
+  --color-accent-selection: #4a3b5c;
+
+  /* Scrollbars */
+  --color-scrollbar: #3f3f46;
+  --color-scrollbar-hover: #52525b;
+
+  /* Corner Radii (subtle quad aesthetic) */
+  --radius-chip: 2px;
+  --radius-control: 3px;
+  --radius-panel: 4px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  user-select: none;
+}
+
+/* Custom thin dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-scrollbar);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-scrollbar-hover);
+}

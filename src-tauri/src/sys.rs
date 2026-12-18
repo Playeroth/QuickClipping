@@ -1,0 +1,115 @@
+//! Central Windows process, sidecar, file, and window helpers shared across the backend.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use tauri::{AppHandle, Manager};
+
+pub const CACHE_DIR_NAME: &str = ".quickclipping_cache";
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static FFMPEG_PATH: OnceLock<PathBuf> = OnceLock::new();
+static FFPROBE_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Cached path to the bundled `ffmpeg` executable.
+pub fn ffmpeg_exe() -> &'static Path {
+    FFMPEG_PATH
+        .get_or_init(|| crate::config::resolve_sidecar_binary("ffmpeg"))
+        .as_path()
+}
+
+/// Cached path to the bundled `ffprobe` executable.
+pub fn ffprobe_exe() -> &'static Path {
+    FFPROBE_PATH
+        .get_or_init(|| crate::config::resolve_sidecar_binary("ffprobe"))
+        .as_path()
+}
+
+/// Builds a `Command` that never flashes a console window on Windows (`CREATE_NO_WINDOW`)
+/// with stdin/stdout/stderr defaulted to null (callers can override when piping).
+pub fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``)
+/// so File Explorer, `CF_HDROP` clipboard, and shell commands accept the path cleanly.
+pub fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
+/// Returns `true` if `path` exists on disk and has non-zero length.
+pub fn is_non_empty_file(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// Returns `true` if `path` is a real clip file (`.mp4`/`.mkv`, not hidden/temp, >= 1 KB).
+pub fn is_valid_clip_file(path: &Path) -> bool {
+    let Some(meta) = fs::metadata(path).ok() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 1024 {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.starts_with('.') || name.contains(".tmp") {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ext == "mp4" || ext == "mkv"
+}
+
+/// Generates a hidden sibling temporary file path next to `target` (same volume for atomic rename).
+pub fn unique_temp_path(target: &Path, tag: &str, seq: u64, ext: &str) -> PathBuf {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let stem = target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("clip");
+    parent.join(format!(".{stem}.{tag}_{seq}.tmp.{ext}"))
+}
+
+/// Atomically replaces `dst` with `src`, retrying briefly on Windows if another reader
+/// (e.g., WebView2 `<video>` or Explorer thumbnailer) is releasing its file handle.
+pub fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for _ in 0..10 {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+/// Unminimizes, shows, and focuses the main application window.
+pub fn focus_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}

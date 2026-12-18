@@ -1,0 +1,969 @@
+use crate::capture::audio::{list_audio_input_devices, list_running_app_names, AudioDeviceInfo};
+use crate::capture::{CaptureEngine, CaptureStatus};
+use crate::clipboard::copy_file_to_clipboard;
+use crate::config::AppSettings;
+use crate::sys::{
+    ffmpeg_exe, ffprobe_exe, focus_main_window, is_non_empty_file, is_valid_clip_file,
+    unique_temp_path,
+};
+use crate::media::compress::{
+    compute_compression_plan, execute_export_cancellable, resolve_kept_segments, AudioTrackMix,
+    CompressionPlan, EditTimeline, ExportRequest, ExportResult,
+};
+use crate::media::library::{
+    cache_dir_for_clips, delete_clip, ensure_preview_audio_tracks, ensure_timeline_filmstrip,
+    prewarm_clip_cache, replace_file_atomically, reveal_in_explorer, scan_clip_folder, ClipInfo,
+};
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+static PENDING_CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_pending_clip_id() -> String {
+    let seq = PENDING_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("pending-{seq}")
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipSavingPayload {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipSavedPayload {
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipSaveFailedPayload {
+    pub id: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadyPrebake {
+    pub signature: String,
+    pub input_path: PathBuf,
+    pub temp_path: PathBuf,
+    pub result: ExportResult,
+}
+
+pub struct InFlightPrebake {
+    pub id: u64,
+    pub signature: String,
+    pub input_path: PathBuf,
+    pub temp_path: PathBuf,
+    pub cancel: Arc<AtomicBool>,
+    pub progress_bits: Arc<AtomicU32>,
+    pub emit_progress: Arc<AtomicBool>,
+    pub done_rx: tokio::sync::watch::Receiver<Option<Result<ExportResult, String>>>,
+}
+
+#[derive(Default)]
+pub struct PrebakeSlot {
+    pub ready: Option<ReadyPrebake>,
+    pub in_flight: Option<InFlightPrebake>,
+}
+
+impl PrebakeSlot {
+    pub fn clear(&mut self) {
+        if let Some(inflight) = self.in_flight.take() {
+            inflight.cancel.store(true, Ordering::SeqCst);
+        }
+        if let Some(ready) = self.ready.take() {
+            let _ = std::fs::remove_file(ready.temp_path);
+        }
+    }
+}
+
+pub struct AppState {
+    pub settings: Mutex<AppSettings>,
+    pub capture: Mutex<CaptureEngine>,
+    pub latest_clip_path: Mutex<Option<String>>,
+    pub export_cancel: Arc<AtomicBool>,
+    pub hotkey_capture_gen: Arc<AtomicU64>,
+    pub prebake: Arc<Mutex<PrebakeSlot>>,
+}
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
+    state.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn save_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let clean = settings.sanitized();
+    clean.save_default().map_err(|e| e.to_string())?;
+    let _ = clean.ensure_clip_folder();
+
+    let mut guard = state.settings.lock().unwrap();
+    let restart_capture = guard.width != clean.width
+        || guard.height != clean.height
+        || guard.fps != clean.fps
+        || guard.bitrate_kbps != clean.bitrate_kbps
+        || guard.mic_enabled != clean.mic_enabled
+        || guard.mic_device_id != clean.mic_device_id
+        || guard.isolated_app_exe != clean.isolated_app_exe
+        || guard.replay_buffer_secs != clean.replay_buffer_secs;
+    *guard = clean.clone();
+    drop(guard);
+
+    if !clean.has_capture_bind() {
+        let mut cap = state.capture.lock().unwrap();
+        if cap.status().state != crate::capture::CaptureState::Idle {
+            cap.stop();
+        }
+    } else if restart_capture {
+        let mut cap = state.capture.lock().unwrap();
+        let was_running = cap.status().state != crate::capture::CaptureState::Idle;
+        if was_running {
+            cap.stop();
+            let _ = cap.start_buffering(&clean);
+        }
+    }
+
+    let _ = crate::register_hotkeys(&app, &clean);
+    crate::config::sync_windows_startup_entry(clean.launch_on_startup);
+    Ok(clean)
+}
+
+#[tauri::command]
+pub fn set_hotkeys_paused(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paused: bool,
+) -> Result<(), String> {
+    if paused {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        let _ = app.global_shortcut().unregister_all();
+    } else {
+        let settings = state.settings.lock().unwrap().clone();
+        let _ = crate::register_hotkeys(&app, &settings);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyCaptureUpdate {
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyCaptureDone {
+    pub value: Option<String>,
+    pub cancelled: bool,
+}
+
+fn vk_is_down(vk: i32) -> bool {
+    unsafe { (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16) & 0x8000 != 0 }
+}
+
+fn poll_main_vk_name() -> Option<&'static str> {
+    // Letters A..Z
+    const LETTERS: [&str; 26] = [
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+        "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+    ];
+    for (i, name) in LETTERS.iter().enumerate() {
+        if vk_is_down(0x41 + i as i32) {
+            return Some(name);
+        }
+    }
+    // Top-row digits 0..9
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    for (i, name) in DIGITS.iter().enumerate() {
+        if vk_is_down(0x30 + i as i32) {
+            return Some(name);
+        }
+    }
+    // Function keys F1..F24
+    const FKEYS: [&str; 24] = [
+        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+        "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+    ];
+    for (i, name) in FKEYS.iter().enumerate() {
+        if vk_is_down(0x70 + i as i32) {
+            return Some(name);
+        }
+    }
+    // Numpad 0..9
+    const NUMPAD: [&str; 10] = [
+        "Numpad0", "Numpad1", "Numpad2", "Numpad3", "Numpad4",
+        "Numpad5", "Numpad6", "Numpad7", "Numpad8", "Numpad9",
+    ];
+    for (i, name) in NUMPAD.iter().enumerate() {
+        if vk_is_down(0x60 + i as i32) {
+            return Some(name);
+        }
+    }
+    // Common navigation & editing keys
+    const SPECIALS: [(i32, &str); 21] = [
+        (0x20, "Space"),
+        (0x09, "Tab"),
+        (0x0D, "Enter"),
+        (0x26, "ArrowUp"),
+        (0x28, "ArrowDown"),
+        (0x25, "ArrowLeft"),
+        (0x27, "ArrowRight"),
+        (0x24, "Home"),
+        (0x23, "End"),
+        (0x21, "PageUp"),
+        (0x22, "PageDown"),
+        (0x2D, "Insert"),
+        (0xC0, "`"),
+        (0xBD, "-"),
+        (0xBB, "="),
+        (0xDB, "["),
+        (0xDD, "]"),
+        (0xBA, ";"),
+        (0xDE, "'"),
+        (0xBC, ","),
+        (0xBE, "."),
+    ];
+    for (vk, name) in SPECIALS {
+        if vk_is_down(vk) {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// Native Win32 hotkey capture using `GetAsyncKeyState`, completely immune to WebView2 browser
+/// accelerators (such as `Alt+F`, `Alt+E`, `Ctrl+W`, `F5`) and OS menu focus quirks.
+#[tauri::command]
+pub fn start_hotkey_capture(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    allow_solo_modifier: bool,
+) -> Result<(), String> {
+    {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        let _ = app.global_shortcut().unregister_all();
+    }
+
+    let gen_arc = state.hotkey_capture_gen.clone();
+    let my_gen = gen_arc.fetch_add(1, Ordering::SeqCst) + 1;
+    let app_clone = app.clone();
+
+    std::thread::spawn(move || {
+        let mut captured_combo: Option<String> = None;
+        let mut solo_mod: Option<&'static str> = None;
+        let mut last_preview = String::new();
+        let mut saw_any_key = false;
+
+        // Wait briefly if any key was already held at click time
+        while gen_arc.load(Ordering::SeqCst) == my_gen {
+            if vk_is_down(0x1B) {
+                // Escape -> cancel
+                let _ = app_clone.emit(
+                    "hotkey-capture-done",
+                    HotkeyCaptureDone {
+                        value: None,
+                        cancelled: true,
+                    },
+                );
+                break;
+            }
+
+            let ctrl = vk_is_down(0x11);
+            let alt = vk_is_down(0x12);
+            let shift = vk_is_down(0x10);
+            let win = vk_is_down(0x5B) || vk_is_down(0x5C);
+
+            let mut mods: Vec<&'static str> = Vec::with_capacity(4);
+            if ctrl {
+                mods.push("Ctrl");
+            }
+            if alt {
+                mods.push("Alt");
+            }
+            if shift {
+                mods.push("Shift");
+            }
+            if win {
+                mods.push("Super");
+            }
+
+            // Backspace / Delete without modifiers -> clear bind
+            if mods.is_empty() && (vk_is_down(0x08) || vk_is_down(0x2E)) {
+                let _ = app_clone.emit(
+                    "hotkey-capture-done",
+                    HotkeyCaptureDone {
+                        value: Some(String::new()),
+                        cancelled: false,
+                    },
+                );
+                break;
+            }
+
+            let main_key = poll_main_vk_name();
+
+            if let Some(mk) = main_key {
+                saw_any_key = true;
+                solo_mod = None;
+                let combo = if mods.is_empty() {
+                    mk.to_string()
+                } else {
+                    format!("{}+{}", mods.join("+"), mk)
+                };
+                if captured_combo.as_deref() != Some(combo.as_str()) {
+                    captured_combo = Some(combo.clone());
+                }
+                if last_preview != combo {
+                    last_preview = combo.clone();
+                    let _ = app_clone.emit(
+                        "hotkey-capture-update",
+                        HotkeyCaptureUpdate { preview: combo },
+                    );
+                }
+            } else if !mods.is_empty() {
+                saw_any_key = true;
+                if captured_combo.is_none() {
+                    if allow_solo_modifier && mods.len() == 1 {
+                        solo_mod = Some(mods[0]);
+                    } else {
+                        solo_mod = None;
+                    }
+                    let preview = if allow_solo_modifier && mods.len() == 1 {
+                        mods[0].to_string()
+                    } else {
+                        format!("{} + ...", mods.join(" + "))
+                    };
+                    if last_preview != preview {
+                        last_preview = preview.clone();
+                        let _ = app_clone.emit(
+                            "hotkey-capture-update",
+                            HotkeyCaptureUpdate { preview },
+                        );
+                    }
+                }
+            } else if saw_any_key {
+                // All keys have been released!
+                if let Some(combo) = captured_combo.take() {
+                    let _ = app_clone.emit(
+                        "hotkey-capture-done",
+                        HotkeyCaptureDone {
+                            value: Some(combo),
+                            cancelled: false,
+                        },
+                    );
+                    break;
+                } else if allow_solo_modifier {
+                    if let Some(m) = solo_mod.take() {
+                        let _ = app_clone.emit(
+                            "hotkey-capture-done",
+                            HotkeyCaptureDone {
+                                value: Some(m.to_string()),
+                                cancelled: false,
+                            },
+                        );
+                        break;
+                    }
+                }
+                // Released modifier(s) without pressing a main key -> keep listening for a valid bind
+                saw_any_key = false;
+                if !last_preview.is_empty() {
+                    last_preview.clear();
+                    let _ = app_clone.emit(
+                        "hotkey-capture-update",
+                        HotkeyCaptureUpdate {
+                            preview: String::new(),
+                        },
+                    );
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+
+        // Re-register global hotkeys only if no newer capture session took over
+        if gen_arc.load(Ordering::SeqCst) == my_gen {
+            let st = app_clone.state::<AppState>();
+            let settings = st.settings.lock().unwrap().clone();
+            let _ = crate::register_hotkeys(&app_clone, &settings);
+        }
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn stop_hotkey_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.hotkey_capture_gen.fetch_add(1, Ordering::SeqCst);
+    let settings = state.settings.lock().unwrap().clone();
+    let _ = crate::register_hotkeys(&app, &settings);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_capture_status(state: State<'_, AppState>) -> CaptureStatus {
+    state.capture.lock().unwrap().status()
+}
+
+#[tauri::command]
+pub async fn start_buffering(app: AppHandle) -> Result<CaptureStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let settings = state.settings.lock().unwrap().clone();
+        if !settings.has_capture_bind() {
+            return Err("No hotkey bound. Set a hotkey in Settings first.".to_string());
+        }
+        let mut cap = state.capture.lock().unwrap();
+        cap.start_buffering(&settings).map_err(|e| e.to_string())?;
+        Ok(cap.status())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn stop_capture(app: AppHandle) -> Result<CaptureStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut cap = state.capture.lock().unwrap();
+        cap.stop();
+        Ok(cap.status())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub fn spawn_prewarm_clip_cache(clip_path: PathBuf, clip_folder: PathBuf) {
+    std::thread::spawn(move || {
+        prewarm_clip_cache(&clip_path, &clip_folder, ffprobe_exe(), ffmpeg_exe());
+    });
+}
+
+pub fn toggle_manual_recording_inner(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<CaptureStatus, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let mut cap = state.capture.lock().unwrap();
+    if cap.status().state == crate::capture::CaptureState::Recording {
+        let pending_id = next_pending_clip_id();
+        let _ = app.emit(
+            "clip-saving",
+            ClipSavingPayload {
+                id: pending_id.clone(),
+                label: "Saving recording...".to_string(),
+            },
+        );
+        match cap.stop_manual_recording() {
+            Ok(res) => {
+                let path_str = res.output_path.to_string_lossy().to_string();
+                spawn_prewarm_clip_cache(
+                    res.output_path.clone(),
+                    PathBuf::from(&settings.clip_folder),
+                );
+                *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
+                let _ = app.emit(
+                    "clip-saved",
+                    ClipSavedPayload {
+                        id: pending_id,
+                        path: path_str,
+                    },
+                );
+            }
+            Err(e) => {
+                let err = e.to_string();
+                let _ = app.emit(
+                    "clip-save-failed",
+                    ClipSaveFailedPayload {
+                        id: pending_id,
+                        error: err.clone(),
+                    },
+                );
+                return Err(err);
+            }
+        }
+    } else {
+        cap.start_manual_recording(&settings)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(cap.status())
+}
+
+#[tauri::command]
+pub fn toggle_manual_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<CaptureStatus, String> {
+    toggle_manual_recording_inner(&app, &state)
+}
+
+#[tauri::command]
+pub fn save_instant_clip(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    trigger_save_clip(&app, &state)
+}
+
+pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let pending_id = next_pending_clip_id();
+    let res = {
+        let cap = state.capture.lock().unwrap();
+        let is_active = cap.status().state != crate::capture::CaptureState::Idle;
+        if is_active {
+            let _ = app.emit(
+                "clip-saving",
+                ClipSavingPayload {
+                    id: pending_id.clone(),
+                    label: "Saving clip...".to_string(),
+                },
+            );
+        }
+        match cap.save_instant_clip(&settings) {
+            Ok(r) => r,
+            Err(e) => {
+                let err = e.to_string();
+                if is_active {
+                    let _ = app.emit(
+                        "clip-save-failed",
+                        ClipSaveFailedPayload {
+                            id: pending_id,
+                            error: err.clone(),
+                        },
+                    );
+                }
+                return Err(err);
+            }
+        }
+    };
+
+    spawn_prewarm_clip_cache(res.output_path.clone(), PathBuf::from(&settings.clip_folder));
+
+    let path_str = res.output_path.to_string_lossy().to_string();
+
+    *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
+    let _ = app.emit(
+        "clip-saved",
+        ClipSavedPayload {
+            id: pending_id,
+            path: path_str.clone(),
+        },
+    );
+
+    if settings.auto_open_editor {
+        open_editor_for_clip(app, &path_str);
+    }
+
+    Ok(path_str)
+}
+
+pub fn find_most_recent_clip_path(clip_folder: &Path) -> Option<String> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(clip_folder).ok()?.flatten() {
+        let path = entry.path();
+        if !is_valid_clip_file(&path) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if best.as_ref().map(|(t, _)| modified > *t).unwrap_or(true) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, p)| p.to_string_lossy().to_string())
+}
+
+pub fn open_editor_for_clip(app: &AppHandle, clip_path: &str) {
+    focus_main_window(app);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.emit("open-quick-editor", clip_path);
+    }
+}
+
+#[tauri::command]
+pub fn open_quick_editor_window(app: AppHandle, clip_path: String) {
+    open_editor_for_clip(&app, &clip_path);
+}
+
+#[tauri::command]
+pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipInfo>, String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
+    tokio::task::spawn_blocking(move || scan_clip_folder(&clip_folder, ffprobe_exe(), ffmpeg_exe()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn prepare_audio_previews(
+    state: State<'_, AppState>,
+    clip_path: String,
+    clip_id: String,
+    track_count: usize,
+) -> Result<Vec<String>, String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
+    let cache_dir = cache_dir_for_clips(&clip_folder);
+
+    tokio::task::spawn_blocking(move || {
+        ensure_preview_audio_tracks(
+            Path::new(&clip_path),
+            &clip_id,
+            &cache_dir,
+            ffmpeg_exe(),
+            track_count,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_timeline_filmstrip(
+    state: State<'_, AppState>,
+    clip_path: String,
+    clip_id: String,
+    duration_secs: f64,
+    frame_count: Option<u32>,
+) -> Result<String, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let cache_dir = cache_dir_for_clips(Path::new(&settings.clip_folder));
+    let count = frame_count.unwrap_or(20);
+
+    let path = tokio::task::spawn_blocking(move || {
+        ensure_timeline_filmstrip(
+            Path::new(&clip_path),
+            &clip_id,
+            &cache_dir,
+            ffmpeg_exe(),
+            duration_secs,
+            count,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn preview_compression_plan(
+    timeline: EditTimeline,
+    audio_tracks: Vec<AudioTrackMix>,
+    target_mb: Option<f64>,
+    allow_auto_downscale: bool,
+    source_width: u32,
+    source_height: u32,
+    source_fps: f64,
+) -> Result<CompressionPlan, String> {
+    let kept = resolve_kept_segments(&timeline).map_err(|e| e.to_string())?;
+    compute_compression_plan(
+        &kept,
+        &audio_tracks,
+        target_mb,
+        allow_auto_downscale,
+        source_width,
+        source_height,
+        source_fps,
+        &timeline,
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clear_prebake(state: State<'_, AppState>) {
+    state.prebake.lock().unwrap().clear();
+}
+
+#[tauri::command]
+pub async fn prebake_export(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut req: ExportRequest,
+    signature: String,
+) -> Result<(), String> {
+    let orig_input = PathBuf::from(&req.input_path);
+    let orig_output = PathBuf::from(&req.output_path);
+    if orig_input != orig_output || !orig_input.exists() {
+        return Ok(());
+    }
+
+    let prebake_arc = Arc::clone(&state.prebake);
+
+    let (id, temp_path, cancel_flag, progress_bits, emit_progress, done_tx) = {
+        let mut slot = prebake_arc.lock().unwrap();
+        if let Some(ref ready) = slot.ready {
+            if ready.signature == signature
+                && ready.input_path == orig_input
+                && is_non_empty_file(&ready.temp_path)
+            {
+                return Ok(());
+            }
+        }
+        if let Some(ref inflight) = slot.in_flight {
+            if inflight.signature == signature && inflight.input_path == orig_input {
+                return Ok(());
+            }
+        }
+
+        slot.clear();
+
+        let ext = orig_output
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let seq = PENDING_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = unique_temp_path(&orig_output, "prebake", seq, ext);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let emit_progress = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::watch::channel(None);
+
+        slot.in_flight = Some(InFlightPrebake {
+            id: seq,
+            signature: signature.clone(),
+            input_path: orig_input.clone(),
+            temp_path: tmp.clone(),
+            cancel: Arc::clone(&cancel),
+            progress_bits: Arc::clone(&progress_bits),
+            emit_progress: Arc::clone(&emit_progress),
+            done_rx: rx,
+        });
+        (seq, tmp, cancel, progress_bits, emit_progress, tx)
+    };
+
+    req.output_path = temp_path.to_string_lossy().to_string();
+
+    tokio::task::spawn_blocking(move || {
+        let res = execute_export_cancellable(ffmpeg_exe(), &req, Arc::clone(&cancel_flag), |p| {
+            progress_bits.store(p.to_bits(), Ordering::Relaxed);
+            if emit_progress.load(Ordering::Relaxed) {
+                let _ = app.emit("export-progress", p);
+            }
+        });
+        let outcome = match res {
+            Ok(mut export_res)
+                if !cancel_flag.load(Ordering::SeqCst) && is_non_empty_file(&temp_path) =>
+            {
+                export_res.output_path = temp_path.to_string_lossy().to_string();
+                let mut slot = prebake_arc.lock().unwrap();
+                let still_current = slot
+                    .in_flight
+                    .as_ref()
+                    .map(|f| f.id == id)
+                    .unwrap_or(false);
+                if still_current {
+                    slot.in_flight = None;
+                    slot.ready = Some(ReadyPrebake {
+                        signature,
+                        input_path: orig_input,
+                        temp_path: temp_path.clone(),
+                        result: export_res.clone(),
+                    });
+                    Ok(export_res)
+                } else {
+                    let _ = std::fs::remove_file(&temp_path);
+                    Err("superseded".to_string())
+                }
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&temp_path);
+                let mut slot = prebake_arc.lock().unwrap();
+                if slot.in_flight.as_ref().map(|f| f.id == id).unwrap_or(false) {
+                    slot.in_flight = None;
+                }
+                Err("Export cancelled.".to_string())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp_path);
+                let mut slot = prebake_arc.lock().unwrap();
+                if slot.in_flight.as_ref().map(|f| f.id == id).unwrap_or(false) {
+                    slot.in_flight = None;
+                }
+                Err(e.to_string())
+            }
+        };
+        let _ = done_tx.send(Some(outcome));
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn export_clip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mut req: ExportRequest,
+    copy_to_clipboard: bool,
+    signature: Option<String>,
+) -> Result<ExportResult, String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
+    let app_clone = app.clone();
+    state.export_cancel.store(false, Ordering::SeqCst);
+    let cancel_flag = Arc::clone(&state.export_cancel);
+
+    let orig_input = PathBuf::from(&req.input_path);
+    let orig_output = PathBuf::from(&req.output_path);
+    let in_place = orig_input == orig_output;
+
+    // Fast path: check if an exact matching background pre-bake is ready or in-flight!
+    if in_place {
+        if let Some(ref sig) = signature {
+            let mut ready_hit: Option<ReadyPrebake> = None;
+            let mut inflight_rx: Option<
+                tokio::sync::watch::Receiver<Option<Result<ExportResult, String>>>,
+            > = None;
+
+            {
+                let mut slot = state.prebake.lock().unwrap();
+                if let Some(ref ready) = slot.ready {
+                    if &ready.signature == sig
+                        && ready.input_path == orig_input
+                        && is_non_empty_file(&ready.temp_path)
+                    {
+                        ready_hit = slot.ready.take();
+                    }
+                }
+                if ready_hit.is_none() {
+                    if let Some(ref inflight) = slot.in_flight {
+                        if &inflight.signature == sig && inflight.input_path == orig_input {
+                            inflight.emit_progress.store(true, Ordering::SeqCst);
+                            let cur_p =
+                                f32::from_bits(inflight.progress_bits.load(Ordering::Relaxed));
+                            let _ = app.emit("export-progress", cur_p);
+                            inflight_rx = Some(inflight.done_rx.clone());
+                        }
+                    }
+                }
+            }
+
+            if let Some(mut rx) = inflight_rx {
+                loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        if outcome.is_ok() {
+                            let mut slot = state.prebake.lock().unwrap();
+                            if let Some(ref ready) = slot.ready {
+                                if &ready.signature == sig
+                                    && ready.input_path == orig_input
+                                    && is_non_empty_file(&ready.temp_path)
+                                {
+                                    ready_hit = slot.ready.take();
+                                }
+                            }
+                        } else if state.export_cancel.load(Ordering::SeqCst) {
+                            return Err("Export cancelled.".to_string());
+                        }
+                        break;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+
+            if let Some(hit) = ready_hit {
+                if is_non_empty_file(&hit.temp_path) {
+                    replace_file_atomically(&hit.temp_path, &orig_output)
+                        .map_err(|e| e.to_string())?;
+                    let mut result = hit.result;
+                    result.output_path = orig_output.to_string_lossy().to_string();
+                    spawn_prewarm_clip_cache(orig_output.clone(), clip_folder);
+                    if copy_to_clipboard {
+                        copy_file_to_clipboard(Path::new(&result.output_path))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let _ = app.emit("export-progress", 1.0_f32);
+                    let _ = app.emit("clips-changed", &result.output_path);
+                    return Ok(result);
+                }
+            }
+        }
+        // Clear any mismatched stale pre-bake before running a fresh export
+        state.prebake.lock().unwrap().clear();
+    }
+
+    let temp_output = if in_place {
+        let ext = orig_output
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("mp4");
+        let seq = PENDING_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = unique_temp_path(&orig_output, "edit", seq, ext);
+        req.output_path = tmp.to_string_lossy().to_string();
+        Some(tmp)
+    } else {
+        None
+    };
+
+    let result_res = tokio::task::spawn_blocking(move || {
+        execute_export_cancellable(ffmpeg_exe(), &req, cancel_flag, |progress| {
+            let _ = app_clone.emit("export-progress", progress);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let mut result = match result_res {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(tmp) = temp_output {
+                let _ = std::fs::remove_file(tmp);
+            }
+            return Err(e.to_string());
+        }
+    };
+
+    if let Some(tmp) = temp_output {
+        replace_file_atomically(&tmp, &orig_output).map_err(|e| e.to_string())?;
+        result.output_path = orig_output.to_string_lossy().to_string();
+        spawn_prewarm_clip_cache(orig_output.clone(), clip_folder);
+    }
+
+    if copy_to_clipboard {
+        copy_file_to_clipboard(Path::new(&result.output_path)).map_err(|e| e.to_string())?;
+    }
+    let _ = app.emit("clips-changed", &result.output_path);
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn cancel_export(state: State<'_, AppState>) {
+    state.export_cancel.store(true, Ordering::SeqCst);
+    state.prebake.lock().unwrap().clear();
+}
+
+#[tauri::command]
+pub fn copy_clip_to_clipboard(path: String) -> Result<(), String> {
+    copy_file_to_clipboard(Path::new(&path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_clip_file(app: AppHandle, path: String) -> Result<(), String> {
+    delete_clip(Path::new(&path)).map_err(|e| e.to_string())?;
+    let _ = app.emit("clips-changed", &path);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn reveal_clip_in_explorer(path: String) -> Result<(), String> {
+    reveal_in_explorer(Path::new(&path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
+    list_audio_input_devices()
+}
+
+#[tauri::command]
+pub fn list_running_apps() -> Vec<String> {
+    list_running_app_names()
+}

@@ -1,0 +1,459 @@
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RingBufferError {
+    #[error("Replay buffer is empty (no keyframe fragments captured yet)")]
+    EmptyBuffer,
+    #[error("Malformed MP4 box header (size={0})")]
+    MalformedBox(u64),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("FFmpeg remux failed: {0}")]
+    RemuxFailed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct GopFragment {
+    pub bytes: Vec<u8>,
+    pub duration_secs: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemuxAudioTrack {
+    pub input_index: usize,
+    pub title: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FlushResult {
+    pub output_path: PathBuf,
+    pub duration_secs: f64,
+    pub fragment_count: usize,
+    pub bytes_written: u64,
+}
+
+/// Pure-Rust fragmented-MP4 GOP ring buffer.
+///
+/// Retains the initial `ftyp` + `moov` initialization segment permanently (never evicted),
+/// while rotating `moof` + `mdat` GOP chunks in a bounded `VecDeque` capped by both
+/// `max_duration_secs` and `max_bytes`.
+pub struct GopRingBuffer {
+    init_segment: Vec<u8>,
+    has_ftyp: bool,
+    has_moov: bool,
+    fragments: VecDeque<GopFragment>,
+    total_fragment_bytes: usize,
+    total_duration_secs: f64,
+    max_duration_secs: f64,
+    max_bytes: usize,
+    default_fragment_secs: f64,
+    // Incremental box assembly state
+    pending_stream: Vec<u8>,
+    pending_fragment: Vec<u8>,
+    in_fragment: bool,
+}
+
+impl GopRingBuffer {
+    pub fn new(max_duration_secs: f64, max_bytes: usize, default_fragment_secs: f64) -> Self {
+        Self {
+            init_segment: Vec::new(),
+            has_ftyp: false,
+            has_moov: false,
+            fragments: VecDeque::new(),
+            total_fragment_bytes: 0,
+            total_duration_secs: 0.0,
+            max_duration_secs: max_duration_secs.max(2.0),
+            max_bytes: max_bytes.max(1024),
+            default_fragment_secs: default_fragment_secs.max(0.5),
+            pending_stream: Vec::new(),
+            pending_fragment: Vec::new(),
+            in_fragment: false,
+        }
+    }
+
+    pub fn update_limits(&mut self, max_duration_secs: f64, max_bytes: usize) {
+        self.max_duration_secs = max_duration_secs.max(2.0);
+        self.max_bytes = max_bytes.max(1024);
+        self.evict_excess();
+    }
+
+    pub fn clear(&mut self) {
+        self.init_segment.clear();
+        self.has_ftyp = false;
+        self.has_moov = false;
+        self.fragments.clear();
+        self.total_fragment_bytes = 0;
+        self.total_duration_secs = 0.0;
+        self.pending_stream.clear();
+        self.pending_fragment.clear();
+        self.in_fragment = false;
+    }
+
+    pub fn has_init(&self) -> bool {
+        self.has_ftyp && self.has_moov
+    }
+
+    pub fn init_segment(&self) -> &[u8] {
+        &self.init_segment
+    }
+
+    pub fn fragment_count(&self) -> usize {
+        self.fragments.len()
+    }
+
+    pub fn buffered_duration_secs(&self) -> f64 {
+        self.total_duration_secs
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.init_segment.len() + self.total_fragment_bytes
+    }
+
+    /// Feeds raw bytes from FFmpeg's fragmented MP4 stdout stream.
+    /// Returns the list of newly completed `moof+mdat` fragments (useful for teeing to manual recording).
+    pub fn push_stream_bytes(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, RingBufferError> {
+        self.pending_stream.extend_from_slice(data);
+        let mut completed_for_tee = Vec::new();
+
+        loop {
+            if self.pending_stream.len() < 8 {
+                break;
+            }
+            let size32 = u32::from_be_bytes([
+                self.pending_stream[0],
+                self.pending_stream[1],
+                self.pending_stream[2],
+                self.pending_stream[3],
+            ]) as u64;
+            let fourcc = [
+                self.pending_stream[4],
+                self.pending_stream[5],
+                self.pending_stream[6],
+                self.pending_stream[7],
+            ];
+
+            let box_size = if size32 == 1 {
+                if self.pending_stream.len() < 16 {
+                    break;
+                }
+                u64::from_be_bytes([
+                    self.pending_stream[8],
+                    self.pending_stream[9],
+                    self.pending_stream[10],
+                    self.pending_stream[11],
+                    self.pending_stream[12],
+                    self.pending_stream[13],
+                    self.pending_stream[14],
+                    self.pending_stream[15],
+                ])
+            } else {
+                size32
+            };
+
+            if box_size < 8 {
+                return Err(RingBufferError::MalformedBox(box_size));
+            }
+            let box_size_usize = box_size as usize;
+            if self.pending_stream.len() < box_size_usize {
+                break;
+            }
+
+            let mp4_box: Vec<u8> = self.pending_stream.drain(..box_size_usize).collect();
+            match &fourcc {
+                b"ftyp" => {
+                    if !self.has_ftyp {
+                        self.init_segment.extend_from_slice(&mp4_box);
+                        self.has_ftyp = true;
+                    }
+                }
+                b"moov" => {
+                    if !self.has_moov {
+                        self.init_segment.extend_from_slice(&mp4_box);
+                        self.has_moov = true;
+                    }
+                }
+                b"moof" => {
+                    if self.in_fragment && !self.pending_fragment.is_empty() {
+                        let finished = std::mem::take(&mut self.pending_fragment);
+                        completed_for_tee.push(finished.clone());
+                        self.push_completed_fragment(finished, self.default_fragment_secs);
+                    }
+                    self.pending_fragment.extend_from_slice(&mp4_box);
+                    self.in_fragment = true;
+                }
+                b"mdat" => {
+                    self.pending_fragment.extend_from_slice(&mp4_box);
+                    if self.in_fragment {
+                        let finished = std::mem::take(&mut self.pending_fragment);
+                        self.in_fragment = false;
+                        completed_for_tee.push(finished.clone());
+                        self.push_completed_fragment(finished, self.default_fragment_secs);
+                    }
+                }
+                _ => {
+                    // Metadata/free/styp/sidx boxes: attach to init if before first moof, else current fragment
+                    if !self.has_moov {
+                        self.init_segment.extend_from_slice(&mp4_box);
+                    } else if self.in_fragment {
+                        self.pending_fragment.extend_from_slice(&mp4_box);
+                    }
+                }
+            }
+        }
+
+        Ok(completed_for_tee)
+    }
+
+    fn push_completed_fragment(&mut self, bytes: Vec<u8>, duration_secs: f64) {
+        self.total_fragment_bytes += bytes.len();
+        self.total_duration_secs += duration_secs;
+        self.fragments.push_back(GopFragment {
+            bytes,
+            duration_secs,
+        });
+        self.evict_excess();
+    }
+
+    fn evict_excess(&mut self) {
+        while self.fragments.len() > 1
+            && (self.total_duration_secs > self.max_duration_secs
+                || self.total_fragment_bytes > self.max_bytes)
+        {
+            if let Some(old) = self.fragments.pop_front() {
+                self.total_fragment_bytes = self.total_fragment_bytes.saturating_sub(old.bytes.len());
+                self.total_duration_secs = (self.total_duration_secs - old.duration_secs).max(0.0);
+            }
+        }
+    }
+
+    /// Snapshots `ftyp+moov` followed by all surviving GOP fragments (always starting at an IDR `moof`).
+    pub fn snapshot_bytes(&self) -> Result<(Vec<u8>, f64, usize), RingBufferError> {
+        if !self.has_init() || self.fragments.is_empty() {
+            return Err(RingBufferError::EmptyBuffer);
+        }
+        let mut out = Vec::with_capacity(self.init_segment.len() + self.total_fragment_bytes);
+        out.extend_from_slice(&self.init_segment);
+        for frag in &self.fragments {
+            out.extend_from_slice(&frag.bytes);
+        }
+        Ok((out, self.total_duration_secs, self.fragments.len()))
+    }
+
+}
+
+enum RemuxInput<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+fn append_remux_map_args(cmd: &mut Command, audio_tracks: Option<&[RemuxAudioTrack]>) {
+    if let Some(tracks) = audio_tracks {
+        cmd.args(["-map", "0:v"]);
+        for (out_idx, trk) in tracks.iter().enumerate() {
+            cmd.args(["-map", &format!("0:a:{}", trk.input_index)]);
+            cmd.args([
+                &format!("-metadata:s:a:{out_idx}"),
+                &format!("title={}", trk.title),
+            ]);
+        }
+    } else {
+        cmd.args(["-map", "0"]);
+    }
+}
+
+fn remux_fmp4_to_mp4(
+    ffmpeg_exe: &Path,
+    input: RemuxInput<'_>,
+    output_path: &Path,
+    duration_secs: f64,
+    fragment_count: usize,
+    audio_tracks: Option<&[RemuxAudioTrack]>,
+) -> Result<FlushResult, RingBufferError> {
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = output_path.with_extension("mp4.tmp");
+
+    let mut cmd = crate::sys::hidden_command(ffmpeg_exe);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "mp4", "-i"]);
+    match input {
+        RemuxInput::Bytes(_) => {
+            cmd.arg("pipe:0");
+        }
+        RemuxInput::File(path) => {
+            cmd.arg(path);
+        }
+    }
+    append_remux_map_args(&mut cmd, audio_tracks);
+    cmd.args(["-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&tmp_path)
+        .stderr(Stdio::piped());
+
+    let output = match input {
+        RemuxInput::Bytes(bytes) => {
+            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(bytes)?;
+                stdin.flush()?;
+            }
+            child.wait_with_output()?
+        }
+        RemuxInput::File(_) => cmd.output()?,
+    };
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
+        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        return Err(RingBufferError::RemuxFailed(stderr));
+    }
+
+    crate::sys::replace_file_atomically(&tmp_path, output_path)?;
+    let bytes_written = std::fs::metadata(output_path)?.len();
+    Ok(FlushResult {
+        output_path: output_path.to_path_buf(),
+        duration_secs,
+        fragment_count,
+        bytes_written,
+    })
+}
+
+/// Remuxes fragmented MP4 bytes (`init + moof/mdat`) into a clean zero-PTS `+faststart` MP4 atomically.
+pub fn remux_fmp4_bytes_to_mp4(
+    ffmpeg_exe: &Path,
+    fmp4_bytes: &[u8],
+    output_path: &Path,
+    duration_secs: f64,
+    fragment_count: usize,
+    audio_tracks: Option<&[RemuxAudioTrack]>,
+) -> Result<FlushResult, RingBufferError> {
+    remux_fmp4_to_mp4(
+        ffmpeg_exe,
+        RemuxInput::Bytes(fmp4_bytes),
+        output_path,
+        duration_secs,
+        fragment_count,
+        audio_tracks,
+    )
+}
+
+/// Remuxes a fragmented MP4 file on disk directly into a clean zero-PTS `+faststart` MP4 atomically
+/// (avoids loading multi-GB manual recordings into RAM).
+pub fn remux_fmp4_file_to_mp4(
+    ffmpeg_exe: &Path,
+    input_fmp4_path: &Path,
+    output_path: &Path,
+    duration_secs: f64,
+    fragment_count: usize,
+    audio_tracks: Option<&[RemuxAudioTrack]>,
+) -> Result<FlushResult, RingBufferError> {
+    remux_fmp4_to_mp4(
+        ffmpeg_exe,
+        RemuxInput::File(input_fmp4_path),
+        output_path,
+        duration_secs,
+        fragment_count,
+        audio_tracks,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn make_fragment(id: u8, payload_len: usize) -> Vec<u8> {
+        let mut out = make_box(b"moof", &[id; 16]);
+        out.extend_from_slice(&make_box(b"mdat", &vec![id; payload_len]));
+        out
+    }
+
+    #[test]
+    fn test_ring_buffer_retains_ftyp_moov_init_after_eviction() {
+        let mut rb = GopRingBuffer::new(6.0, 1024 * 1024, 2.0);
+        let ftyp = make_box(b"ftyp", b"isomiso6");
+        let moov = make_box(b"moov", b"headerdata");
+        rb.push_stream_bytes(&ftyp).unwrap();
+        rb.push_stream_bytes(&moov).unwrap();
+
+        for i in 1..=6u8 {
+            rb.push_stream_bytes(&make_fragment(i, 64)).unwrap();
+        }
+
+        assert!(rb.has_init());
+        let expected_init = [ftyp.as_slice(), moov.as_slice()].concat();
+        assert_eq!(rb.init_segment(), expected_init.as_slice());
+
+        let (snap, dur, count) = rb.snapshot_bytes().unwrap();
+        assert_eq!(count, 3); // 6s max / 2s per frag
+        assert!((dur - 6.0).abs() < 1e-6);
+        assert!(snap.starts_with(&expected_init));
+    }
+
+    #[test]
+    fn test_ring_buffer_evicts_oldest_gop_and_flushes_at_keyframe_boundary() {
+        let mut rb = GopRingBuffer::new(4.0, 1024 * 1024, 2.0);
+        rb.push_stream_bytes(&make_box(b"ftyp", b"isom")).unwrap();
+        rb.push_stream_bytes(&make_box(b"moov", b"moov")).unwrap();
+
+        for i in 1..=4u8 {
+            rb.push_stream_bytes(&make_fragment(i, 32)).unwrap();
+        }
+
+        let (snap, _, count) = rb.snapshot_bytes().unwrap();
+        assert_eq!(count, 2);
+        // After init segment, first surviving fragment must start with 'moof' and fragment id=3
+        let init_len = rb.init_segment().len();
+        assert_eq!(&snap[init_len + 4..init_len + 8], b"moof");
+        assert_eq!(snap[init_len + 8], 3);
+    }
+
+    #[test]
+    fn test_ring_buffer_enforces_max_bytes_cap() {
+        // Each fragment is ~1532 bytes; cap at 4096 bytes -> at most 2 fragments kept
+        let mut rb = GopRingBuffer::new(300.0, 4096, 2.0);
+        rb.push_stream_bytes(&make_box(b"ftyp", b"isom")).unwrap();
+        rb.push_stream_bytes(&make_box(b"moov", b"moov")).unwrap();
+
+        for i in 1..=10u8 {
+            rb.push_stream_bytes(&make_fragment(i, 1500)).unwrap();
+        }
+
+        assert!(rb.fragment_count() <= 2);
+        assert!(rb.total_fragment_bytes <= 4096);
+    }
+
+    #[test]
+    fn test_flush_empty_buffer_returns_error() {
+        let rb = GopRingBuffer::new(30.0, 1024 * 1024, 2.0);
+        assert!(matches!(rb.snapshot_bytes(), Err(RingBufferError::EmptyBuffer)));
+    }
+
+    #[test]
+    fn test_box_parser_handles_partial_chunk_boundaries() {
+        let mut rb = GopRingBuffer::new(10.0, 1024 * 1024, 2.0);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&make_box(b"ftyp", b"isom"));
+        stream.extend_from_slice(&make_box(b"moov", b"moovdata"));
+        stream.extend_from_slice(&make_fragment(7, 40));
+
+        // Feed 3 bytes at a time across every box boundary
+        for chunk in stream.chunks(3) {
+            rb.push_stream_bytes(chunk).unwrap();
+        }
+
+        assert!(rb.has_init());
+        assert_eq!(rb.fragment_count(), 1);
+    }
+}

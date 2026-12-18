@@ -1,0 +1,872 @@
+pub mod audio;
+pub mod ring_buffer;
+pub mod video;
+
+use crate::config::AppSettings;
+use audio::{
+    assign_audio_slots, enumerate_active_audio_apps, enumerate_processes_toolhelp32,
+    friendly_app_name, resolve_root_ancestor_pid, AudioSlotState, DiscoveredAudioApp, ProcessEntry,
+    WasapiMode, MAX_APP_AUDIO_SLOTS,
+};
+use ring_buffer::{
+    remux_fmp4_bytes_to_mp4, remux_fmp4_file_to_mp4, FlushResult, GopRingBuffer, RemuxAudioTrack,
+};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use uuid::Uuid;
+
+fn discover_audio_apps_with_preferred(
+    preferred_exe: Option<&str>,
+) -> (Vec<ProcessEntry>, Vec<DiscoveredAudioApp>) {
+    let procs = enumerate_processes_toolhelp32();
+    let mut discovered = enumerate_active_audio_apps(&procs);
+    if let Some(pref_exe) = preferred_exe {
+        let pref_lower = pref_exe.trim().to_ascii_lowercase();
+        if !pref_lower.is_empty() && !discovered.iter().any(|d| d.exe_lower == pref_lower) {
+            if let Some(pid) = resolve_root_ancestor_pid(&procs, pref_exe) {
+                discovered.push(DiscoveredAudioApp {
+                    exe_lower: pref_lower,
+                    display_name: friendly_app_name(pref_exe),
+                    root_pid: pid,
+                    is_active: false,
+                });
+            }
+        }
+    }
+    (procs, discovered)
+}
+
+#[derive(Debug, Error)]
+pub enum CaptureError {
+    #[error("Capture engine is not running")]
+    NotRunning,
+    #[error("Invalid state transition from {0:?} to {1:?}")]
+    InvalidTransition(CaptureState, CaptureState),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Ring buffer error: {0}")]
+    RingBuffer(#[from] ring_buffer::RingBufferError),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureState {
+    Idle,
+    Buffering,
+    Recording,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureStatus {
+    pub state: CaptureState,
+    pub buffered_secs: f64,
+    pub buffered_mb: f64,
+    pub manual_recording_secs: f64,
+    pub isolated_app_exe: Option<String>,
+    pub isolated_app_active: bool,
+    pub last_error: Option<String>,
+}
+
+struct ManualTeeState {
+    temp_path: PathBuf,
+    final_path: PathBuf,
+    file: File,
+    wrote_init: bool,
+    started_at: Instant,
+    fragment_count: usize,
+}
+
+struct RunningSession {
+    stop_flag: Arc<AtomicBool>,
+    child: Child,
+    threads: Vec<JoinHandle<()>>,
+}
+
+pub struct CaptureEngine {
+    state: CaptureState,
+    ring_buffer: Arc<Mutex<GopRingBuffer>>,
+    manual_tee: Arc<Mutex<Option<ManualTeeState>>>,
+    mic_slot: Arc<AudioSlotState>,
+    app_slots: Vec<Arc<AudioSlotState>>,
+    session_start: Option<Instant>,
+    isolated_app_exe: Option<String>,
+    last_error: Arc<Mutex<Option<String>>>,
+    session: Option<RunningSession>,
+}
+
+impl Default for CaptureEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CaptureEngine {
+    pub fn new() -> Self {
+        let app_slots = (0..MAX_APP_AUDIO_SLOTS)
+            .map(|_| Arc::new(AudioSlotState::new()))
+            .collect();
+        Self {
+            state: CaptureState::Idle,
+            ring_buffer: Arc::new(Mutex::new(GopRingBuffer::new(
+                150.0,
+                512 * 1024 * 1024,
+                2.0,
+            ))),
+            manual_tee: Arc::new(Mutex::new(None)),
+            mic_slot: Arc::new(AudioSlotState::with_label("microphone", "Microphone")),
+            app_slots,
+            session_start: None,
+            isolated_app_exe: None,
+            last_error: Arc::new(Mutex::new(None)),
+            session: None,
+        }
+    }
+
+    pub fn validate_transition(from: CaptureState, to: CaptureState) -> Result<(), CaptureError> {
+        match (from, to) {
+            (CaptureState::Idle, CaptureState::Buffering)
+            | (CaptureState::Buffering, CaptureState::Recording)
+            | (CaptureState::Recording, CaptureState::Buffering)
+            | (CaptureState::Buffering, CaptureState::Idle)
+            | (CaptureState::Recording, CaptureState::Idle)
+            | (CaptureState::Idle, CaptureState::Recording) => Ok(()),
+            _ => Err(CaptureError::InvalidTransition(from, to)),
+        }
+    }
+
+    pub fn status(&self) -> CaptureStatus {
+        let rb = self.ring_buffer.lock().unwrap();
+        let tee = self.manual_tee.lock().unwrap();
+        let manual_secs = tee
+            .as_ref()
+            .map(|t| t.started_at.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        let any_app_active = self
+            .app_slots
+            .iter()
+            .any(|s| s.pid.load(Ordering::Relaxed) != 0);
+        CaptureStatus {
+            state: self.state,
+            buffered_secs: rb.buffered_duration_secs(),
+            buffered_mb: (rb.buffered_bytes() as f64) / 1_000_000.0,
+            manual_recording_secs: manual_secs,
+            isolated_app_exe: self.isolated_app_exe.clone(),
+            isolated_app_active: any_app_active,
+            last_error: self.last_error.lock().unwrap().clone(),
+        }
+    }
+
+    fn collect_active_audio_tracks(&self, window_ms: Option<u64>) -> Vec<RemuxAudioTrack> {
+        let now_ms = self
+            .session_start
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+
+        let is_slot_audible = |slot: &AudioSlotState| -> bool {
+            match window_ms {
+                Some(win) => {
+                    let last = slot.last_active_ms.load(Ordering::Relaxed);
+                    last > 0 && now_ms.saturating_sub(last) <= win
+                }
+                None => slot.active_in_manual.load(Ordering::Relaxed),
+            }
+        };
+
+        let mut tracks = Vec::new();
+        // Put captured applications first (input indices 1..=MAX_APP_AUDIO_SLOTS)
+        for (i, slot) in self.app_slots.iter().enumerate() {
+            if is_slot_audible(slot) {
+                let title = slot
+                    .app
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
+                    .unwrap_or_else(|| format!("App {}", i + 1));
+                tracks.push(RemuxAudioTrack {
+                    input_index: 1 + i,
+                    title,
+                });
+            }
+        }
+        // Microphone last (input index 0) if audible
+        if is_slot_audible(&self.mic_slot) {
+            tracks.push(RemuxAudioTrack {
+                input_index: 0,
+                title: "Microphone".to_string(),
+            });
+        }
+
+        // If nothing produced audible sound during the clip, return empty so the MP4 is video-only
+        // instead of inventing a bogus track for a silent background app.
+        tracks
+    }
+
+    /// Starts the single-NVENC background replay buffer session (WGC/DXGI + Mic + 8 auto-isolated per-app WASAPI pipes).
+    pub fn start_buffering(&mut self, settings: &AppSettings) -> Result<(), CaptureError> {
+        if self.session.is_some() {
+            return Ok(());
+        }
+        Self::validate_transition(self.state, CaptureState::Buffering)?;
+        *self.last_error.lock().unwrap() = None;
+
+        // Budget RAM cap generously for bitrate * buffer_secs * 1.35 (capped at 1.5 GB)
+        let est_bytes = ((settings.bitrate_kbps as u64 + 512) * 1000 / 8)
+            * (settings.replay_buffer_secs as u64);
+        let max_bytes = ((est_bytes as f64 * 1.35) as usize).clamp(32 * 1024 * 1024, 1_536 * 1024 * 1024);
+
+        {
+            let mut rb = self.ring_buffer.lock().unwrap();
+            rb.clear();
+            rb.update_limits(settings.replay_buffer_secs as f64, max_bytes);
+        }
+
+        // Reset slot state for fresh session
+        self.mic_slot.last_active_ms.store(0, Ordering::Relaxed);
+        self.mic_slot.active_in_manual.store(false, Ordering::Relaxed);
+        for slot in &self.app_slots {
+            slot.pid.store(0, Ordering::Relaxed);
+            slot.last_active_ms.store(0, Ordering::Relaxed);
+            slot.active_in_manual.store(false, Ordering::Relaxed);
+            *slot.app.lock().unwrap() = None;
+        }
+
+        self.isolated_app_exe = settings.isolated_app_exe.clone();
+        let evict_silence_ms = ((settings.replay_buffer_secs as u64) + 15) * 1000;
+
+        // Initial discovery of all active audio apps (plus preferred app if running)
+        let (procs, discovered) = discover_audio_apps_with_preferred(settings.isolated_app_exe.as_deref());
+        assign_audio_slots(&self.app_slots, &discovered, &procs, 0, evict_silence_ms);
+
+        let id = Uuid::new_v4().simple().to_string();
+        let vid_pipe = format!(r"\\.\pipe\quickclipping_vid_{id}");
+        let mic_pipe = format!(r"\\.\pipe\quickclipping_aud_mic_{id}");
+        let app_pipes: Vec<String> = (0..MAX_APP_AUDIO_SLOTS)
+            .map(|i| format!(r"\\.\pipe\quickclipping_aud_app{i}_{id}"))
+            .collect();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let start_instant = Instant::now();
+        self.session_start = Some(start_instant);
+        let mut threads = Vec::new();
+
+        // Spawn video + mic + 8 per-app isolated pipe producer threads BEFORE launching FFmpeg
+        #[cfg(windows)]
+        {
+            let sf = Arc::clone(&stop_flag);
+            let vp = vid_pipe.clone();
+            let (w, h, fps) = (settings.width, settings.height, settings.fps);
+            threads.push(std::thread::spawn(move || {
+                video::run_video_pipe_writer(vp, w, h, fps, sf, start_instant);
+            }));
+
+            // Track 0: Microphone
+            {
+                let sf = Arc::clone(&stop_flag);
+                let pipe = mic_pipe.clone();
+                let mic_en = settings.mic_enabled;
+                let mic_id = settings.mic_device_id.clone();
+                let slot = Arc::clone(&self.mic_slot);
+                threads.push(std::thread::spawn(move || {
+                    audio::run_wasapi_pipe_writer(
+                        pipe,
+                        WasapiMode::Microphone,
+                        mic_en,
+                        mic_id,
+                        slot,
+                        sf,
+                        start_instant,
+                    );
+                }));
+            }
+
+            // Tracks 1..=8: Auto-isolated per-app Process Loopback slots
+            for (i, pipe) in app_pipes.iter().enumerate() {
+                let sf = Arc::clone(&stop_flag);
+                let pipe = pipe.clone();
+                let slot = Arc::clone(&self.app_slots[i]);
+                threads.push(std::thread::spawn(move || {
+                    audio::run_wasapi_pipe_writer(
+                        pipe,
+                        WasapiMode::IsolatedAppInclude,
+                        false,
+                        None,
+                        slot,
+                        sf,
+                        start_instant,
+                    );
+                }));
+            }
+
+            // Audio session watcher thread: polls Windows Volume Mixer every 1s to auto-bind new apps
+            {
+                let sf = Arc::clone(&stop_flag);
+                let slots = self.app_slots.clone();
+                let pref_exe = settings.isolated_app_exe.clone();
+                threads.push(std::thread::spawn(move || {
+                    while !sf.load(Ordering::Relaxed) {
+                        for _ in 0..10 {
+                            if sf.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        let (procs, discovered) =
+                            discover_audio_apps_with_preferred(pref_exe.as_deref());
+                        let now_ms = start_instant.elapsed().as_millis() as u64;
+                        assign_audio_slots(&slots, &discovered, &procs, now_ms, evict_silence_ms);
+                    }
+                }));
+            }
+        }
+
+        // Brief yield so all CreateNamedPipeW calls are listening before FFmpeg opens them
+        std::thread::sleep(Duration::from_millis(100));
+
+        let ffmpeg = crate::sys::ffmpeg_exe();
+        let gop_frames = settings.fps * 2;
+        let maxrate = ((settings.bitrate_kbps as f64) * 1.2).round() as u32;
+        let bufsize = settings.bitrate_kbps * 2;
+
+        let mut cmd = crate::sys::hidden_command(ffmpeg);
+
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-s",
+            &format!("{}x{}", settings.width, settings.height),
+            "-r",
+            &settings.fps.to_string(),
+            "-i",
+            &vid_pipe,
+            "-f",
+            "s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+            &mic_pipe,
+        ]);
+        for pipe in &app_pipes {
+            cmd.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", pipe]);
+        }
+        cmd.args(["-map", "0:v", "-map", "1:a"]);
+        for i in 0..MAX_APP_AUDIO_SLOTS {
+            cmd.args(["-map", &format!("{}:a", i + 2)]);
+        }
+        cmd.args([
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-b:v",
+            &format!("{}k", settings.bitrate_kbps),
+            "-maxrate",
+            &format!("{maxrate}k"),
+            "-bufsize",
+            &format!("{bufsize}k"),
+            "-g",
+            &gop_frames.to_string(),
+            "-force_key_frames",
+            "expr:gte(t,n_forced*2)",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_range",
+            "tv",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-f",
+            "mp4",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "pipe:1",
+        ]);
+
+        let mut child = match cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                for h in threads {
+                    let _ = h.join();
+                }
+                return Err(CaptureError::Io(e));
+            }
+        };
+
+        // Drain FFmpeg stderr on a dedicated thread so the 4 KB pipe buffer never deadlocks
+        if let Some(stderr) = child.stderr.take() {
+            let err_arc = Arc::clone(&self.last_error);
+            threads.push(std::thread::spawn(move || {
+                let reader = BufReader::new(stderr);
+                for line in reader.lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        *err_arc.lock().unwrap() = Some(trimmed.to_string());
+                    }
+                }
+            }));
+        }
+
+        if let Some(mut stdout) = child.stdout.take() {
+            let rb_arc = Arc::clone(&self.ring_buffer);
+            let tee_arc = Arc::clone(&self.manual_tee);
+            let err_arc = Arc::clone(&self.last_error);
+            let sf = Arc::clone(&stop_flag);
+            threads.push(std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                while !sf.load(Ordering::Relaxed) {
+                    match stdout.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let (completed, init_opt) = {
+                                let mut rb = rb_arc.lock().unwrap();
+                                match rb.push_stream_bytes(&buf[..n]) {
+                                    Ok(frags) => {
+                                        let init = rb.has_init().then(|| rb.init_segment().to_vec());
+                                        (frags, init)
+                                    }
+                                    Err(e) => {
+                                        *err_arc.lock().unwrap() = Some(e.to_string());
+                                        break;
+                                    }
+                                }
+                            };
+                            if !completed.is_empty() || init_opt.is_some() {
+                                let mut tee_guard = tee_arc.lock().unwrap();
+                                if let Some(ref mut tee) = *tee_guard {
+                                    if !tee.wrote_init {
+                                        if let Some(ref init_bytes) = init_opt {
+                                            if tee.file.write_all(init_bytes).is_ok() {
+                                                tee.wrote_init = true;
+                                            }
+                                        }
+                                    }
+                                    if tee.wrote_init {
+                                        for frag in completed {
+                                            if tee.file.write_all(&frag).is_ok() {
+                                                tee.fragment_count += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }));
+        }
+
+        self.session = Some(RunningSession {
+            stop_flag,
+            child,
+            threads,
+        });
+        self.state = CaptureState::Buffering;
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut sess) = self.session.take() {
+            sess.stop_flag.store(true, Ordering::Relaxed);
+            let _ = sess.child.kill();
+            let _ = sess.child.wait();
+            for handle in sess.threads {
+                let _ = handle.join();
+            }
+        }
+        *self.manual_tee.lock().unwrap() = None;
+        self.state = CaptureState::Idle;
+    }
+
+    /// Flushes the RAM GOP ring buffer to a clean zero-PTS `.mp4` clip in `<150ms`.
+    pub fn save_instant_clip(&self, settings: &AppSettings) -> Result<FlushResult, CaptureError> {
+        let clip_dir = settings
+            .ensure_clip_folder()
+            .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
+        let stamp = chrono::Local::now().format("Clip_d%d-m%m-y%y_%H-%M-%S");
+        let output_path = clip_dir.join(format!("{stamp}.mp4"));
+
+        let (bytes, dur, count) = {
+            let rb = self.ring_buffer.lock().unwrap();
+            rb.snapshot_bytes()?
+        };
+        let active_tracks = self.collect_active_audio_tracks(Some(((dur + 5.0) * 1000.0) as u64));
+        let res = remux_fmp4_bytes_to_mp4(
+            crate::sys::ffmpeg_exe(),
+            &bytes,
+            &output_path,
+            dur,
+            count,
+            Some(&active_tracks),
+        )?;
+        Ok(res)
+    }
+
+    /// Starts manual recording by teeing the already-encoded fMP4 fragments from the single NVENC session.
+    pub fn start_manual_recording(&mut self, settings: &AppSettings) -> Result<(), CaptureError> {
+        if self.session.is_none() {
+            self.start_buffering(settings)?;
+        }
+        Self::validate_transition(self.state, CaptureState::Recording)?;
+
+        // Reset per-manual-recording audio activity flags
+        self.mic_slot.active_in_manual.store(false, Ordering::Relaxed);
+        for slot in &self.app_slots {
+            slot.active_in_manual.store(false, Ordering::Relaxed);
+        }
+
+        let clip_dir = settings
+            .ensure_clip_folder()
+            .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
+        let stamp = chrono::Local::now().format("Rec_d%d-m%m-y%y_%H-%M-%S");
+        let final_path = clip_dir.join(format!("{stamp}.mp4"));
+        let temp_path = clip_dir.join(format!(".{stamp}.fmp4.tmp"));
+
+        let init_opt = {
+            let rb = self.ring_buffer.lock().unwrap();
+            rb.has_init().then(|| rb.init_segment().to_vec())
+        };
+
+        let mut file = File::create(&temp_path)?;
+        let wrote_init = if let Some(init_bytes) = init_opt {
+            file.write_all(&init_bytes)?;
+            true
+        } else {
+            false
+        };
+        *self.manual_tee.lock().unwrap() = Some(ManualTeeState {
+            temp_path,
+            final_path,
+            file,
+            wrote_init,
+            started_at: Instant::now(),
+            fragment_count: 0,
+        });
+        self.state = CaptureState::Recording;
+        Ok(())
+    }
+
+    /// Stops manual recording and remuxes the teed fMP4 file directly from disk (no multi-GB RAM load).
+    pub fn stop_manual_recording(&mut self) -> Result<FlushResult, CaptureError> {
+        Self::validate_transition(self.state, CaptureState::Buffering)?;
+        let mut tee = self
+            .manual_tee
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(CaptureError::NotRunning)?;
+        self.state = CaptureState::Buffering;
+
+        let _ = tee.file.flush();
+        drop(tee.file);
+
+        if !tee.wrote_init || tee.fragment_count == 0 {
+            let _ = std::fs::remove_file(&tee.temp_path);
+            return Err(CaptureError::RingBuffer(
+                ring_buffer::RingBufferError::EmptyBuffer,
+            ));
+        }
+
+        let dur = tee.started_at.elapsed().as_secs_f64();
+        let active_tracks = self.collect_active_audio_tracks(None);
+        let res = remux_fmp4_file_to_mp4(
+            crate::sys::ffmpeg_exe(),
+            &tee.temp_path,
+            &tee.final_path,
+            dur,
+            tee.fragment_count,
+            Some(&active_tracks),
+        )?;
+        // Delete temp fMP4 only after remux + atomic rename succeed
+        let _ = std::fs::remove_file(&tee.temp_path);
+        Ok(res)
+    }
+}
+
+impl Drop for CaptureEngine {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Server-side overlapped Windows Named Pipe writer supporting cancellable connect and
+/// proper overlapped `WriteFile` + `GetOverlappedResult` I/O (never passing `lpOverlapped = NULL`
+/// to a `FILE_FLAG_OVERLAPPED` handle).
+#[cfg(windows)]
+pub(crate) struct OverlappedPipeWriter {
+    handle: windows::Win32::Foundation::HANDLE,
+    event: windows::Win32::Foundation::HANDLE,
+    stop_flag: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+impl Drop for OverlappedPipeWriter {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::CloseHandle;
+        unsafe {
+            let _ = CloseHandle(self.event);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::io::Write for OverlappedPipeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use windows::Win32::Foundation::{ERROR_IO_PENDING, WAIT_OBJECT_0};
+        use windows::Win32::Storage::FileSystem::WriteFile;
+        use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+        use windows::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
+
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.stop_flag.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "stopped",
+            ));
+        }
+
+        unsafe {
+            let _ = ResetEvent(self.event);
+            let mut overlapped = OVERLAPPED {
+                hEvent: self.event,
+                ..Default::default()
+            };
+            let mut written: u32 = 0;
+
+            match WriteFile(self.handle, Some(buf), Some(&mut written), Some(&mut overlapped)) {
+                Ok(()) => {
+                    if written == 0 {
+                        let mut transferred: u32 = 0;
+                        if GetOverlappedResult(self.handle, &overlapped, &mut transferred, false)
+                            .is_ok()
+                            && transferred > 0
+                        {
+                            written = transferred;
+                        }
+                    }
+                    Ok(written as usize)
+                }
+                Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                    loop {
+                        if WaitForSingleObject(self.event, 50) == WAIT_OBJECT_0 {
+                            let mut transferred: u32 = 0;
+                            GetOverlappedResult(self.handle, &overlapped, &mut transferred, true)
+                                .map_err(|ge| std::io::Error::other(ge.to_string()))?;
+                            return Ok(transferred as usize);
+                        }
+                        if self.stop_flag.load(Ordering::Relaxed) {
+                            let _ = CancelIo(self.handle);
+                            let mut transferred: u32 = 0;
+                            let _ =
+                                GetOverlappedResult(self.handle, &overlapped, &mut transferred, true);
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "stopped during pipe write",
+                            ));
+                        }
+                    }
+                }
+                Err(e) => Err(std::io::Error::other(e.to_string())),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Creates a server-side Windows Named Pipe (`PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED`)
+/// and waits cancellably for FFmpeg to connect so `stop()` can NEVER deadlock on `ConnectNamedPipe`.
+#[cfg(windows)]
+pub(crate) fn create_and_connect_named_pipe(
+    pipe_name: &str,
+    stop_flag: &Arc<AtomicBool>,
+) -> std::io::Result<OverlappedPipeWriter> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND};
+    use windows::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+    let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let handle = CreateNamedPipeW(
+            PCWSTR(wide.as_ptr()),
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            2 * 1024 * 1024,
+            2 * 1024 * 1024,
+            0,
+            None,
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        let event = match CreateEventW(None, true, false, None) {
+            Ok(ev) => ev,
+            Err(e) => {
+                let _ = CloseHandle(handle);
+                return Err(std::io::Error::other(e.to_string()));
+            }
+        };
+
+        let mut overlapped = OVERLAPPED {
+            hEvent: event,
+            ..Default::default()
+        };
+
+        let connect_res = ConnectNamedPipe(handle, Some(&mut overlapped));
+        match connect_res {
+            Ok(()) => {}
+            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => {
+                let mut connected = false;
+                while !stop_flag.load(Ordering::Relaxed) {
+                    if WaitForSingleObject(event, 50) == WAIT_OBJECT_0 {
+                        let mut transferred: u32 = 0;
+                        let _ = GetOverlappedResult(handle, &overlapped, &mut transferred, true);
+                        connected = true;
+                        break;
+                    }
+                }
+                if !connected {
+                    let _ = CancelIo(handle);
+                    let mut transferred: u32 = 0;
+                    // Drain pending I/O completion before `overlapped` leaves the stack
+                    let _ = GetOverlappedResult(handle, &overlapped, &mut transferred, true);
+                    let _ = CloseHandle(event);
+                    let _ = CloseHandle(handle);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "stopped while waiting for pipe client",
+                    ));
+                }
+            }
+            Err(e) => {
+                let _ = CloseHandle(event);
+                let _ = CloseHandle(handle);
+                return Err(std::io::Error::other(e.to_string()));
+            }
+        }
+
+        Ok(OverlappedPipeWriter {
+            handle,
+            event,
+            stop_flag: Arc::clone(stop_flag),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_capture_state_machine_transitions() {
+        assert!(CaptureEngine::validate_transition(CaptureState::Idle, CaptureState::Buffering).is_ok());
+        assert!(CaptureEngine::validate_transition(CaptureState::Buffering, CaptureState::Recording).is_ok());
+        assert!(CaptureEngine::validate_transition(CaptureState::Recording, CaptureState::Buffering).is_ok());
+        assert!(CaptureEngine::validate_transition(CaptureState::Buffering, CaptureState::Idle).is_ok());
+        assert!(CaptureEngine::validate_transition(CaptureState::Idle, CaptureState::Idle).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_overlapped_pipe_writer_roundtrip_and_cancel() {
+        // 1) Cancellation without client must return promptly without deadlocking
+        let cancel_pipe = format!(r"\\.\pipe\quickclipping_test_cancel_{}", Uuid::new_v4().simple());
+        let sf = Arc::new(AtomicBool::new(false));
+        let sf_trigger = Arc::clone(&sf);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            sf_trigger.store(true, Ordering::Relaxed);
+        });
+        let start = Instant::now();
+        let res = create_and_connect_named_pipe(&cancel_pipe, &sf);
+        t.join().unwrap();
+        assert!(res.is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // 2) Overlapped write_all round-trip with a real client reader
+        let rw_pipe = format!(r"\\.\pipe\quickclipping_test_rw_{}", Uuid::new_v4().simple());
+        let rw_pipe_client = rw_pipe.clone();
+        let sf2 = Arc::new(AtomicBool::new(false));
+        let sf2_srv = Arc::clone(&sf2);
+
+        let server = std::thread::spawn(move || {
+            let mut writer = create_and_connect_named_pipe(&rw_pipe, &sf2_srv).unwrap();
+            writer.write_all(b"QuickClipping-NV12-Payload").unwrap();
+        });
+
+        std::thread::sleep(Duration::from_millis(40));
+        let mut client = File::open(&rw_pipe_client).unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).unwrap();
+        server.join().unwrap();
+        assert_eq!(&buf, b"QuickClipping-NV12-Payload");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_start_and_stop_buffering_exits_cleanly() {
+        let mut engine = CaptureEngine::new();
+        let settings = AppSettings::default();
+        engine.start_buffering(&settings).unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        let t0 = Instant::now();
+        engine.stop();
+        let elapsed = t0.elapsed();
+        eprintln!("stop() finished in {:?}", elapsed);
+        assert!(elapsed < Duration::from_secs(3), "stop() took {:?}", elapsed);
+    }
+}

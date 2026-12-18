@@ -1,0 +1,81 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildRippleLayout,
+  createInitialEditorState,
+  editorReducer,
+  getKeptDuration,
+  sourceToVisualTime,
+  visualToSourceTime,
+} from "./editorReducer";
+
+describe("editorReducer", () => {
+  it("turns deleted clips into selectable blank spaces and removes blanks individually or via DELETE_ALL_BLANKS", () => {
+    let state = createInitialEditorState(30);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    state = editorReducer(state, { type: "SPLIT_AT", time: 20 });
+
+    expect(state.clips).toEqual([
+      { kind: "clip", start: 0, end: 10 },
+      { kind: "clip", start: 10, end: 20 },
+      { kind: "clip", start: 20, end: 30 },
+    ]);
+
+    // Trim the second clip inward — trimmed region becomes a selectable blank space
+    state = editorReducer(state, { type: "TRIM_CLIP_START", index: 1, value: 12 });
+    expect(state.clips[1]).toEqual({ kind: "blank", start: 10, end: 12 });
+    expect(state.clips[2]).toEqual({ kind: "clip", start: 12, end: 20 });
+    expect(getKeptDuration(state.timeline)).toBeCloseTo(28, 2);
+
+    // Deleting the trimmed middle clip merges its blank with the adjacent blank space
+    state = editorReducer(state, { type: "DELETE_CLIP", index: 2 });
+    expect(state.clips).toHaveLength(3);
+    expect(state.clips[1]).toEqual({ kind: "blank", start: 10, end: 20 });
+    expect(getKeptDuration(state.timeline)).toBeCloseTo(20, 2);
+
+    // Deleting that selected blank space snaps later clip back
+    state = editorReducer(state, { type: "DELETE_CLIP", index: 1 });
+    expect(state.clips).toEqual([
+      { kind: "clip", start: 0, end: 10 },
+      { kind: "clip", start: 20, end: 30 },
+    ]);
+
+    // Undo restores the blank space; DELETE_ALL_BLANKS removes all blanks at once
+    state = editorReducer(state, { type: "UNDO" });
+    expect(state.clips[1].kind).toBe("blank");
+    state = editorReducer(state, { type: "DELETE_ALL_BLANKS" });
+    expect(state.clips).toHaveLength(2);
+    expect(state.clips.every((c) => c.kind === "clip")).toBe(true);
+
+    // Cannot delete the last remaining clip
+    const single = createInitialEditorState(10);
+    expect(editorReducer(single, { type: "DELETE_CLIP", index: 0 }).clips).toHaveLength(1);
+  });
+
+  it("derives EditTimeline cuts cleanly from blank spaces", () => {
+    let state = createInitialEditorState(20);
+    state = editorReducer(state, { type: "ADD_CUT", range: { start: 4, end: 8 } });
+    state = editorReducer(state, { type: "ADD_CUT", range: { start: 7, end: 11 } });
+    expect(state.timeline.cuts).toEqual([{ start: 4, end: 11 }]);
+
+    state = editorReducer(state, { type: "TRIM_CLIP_START", index: 0, value: 2 });
+    expect(state.timeline.trimStart).toBeCloseTo(2, 2);
+    expect(getKeptDuration(state.timeline)).toBeCloseTo(11, 2);
+  });
+
+  it("snaps clips after deleting blanks and round-trips visual/source time", () => {
+    let state = createInitialEditorState(30);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    state = editorReducer(state, { type: "SPLIT_AT", time: 20 });
+    state = editorReducer(state, { type: "DELETE_CLIP", index: 1 });
+    state = editorReducer(state, { type: "DELETE_ALL_BLANKS" });
+
+    const layout = buildRippleLayout(state.clips);
+    expect(layout.keptSegments).toHaveLength(2);
+    expect(layout.keptSegments[0]).toMatchObject({ kind: "clip", visualStart: 0, visualEnd: 10 });
+    expect(layout.keptSegments[1]).toMatchObject({ kind: "clip", visualStart: 10, visualEnd: 20 });
+    expect(layout.totalVisualDuration).toBeCloseTo(20, 2);
+
+    expect(sourceToVisualTime(25, layout)).toBeCloseTo(15, 2);
+    expect(visualToSourceTime(15, layout)).toBeCloseTo(25, 2);
+  });
+});

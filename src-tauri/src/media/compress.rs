@@ -1,0 +1,1066 @@
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ExportError {
+    #[error("Invalid timeline: {0}")]
+    InvalidTimeline(String),
+    #[error("Invalid target size: {0}")]
+    InvalidTargetSize(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("FFmpeg export failed: {0}")]
+    FfmpegFailed(String),
+    #[error("Export cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TimeRange {
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditTimeline {
+    pub total_duration: f64,
+    pub trim_start: f64,
+    pub trim_end: f64,
+    pub cuts: Vec<TimeRange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrackMix {
+    pub track_index: usize,
+    pub label: String,
+    pub muted: bool,
+    pub volume: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportRequest {
+    pub input_path: String,
+    pub output_path: String,
+    pub timeline: EditTimeline,
+    pub audio_tracks: Vec<AudioTrackMix>,
+    /// Desired max file size in decimal MB (1 MB = 1,000,000 bytes). None = original quality.
+    pub target_mb: Option<f64>,
+    pub allow_auto_downscale: bool,
+    pub use_cpu_two_pass: bool,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub source_fps: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CompressionPlan {
+    pub kept_duration_secs: f64,
+    pub target_bytes: Option<u64>,
+    pub video_kbps: Option<u32>,
+    pub audio_kbps: u32,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub output_fps: f64,
+    pub bpp: Option<f64>,
+    pub all_audio_muted: bool,
+    pub stream_copy: bool,
+    #[serde(default)]
+    pub needs_scale: bool,
+    #[serde(default)]
+    pub needs_fps_filter: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    pub output_path: String,
+    pub bytes_written: u64,
+    pub kept_duration_secs: f64,
+    pub retried_for_size: bool,
+    pub plan: CompressionPlan,
+}
+
+const MIN_SEGMENT_SECS: f64 = 0.05;
+const CONTAINER_SAFETY_FACTOR: f64 = 0.975;
+const MIN_COMFORTABLE_BPP: f64 = 0.045;
+
+/// Resolves non-overlapping kept segments inside `[trim_start, trim_end]` minus any `cuts`.
+pub fn resolve_kept_segments(timeline: &EditTimeline) -> Result<Vec<TimeRange>, ExportError> {
+    if !timeline.total_duration.is_finite() || timeline.total_duration <= 0.0 {
+        return Err(ExportError::InvalidTimeline(
+            "total_duration must be positive".into(),
+        ));
+    }
+
+    let start = timeline.trim_start.clamp(0.0, timeline.total_duration);
+    let end = timeline.trim_end.clamp(0.0, timeline.total_duration);
+    if end - start < MIN_SEGMENT_SECS {
+        return Err(ExportError::InvalidTimeline(
+            "trim range is empty or too short".into(),
+        ));
+    }
+
+    let mut cuts: Vec<TimeRange> = timeline
+        .cuts
+        .iter()
+        .filter_map(|c| {
+            let cs = c.start.clamp(start, end);
+            let ce = c.end.clamp(start, end);
+            if ce > cs {
+                Some(TimeRange { start: cs, end: ce })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    cuts.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+    // Merge overlapping or touching cuts
+    let mut merged: Vec<TimeRange> = Vec::new();
+    for cut in cuts {
+        if let Some(last) = merged.last_mut() {
+            if cut.start <= last.end + 1e-4 {
+                last.end = last.end.max(cut.end);
+                continue;
+            }
+        }
+        merged.push(cut);
+    }
+
+    let mut kept = Vec::new();
+    let mut cursor = start;
+    for cut in merged {
+        if cut.start - cursor >= MIN_SEGMENT_SECS {
+            kept.push(TimeRange {
+                start: cursor,
+                end: cut.start,
+            });
+        }
+        cursor = cursor.max(cut.end);
+    }
+    if end - cursor >= MIN_SEGMENT_SECS {
+        kept.push(TimeRange {
+            start: cursor,
+            end,
+        });
+    }
+
+    if kept.is_empty() {
+        return Err(ExportError::InvalidTimeline(
+            "all content was cut out".into(),
+        ));
+    }
+
+    Ok(kept)
+}
+
+/// Computes an exact target-MB compression plan with adaptive audio bitrate and BPP resolution ladder.
+pub fn compute_compression_plan(
+    kept_segments: &[TimeRange],
+    audio_tracks: &[AudioTrackMix],
+    target_mb: Option<f64>,
+    allow_auto_downscale: bool,
+    source_width: u32,
+    source_height: u32,
+    source_fps: f64,
+    timeline: &EditTimeline,
+) -> Result<CompressionPlan, ExportError> {
+    let kept_duration_secs: f64 = kept_segments.iter().map(|s| s.end - s.start).sum();
+    if kept_duration_secs < MIN_SEGMENT_SECS {
+        return Err(ExportError::InvalidTimeline(
+            "kept duration is too short".into(),
+        ));
+    }
+
+    let src_w = (source_width.max(320)) & !1;
+    let src_h = (source_height.max(240)) & !1;
+    let src_fps = source_fps.clamp(15.0, 120.0);
+
+    let enabled_tracks: Vec<&AudioTrackMix> = audio_tracks
+        .iter()
+        .filter(|t| !t.muted && t.volume > 0.001)
+        .collect();
+    let all_audio_muted = enabled_tracks.is_empty();
+
+    let is_uncut_full = kept_segments.len() == 1
+        && kept_segments[0].start <= 0.02
+        && (timeline.total_duration - kept_segments[0].end).abs() <= 0.02;
+    let audio_is_untouched = audio_tracks.len() <= 1
+        && enabled_tracks.len() == audio_tracks.len()
+        && enabled_tracks.iter().all(|t| (t.volume - 1.0).abs() < 0.01);
+
+    let Some(mb) = target_mb else {
+        return Ok(CompressionPlan {
+            kept_duration_secs,
+            target_bytes: None,
+            video_kbps: None,
+            audio_kbps: if all_audio_muted { 0 } else { 160 },
+            output_width: src_w,
+            output_height: src_h,
+            output_fps: src_fps,
+            bpp: None,
+            all_audio_muted,
+            stream_copy: is_uncut_full && audio_is_untouched,
+            needs_scale: false,
+            needs_fps_filter: false,
+        });
+    };
+
+    if !mb.is_finite() || mb < 0.5 || mb > 4096.0 {
+        return Err(ExportError::InvalidTargetSize(
+            "target_mb must be between 0.5 and 4096 MB".into(),
+        ));
+    }
+
+    // Decimal MB (1 MB = 1,000,000 bytes) — strictly safer than binary MiB upload limits.
+    let target_bytes = (mb * 1_000_000.0).round() as u64;
+    let total_budget_bps = (target_bytes as f64 * 8.0 * CONTAINER_SAFETY_FACTOR) / kept_duration_secs;
+
+    let audio_kbps: u32 = if all_audio_muted {
+        0
+    } else if total_budget_bps < 700_000.0 {
+        64
+    } else if total_budget_bps < 1_200_000.0 {
+        96
+    } else {
+        128
+    };
+
+    let video_kbps = ((total_budget_bps / 1000.0) - audio_kbps as f64)
+        .max(150.0)
+        .min(50_000.0)
+        .floor() as u32;
+
+    // Smart BPP quality ladder (never upscales above source)
+    let mut out_w = src_w;
+    let mut out_h = src_h;
+    let mut out_fps = src_fps;
+
+    let calc_bpp = |w: u32, h: u32, fps: f64| -> f64 {
+        (video_kbps as f64 * 1000.0) / (w as f64 * h as f64 * fps)
+    };
+
+    if allow_auto_downscale {
+        let scale_for_height = |target_h: u32| -> (u32, u32) {
+            let h = src_h.min(target_h) & !1;
+            let w = (((src_w as f64) * (h as f64) / (src_h as f64)).round() as u32).max(320) & !1;
+            (w, h)
+        };
+        let (w720, h720) = scale_for_height(720);
+        let (w480, h480) = scale_for_height(480);
+        let ladder: [(u32, u32, f64); 5] = [
+            (src_w, src_h, src_fps),
+            (src_w, src_h, src_fps.min(30.0)),
+            (w720, h720, src_fps),
+            (w720, h720, src_fps.min(30.0)),
+            (w480, h480, src_fps.min(30.0)),
+        ];
+        for (cw, ch, cfps) in ladder {
+            let ew = cw & !1;
+            let eh = ch & !1;
+            out_w = ew;
+            out_h = eh;
+            out_fps = cfps;
+            if calc_bpp(ew, eh, cfps) >= MIN_COMFORTABLE_BPP {
+                break;
+            }
+        }
+    }
+
+    let final_bpp = calc_bpp(out_w, out_h, out_fps);
+
+    Ok(CompressionPlan {
+        kept_duration_secs,
+        target_bytes: Some(target_bytes),
+        video_kbps: Some(video_kbps),
+        audio_kbps,
+        output_width: out_w,
+        output_height: out_h,
+        output_fps: out_fps,
+        bpp: Some(final_bpp),
+        all_audio_muted,
+        stream_copy: false,
+        needs_scale: out_w != src_w || out_h != src_h,
+        needs_fps_filter: (out_fps - src_fps).abs() > 0.5,
+    })
+}
+
+/// Computes a tightened video bitrate when a VBR pass overshoots `target_bytes`.
+pub fn compute_overshoot_retry_kbps(
+    prev_video_kbps: u32,
+    actual_bytes: u64,
+    target_bytes: u64,
+) -> u32 {
+    if actual_bytes == 0 || target_bytes == 0 {
+        return prev_video_kbps.max(100);
+    }
+    let scale = (target_bytes as f64 * 0.95) / actual_bytes as f64;
+    let scaled = (prev_video_kbps as f64 * scale).floor() as u32;
+    scaled.clamp(100, prev_video_kbps.saturating_sub(40).max(100))
+}
+
+/// Builds complete FFmpeg CLI arguments for lossless copy, multi-cut NVENC, or Target-MB export.
+pub fn build_ffmpeg_export_args(
+    input_path: &Path,
+    output_path: &Path,
+    kept_segments: &[TimeRange],
+    audio_tracks: &[AudioTrackMix],
+    plan: &CompressionPlan,
+    use_cpu_encoder: bool,
+    override_video_kbps: Option<u32>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+    ];
+
+    if plan.stream_copy {
+        args.extend([
+            "-i".into(),
+            input_path.to_string_lossy().to_string(),
+            "-map".into(),
+            "0".into(),
+            "-c".into(),
+            "copy".into(),
+            "-movflags".into(),
+            "+faststart".into(),
+            output_path.to_string_lossy().to_string(),
+        ]);
+        return args;
+    }
+
+    let enabled_tracks: Vec<&AudioTrackMix> = audio_tracks
+        .iter()
+        .filter(|t| !t.muted && t.volume > 0.001)
+        .collect();
+
+    let mut filter_parts: Vec<String> = Vec::new();
+    let mut v_labels: Vec<String> = Vec::new();
+
+    // Seek directly to each kept segment (up to 16 segments) so FFmpeg never decodes
+    // deleted middle sections or pays GPU->CPU->GPU hwaccel roundtrip overhead.
+    let use_per_segment_seek = !kept_segments.is_empty() && kept_segments.len() <= 16;
+
+    if use_per_segment_seek {
+        for (i, seg) in kept_segments.iter().enumerate() {
+            let dur = (seg.end - seg.start).max(0.01);
+            args.extend([
+                "-ss".into(),
+                format!("{:.6}", seg.start.max(0.0)),
+                "-t".into(),
+                format!("{dur:.6}"),
+                "-i".into(),
+                input_path.to_string_lossy().to_string(),
+            ]);
+            filter_parts.push(format!("[{i}:v]setpts=PTS-STARTPTS[v{i}]"));
+            v_labels.push(format!("[v{i}]"));
+        }
+    } else {
+        let first_start = kept_segments.first().map(|s| s.start).unwrap_or(0.0);
+        let last_end = kept_segments.last().map(|s| s.end).unwrap_or(0.0);
+        let seek_offset = if first_start > 0.25 { first_start } else { 0.0 };
+        if seek_offset > 0.0 {
+            args.extend(["-ss".into(), format!("{seek_offset:.6}")]);
+        }
+        if last_end > seek_offset {
+            let span = (last_end - seek_offset) + 0.2;
+            args.extend(["-t".into(), format!("{span:.6}")]);
+        }
+        args.extend(["-i".into(), input_path.to_string_lossy().to_string()]);
+        for (i, seg) in kept_segments.iter().enumerate() {
+            let rel_start = (seg.start - seek_offset).max(0.0);
+            let rel_end = (seg.end - seek_offset).max(rel_start + 0.01);
+            filter_parts.push(format!(
+                "[0:v]trim=start={rel_start:.6}:end={rel_end:.6},setpts=PTS-STARTPTS[v{i}]"
+            ));
+            v_labels.push(format!("[v{i}]"));
+        }
+    }
+
+    let mut v_post_filters: Vec<String> = Vec::new();
+    if plan.needs_scale {
+        v_post_filters.push(format!(
+            "scale={}:{}:flags=lanczos",
+            plan.output_width, plan.output_height
+        ));
+    }
+    if plan.needs_fps_filter {
+        v_post_filters.push(format!("fps={:.3}", plan.output_fps));
+    }
+    let post_chain = v_post_filters.join(",");
+
+    if kept_segments.len() == 1 {
+        if post_chain.is_empty() {
+            if let Some(last) = filter_parts.last_mut() {
+                *last = last.replace("[v0]", "[vout]");
+            }
+        } else {
+            filter_parts.push(format!("[v0]{post_chain}[vout]"));
+        }
+    } else if post_chain.is_empty() {
+        filter_parts.push(format!(
+            "{}concat=n={}:v=1:a=0[vout]",
+            v_labels.join(""),
+            kept_segments.len()
+        ));
+    } else {
+        filter_parts.push(format!(
+            "{}concat=n={}:v=1:a=0,{post_chain}[vout]",
+            v_labels.join(""),
+            kept_segments.len()
+        ));
+    }
+
+    // Audio filter graph: trim+asetpts each enabled track per segment, concat per track, then amix(normalize=0)
+    if !enabled_tracks.is_empty() {
+        let first_start = kept_segments.first().map(|s| s.start).unwrap_or(0.0);
+        let seek_offset = if !use_per_segment_seek && first_start > 0.25 {
+            first_start
+        } else {
+            0.0
+        };
+        let mut mixed_inputs: Vec<String> = Vec::new();
+        for (ti, track) in enabled_tracks.iter().enumerate() {
+            let mut seg_labels = Vec::new();
+            for (si, seg) in kept_segments.iter().enumerate() {
+                if use_per_segment_seek {
+                    filter_parts.push(format!(
+                        "[{si}:a:{}]asetpts=PTS-STARTPTS[a{ti}_{si}]",
+                        track.track_index
+                    ));
+                } else {
+                    let rel_start = (seg.start - seek_offset).max(0.0);
+                    let rel_end = (seg.end - seek_offset).max(rel_start + 0.01);
+                    filter_parts.push(format!(
+                        "[0:a:{}]atrim=start={rel_start:.6}:end={rel_end:.6},asetpts=PTS-STARTPTS[a{ti}_{si}]",
+                        track.track_index
+                    ));
+                }
+                seg_labels.push(format!("[a{ti}_{si}]"));
+            }
+            let vol = track.volume.clamp(0.0, 2.0);
+            if kept_segments.len() == 1 {
+                filter_parts.push(format!("[a{ti}_0]volume={vol:.3}[at{ti}]"));
+            } else {
+                filter_parts.push(format!(
+                    "{}concat=n={}:v=0:a=1,volume={vol:.3}[at{ti}]",
+                    seg_labels.join(""),
+                    kept_segments.len()
+                ));
+            }
+            mixed_inputs.push(format!("[at{ti}]"));
+        }
+
+        if mixed_inputs.len() == 1 {
+            filter_parts.push("[at0]alimiter=limit=0.95[aout]".to_string());
+        } else {
+            filter_parts.push(format!(
+                "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]",
+                mixed_inputs.join(""),
+                mixed_inputs.len()
+            ));
+        }
+    }
+
+    args.push("-filter_complex".into());
+    args.push(filter_parts.join(";"));
+    args.extend(["-map".into(), "[vout]".into()]);
+
+    if enabled_tracks.is_empty() {
+        args.push("-an".into());
+    } else {
+        args.extend([
+            "-map".into(),
+            "[aout]".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            format!("{}k", plan.audio_kbps),
+            "-ac".into(),
+            "2".into(),
+            "-ar".into(),
+            "48000".into(),
+        ]);
+    }
+
+    let video_kbps = override_video_kbps.or(plan.video_kbps);
+    if use_cpu_encoder {
+        args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "medium".into()]);
+        if let Some(vk) = video_kbps {
+            let maxrate = ((vk as f64) * 1.15).round() as u32;
+            let bufsize = vk * 2;
+            args.extend([
+                "-b:v".into(),
+                format!("{vk}k"),
+                "-maxrate".into(),
+                format!("{maxrate}k"),
+                "-bufsize".into(),
+                format!("{bufsize}k"),
+            ]);
+        } else {
+            args.extend(["-crf".into(), "19".into()]);
+        }
+    } else if let Some(vk) = video_kbps {
+        let maxrate = ((vk as f64) * 1.15).round() as u32;
+        let bufsize = vk * 2;
+        args.extend([
+            "-c:v".into(),
+            "h264_nvenc".into(),
+            "-preset".into(),
+            "p3".into(),
+            "-spatial-aq".into(),
+            "1".into(),
+            "-rc".into(),
+            "vbr".into(),
+            "-multipass".into(),
+            "qres".into(),
+            "-b:v".into(),
+            format!("{vk}k"),
+            "-maxrate".into(),
+            format!("{maxrate}k"),
+            "-bufsize".into(),
+            format!("{bufsize}k"),
+        ]);
+    } else {
+        args.extend([
+            "-c:v".into(),
+            "h264_nvenc".into(),
+            "-preset".into(),
+            "p1".into(),
+            "-tune".into(),
+            "hq".into(),
+            "-rc".into(),
+            "vbr".into(),
+            "-cq".into(),
+            "19".into(),
+        ]);
+    }
+
+    args.extend([
+        "-pix_fmt".into(),
+        "yuv420p".into(),
+        "-color_range".into(),
+        "tv".into(),
+        "-colorspace".into(),
+        "bt709".into(),
+        "-color_primaries".into(),
+        "bt709".into(),
+        "-color_trc".into(),
+        "bt709".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        output_path.to_string_lossy().to_string(),
+    ]);
+
+    args
+}
+
+/// Runs FFmpeg export with progress callback (`0.0..=1.0`) and automatic Target-MB overshoot retry guard.
+pub fn execute_export<F>(
+    ffmpeg_exe: &Path,
+    req: &ExportRequest,
+    on_progress: F,
+) -> Result<ExportResult, ExportError>
+where
+    F: FnMut(f32) + Send,
+{
+    let never_cancel = Arc::new(AtomicBool::new(false));
+    execute_export_cancellable(ffmpeg_exe, req, never_cancel, on_progress)
+}
+
+/// Runs FFmpeg export with cooperative instant cancellation (kills FFmpeg and removes temp output).
+pub fn execute_export_cancellable<F>(
+    ffmpeg_exe: &Path,
+    req: &ExportRequest,
+    cancel_flag: Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<ExportResult, ExportError>
+where
+    F: FnMut(f32) + Send,
+{
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err(ExportError::Cancelled);
+    }
+
+    let kept = resolve_kept_segments(&req.timeline)?;
+    let plan = compute_compression_plan(
+        &kept,
+        &req.audio_tracks,
+        req.target_mb,
+        req.allow_auto_downscale,
+        req.source_width,
+        req.source_height,
+        req.source_fps,
+        &req.timeline,
+    )?;
+
+    let input_path = PathBuf::from(&req.input_path);
+    let output_path = PathBuf::from(&req.output_path);
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let tmp_path = output_path.with_extension("export.tmp.mp4");
+    let args = build_ffmpeg_export_args(
+        &input_path,
+        &tmp_path,
+        &kept,
+        &req.audio_tracks,
+        &plan,
+        req.use_cpu_two_pass,
+        None,
+    );
+
+    if let Err(e) = run_ffmpeg_with_progress(
+        ffmpeg_exe,
+        &args,
+        plan.kept_duration_secs,
+        &cancel_flag,
+        &mut on_progress,
+    ) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ExportError::Cancelled);
+    }
+
+    let mut actual_bytes = std::fs::metadata(&tmp_path)?.len();
+    let mut retried_for_size = false;
+
+    if let (Some(target_bytes), Some(vk)) = (plan.target_bytes, plan.video_kbps) {
+        if actual_bytes > target_bytes {
+            retried_for_size = true;
+            let retry_vk = compute_overshoot_retry_kbps(vk, actual_bytes, target_bytes);
+            let retry_args = build_ffmpeg_export_args(
+                &input_path,
+                &tmp_path,
+                &kept,
+                &req.audio_tracks,
+                &plan,
+                req.use_cpu_two_pass,
+                Some(retry_vk),
+            );
+            if let Err(e) = run_ffmpeg_with_progress(
+                ffmpeg_exe,
+                &retry_args,
+                plan.kept_duration_secs,
+                &cancel_flag,
+                &mut on_progress,
+            ) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(e);
+            }
+            actual_bytes = std::fs::metadata(&tmp_path)?.len();
+        }
+    }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ExportError::Cancelled);
+    }
+
+    crate::sys::replace_file_atomically(&tmp_path, &output_path)?;
+    on_progress(1.0);
+
+    Ok(ExportResult {
+        output_path: output_path.to_string_lossy().to_string(),
+        bytes_written: actual_bytes,
+        kept_duration_secs: plan.kept_duration_secs,
+        retried_for_size,
+        plan,
+    })
+}
+
+fn run_ffmpeg_with_progress<F>(
+    ffmpeg_exe: &Path,
+    args: &[String],
+    total_duration_secs: f64,
+    cancel_flag: &Arc<AtomicBool>,
+    on_progress: &mut F,
+) -> Result<(), ExportError>
+where
+    F: FnMut(f32) + Send,
+{
+    let mut child = crate::sys::hidden_command(ffmpeg_exe)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    // Drain stderr on a small thread so FFmpeg never deadlocks on a full stderr pipe
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = stderr.read_to_string(&mut buf);
+            buf
+        })
+    });
+
+    // Read progress lines on a scoped thread while polling cancel_flag every 40ms
+    let stdout_pipe = child.stdout.take();
+    let total_us = (total_duration_secs * 1_000_000.0).max(1.0);
+    let mut cancelled = false;
+    let mut exit_status = None;
+
+    std::thread::scope(|s| {
+        if let Some(stdout) = stdout_pipe {
+            s.spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(val) = line.strip_prefix("out_time_us=") {
+                        if let Ok(us) = val.trim().parse::<f64>() {
+                            let pct = (us / total_us).clamp(0.0, 0.99) as f32;
+                            on_progress(pct);
+                        }
+                    }
+                }
+            });
+        }
+
+        loop {
+            if cancel_flag.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                cancelled = true;
+                break;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => {
+                    exit_status = Some(st);
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                Err(_) => break,
+            }
+        }
+    });
+
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if cancelled {
+        return Err(ExportError::Cancelled);
+    }
+
+    let status = match exit_status {
+        Some(st) => st,
+        None => child.wait()?,
+    };
+    if !status.success() {
+        return Err(ExportError::FfmpegFailed(stderr_text));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::resolve_sidecar_binary;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    fn sample_tracks() -> Vec<AudioTrackMix> {
+        vec![
+            AudioTrackMix {
+                track_index: 0,
+                label: "Game/System".into(),
+                muted: false,
+                volume: 1.0,
+            },
+            AudioTrackMix {
+                track_index: 1,
+                label: "Mic".into(),
+                muted: false,
+                volume: 1.0,
+            },
+            AudioTrackMix {
+                track_index: 2,
+                label: "Voice App".into(),
+                muted: true,
+                volume: 1.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn test_resolve_kept_segments_merges_overlaps_and_clamps_bounds() {
+        let tl = EditTimeline {
+            total_duration: 20.0,
+            trim_start: 2.0,
+            trim_end: 18.0,
+            cuts: vec![
+                TimeRange { start: 5.0, end: 8.0 },
+                TimeRange { start: 7.0, end: 10.0 }, // overlaps
+                TimeRange { start: 0.0, end: 3.0 },  // clamps to trim_start=2..3
+            ],
+        };
+        let kept = resolve_kept_segments(&tl).unwrap();
+        assert_eq!(
+            kept,
+            vec![
+                TimeRange { start: 3.0, end: 5.0 },
+                TimeRange { start: 10.0, end: 18.0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_compression_plan_fits_20mb_budget_and_steps_down_bpp() {
+        // 150s clip into 20 MB -> ~1040 kbps total -> BPP at 1080p60 is tiny -> must step down!
+        let segs = vec![TimeRange { start: 0.0, end: 150.0 }];
+        let tl = EditTimeline {
+            total_duration: 150.0,
+            trim_start: 0.0,
+            trim_end: 150.0,
+            cuts: vec![],
+        };
+        let plan = compute_compression_plan(
+            &segs,
+            &sample_tracks(),
+            Some(20.0),
+            true,
+            1920,
+            1080,
+            60.0,
+            &tl,
+        )
+        .unwrap();
+
+        assert_eq!(plan.target_bytes, Some(20_000_000));
+        assert!(plan.video_kbps.unwrap() < 1000);
+        assert!(plan.output_height <= 720, "expected BPP step-down, got {}p", plan.output_height);
+        assert!(plan.audio_kbps <= 96);
+    }
+
+    #[test]
+    fn test_compression_plan_handles_muted_audio_and_extreme_durations() {
+        let mut tracks = sample_tracks();
+        for t in &mut tracks {
+            t.muted = true;
+        }
+        let segs = vec![TimeRange { start: 0.0, end: 300.0 }];
+        let tl = EditTimeline {
+            total_duration: 300.0,
+            trim_start: 0.0,
+            trim_end: 300.0,
+            cuts: vec![],
+        };
+        let plan = compute_compression_plan(
+            &segs,
+            &tracks,
+            Some(10.0),
+            true,
+            1920,
+            1080,
+            60.0,
+            &tl,
+        )
+        .unwrap();
+
+        assert!(plan.all_audio_muted);
+        assert_eq!(plan.audio_kbps, 0);
+        assert!(plan.video_kbps.unwrap() >= 150);
+    }
+
+    #[test]
+    fn test_bpp_downscale_preserves_ultrawide_aspect_ratio() {
+        let segs = vec![TimeRange { start: 0.0, end: 120.0 }];
+        let tl = EditTimeline {
+            total_duration: 120.0,
+            trim_start: 0.0,
+            trim_end: 120.0,
+            cuts: vec![],
+        };
+        let plan = compute_compression_plan(
+            &segs,
+            &sample_tracks(),
+            Some(15.0),
+            true,
+            2560,
+            1080,
+            60.0,
+            &tl,
+        )
+        .unwrap();
+
+        let src_ar = 2560.0 / 1080.0;
+        let out_ar = (plan.output_width as f64) / (plan.output_height as f64);
+        assert!(
+            (src_ar - out_ar).abs() < 0.02,
+            "ultrawide aspect ratio distorted: {src_ar} vs {out_ar} ({}x{})",
+            plan.output_width,
+            plan.output_height
+        );
+    }
+
+    #[test]
+    fn test_overshoot_correction_scales_bitrate_below_target() {
+        let retry = compute_overshoot_retry_kbps(2000, 21_500_000, 20_000_000);
+        assert!(retry < 1800 && retry >= 100);
+    }
+
+    #[test]
+    fn test_ffmpeg_filter_graph_includes_pts_reset_and_normalize_zero() {
+        let segs = vec![
+            TimeRange { start: 0.0, end: 2.0 },
+            TimeRange { start: 4.0, end: 6.0 },
+        ];
+        let tl = EditTimeline {
+            total_duration: 6.0,
+            trim_start: 0.0,
+            trim_end: 6.0,
+            cuts: vec![TimeRange { start: 2.0, end: 4.0 }],
+        };
+        let tracks = sample_tracks();
+        let plan = compute_compression_plan(
+            &segs,
+            &tracks,
+            Some(5.0),
+            false,
+            1920,
+            1080,
+            60.0,
+            &tl,
+        )
+        .unwrap();
+
+        let args = build_ffmpeg_export_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &segs,
+            &tracks,
+            &plan,
+            false,
+            None,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("setpts=PTS-STARTPTS"));
+        assert!(joined.contains("asetpts=PTS-STARTPTS"));
+        assert!(joined.contains("amix=inputs=2:duration=longest:dropout_transition=0:normalize=0"));
+        assert!(joined.contains("-maxrate"));
+        assert!(joined.contains("-bufsize"));
+        assert!(joined.contains("h264_nvenc"));
+    }
+
+    #[test]
+    fn test_synthetic_ffmpeg_multi_cut_and_target_mb_export() {
+        let ffmpeg = resolve_sidecar_binary("ffmpeg");
+        let ffprobe = resolve_sidecar_binary("ffprobe");
+        assert!(ffmpeg.exists() && ffprobe.exists());
+
+        let dir = tempdir().unwrap();
+        let input = dir.path().join("synthetic_3track.mp4");
+        let output = dir.path().join("exported_2mb.mp4");
+
+        // Generate 6s 1080p60 video + 3 distinct audio tone tracks
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1080:rate=60:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:sample_rate=48000:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=1320:sample_rate=48000:duration=6",
+                "-map",
+                "0:v",
+                "-map",
+                "1:a",
+                "-map",
+                "2:a",
+                "-map",
+                "3:a",
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p1",
+                "-b:v",
+                "8M",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+            ])
+            .arg(&input)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to generate synthetic 3-track clip");
+
+        let req = ExportRequest {
+            input_path: input.to_string_lossy().to_string(),
+            output_path: output.to_string_lossy().to_string(),
+            timeline: EditTimeline {
+                total_duration: 6.0,
+                trim_start: 0.0,
+                trim_end: 6.0,
+                cuts: vec![TimeRange { start: 2.0, end: 4.0 }],
+            },
+            audio_tracks: sample_tracks(),
+            target_mb: Some(2.0),
+            allow_auto_downscale: true,
+            use_cpu_two_pass: false,
+            source_width: 1920,
+            source_height: 1080,
+            source_fps: 60.0,
+        };
+
+        let mut last_pct = 0.0f32;
+        let res = execute_export(&ffmpeg, &req, |p| last_pct = p).unwrap();
+        assert_eq!(last_pct, 1.0);
+        assert!(
+            res.bytes_written <= 2_000_000,
+            "exported size {} exceeded 2,000,000 bytes!",
+            res.bytes_written
+        );
+        assert!(res.bytes_written > 100_000, "exported file unexpectedly tiny");
+
+        // Verify exact trimmed duration via ffprobe (~4.0s)
+        let probe = Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(&output)
+            .output()
+            .unwrap();
+        let dur: f64 = String::from_utf8_lossy(&probe.stdout).trim().parse().unwrap();
+        assert!((dur - 4.0).abs() < 0.25, "expected ~4.0s duration, got {dur}");
+    }
+}

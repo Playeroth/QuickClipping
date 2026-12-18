@@ -1,0 +1,1103 @@
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+pub const AUDIO_CHANNELS: u16 = 2;
+/// 10 ms at 48 kHz stereo = 480 frames = 960 i16 samples = 1920 bytes
+pub const CHUNK_FRAMES: usize = 480;
+pub const CHUNK_SAMPLES: usize = CHUNK_FRAMES * (AUDIO_CHANNELS as usize);
+pub const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
+/// Maximum simultaneous auto-isolated per-app audio tracks (+1 dedicated Microphone track).
+pub const MAX_APP_AUDIO_SLOTS: usize = 8;
+/// PCM peak magnitude above which a 10ms chunk is considered non-silent (~ -60 dBFS).
+pub const AUDIBLE_PEAK_THRESHOLD: u16 = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignedApp {
+    pub exe_lower: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredAudioApp {
+    pub exe_lower: String,
+    pub display_name: String,
+    pub root_pid: u32,
+    pub is_active: bool,
+}
+
+#[derive(Debug)]
+pub struct AudioSlotState {
+    pub pid: AtomicU32,
+    /// Elapsed ms since session start when this slot last produced audible PCM (0 = never).
+    pub last_active_ms: AtomicU64,
+    /// Whether this slot produced audible PCM during the current manual recording.
+    pub active_in_manual: AtomicBool,
+    /// Assigned application metadata (for app slots; `None` if unassigned).
+    pub app: Mutex<Option<AssignedApp>>,
+}
+
+impl AudioSlotState {
+    pub fn new() -> Self {
+        Self {
+            pid: AtomicU32::new(0),
+            last_active_ms: AtomicU64::new(0),
+            active_in_manual: AtomicBool::new(false),
+            app: Mutex::new(None),
+        }
+    }
+
+    pub fn with_label(exe_lower: &str, display_name: &str) -> Self {
+        Self {
+            pid: AtomicU32::new(0),
+            last_active_ms: AtomicU64::new(0),
+            active_in_manual: AtomicBool::new(false),
+            app: Mutex::new(Some(AssignedApp {
+                exe_lower: exe_lower.to_string(),
+                display_name: display_name.to_string(),
+            })),
+        }
+    }
+}
+
+impl Default for AudioSlotState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Converts an executable filename (e.g. `browser.exe`, `GameClient.exe`) into a clean UI label.
+pub fn friendly_app_name(exe_name: &str) -> String {
+    let trimmed = exe_name.trim();
+    let stem = trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".EXE"))
+        .unwrap_or(trimmed);
+    if stem.is_empty() {
+        return "App".to_string();
+    }
+    // Capitalize first char if all-lowercase, otherwise preserve original CamelCase
+    if stem.chars().all(|c| !c.is_ascii_uppercase()) {
+        let mut chars = stem.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+            None => "App".to_string(),
+        }
+    } else {
+        stem.to_string()
+    }
+}
+
+/// Starting from a specific session PID, walks `parent_pid` up while the parent shares the same
+/// executable name so multi-process apps capture their full process tree.
+pub fn resolve_ancestor_root_for_pid(entries: &[ProcessEntry], pid: u32) -> Option<(u32, String)> {
+    let by_pid: HashMap<u32, &ProcessEntry> = entries.iter().map(|e| (e.pid, e)).collect();
+    let mut cur = *by_pid.get(&pid)?;
+    let target_lower = cur.exe_name.to_ascii_lowercase();
+    let mut visited = 0usize;
+    while visited < 64 {
+        visited += 1;
+        if let Some(parent) = by_pid.get(&cur.parent_pid) {
+            if parent.pid != cur.pid && parent.exe_name.to_ascii_lowercase() == target_lower {
+                cur = *parent;
+                continue;
+            }
+        }
+        break;
+    }
+    Some((cur.pid, cur.exe_name.clone()))
+}
+
+/// Reconciles discovered audio-producing apps against the fixed pool of `AudioSlotState` slots.
+/// - Updates root PIDs for already-assigned apps.
+/// - Sets `pid = 0` when an app closes, preserving its display name until `evict_silence_ms` elapses
+///   so clips saved shortly after closing an app still retain its name.
+/// - Assigns new apps to empty or recyclable slots, prioritizing `is_active` apps.
+pub fn assign_audio_slots(
+    slots: &[Arc<AudioSlotState>],
+    discovered: &[DiscoveredAudioApp],
+    running_procs: &[ProcessEntry],
+    now_ms: u64,
+    evict_silence_ms: u64,
+) {
+    let discovered_by_exe: HashMap<&str, &DiscoveredAudioApp> = discovered
+        .iter()
+        .map(|d| (d.exe_lower.as_str(), d))
+        .collect();
+
+    // Step 1: Refresh existing slot assignments
+    for slot in slots {
+        let exe_opt = slot.app.lock().unwrap().as_ref().map(|a| a.exe_lower.clone());
+        let Some(exe_lower) = exe_opt else {
+            slot.pid.store(0, Ordering::Relaxed);
+            continue;
+        };
+        if let Some(d) = discovered_by_exe.get(exe_lower.as_str()) {
+            slot.pid.store(d.root_pid, Ordering::Relaxed);
+        } else if let Some(pid) = resolve_root_ancestor_pid(running_procs, &exe_lower) {
+            // App still running even if its audio session went temporarily dormant
+            slot.pid.store(pid, Ordering::Relaxed);
+        } else {
+            // App exited: stop loopback immediately, keep label until outside replay window
+            slot.pid.store(0, Ordering::Relaxed);
+            let last_ms = slot.last_active_ms.load(Ordering::Relaxed);
+            let in_manual = slot.active_in_manual.load(Ordering::Relaxed);
+            if !in_manual && (last_ms == 0 || now_ms.saturating_sub(last_ms) > evict_silence_ms) {
+                *slot.app.lock().unwrap() = None;
+                slot.last_active_ms.store(0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    // Step 2: Assign newly discovered apps (active sessions first)
+    let mut pending: Vec<&DiscoveredAudioApp> = discovered.iter().collect();
+    pending.sort_by(|a, b| b.is_active.cmp(&a.is_active));
+
+    for app in pending {
+        let already_assigned = slots.iter().any(|s| {
+            s.app
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|a| a.exe_lower == app.exe_lower)
+                .unwrap_or(false)
+        });
+        if already_assigned {
+            continue;
+        }
+
+        // Prefer an empty slot
+        let target_slot = slots
+            .iter()
+            .find(|s| s.app.lock().unwrap().is_none())
+            // Otherwise, if this app is actively making sound, recycle a slot that has never had audio and is not active
+            .or_else(|| {
+                if !app.is_active {
+                    return None;
+                }
+                slots.iter().find(|s| {
+                    let last_ms = s.last_active_ms.load(Ordering::Relaxed);
+                    let in_manual = s.active_in_manual.load(Ordering::Relaxed);
+                    let cur_exe = s.app.lock().unwrap().as_ref().map(|a| a.exe_lower.clone());
+                    let cur_is_active = cur_exe
+                        .as_deref()
+                        .and_then(|e| discovered_by_exe.get(e))
+                        .map(|d| d.is_active)
+                        .unwrap_or(false);
+                    !in_manual && last_ms == 0 && !cur_is_active
+                })
+            });
+
+        if let Some(slot) = target_slot {
+            *slot.app.lock().unwrap() = Some(AssignedApp {
+                exe_lower: app.exe_lower.clone(),
+                display_name: app.display_name.clone(),
+            });
+            slot.last_active_ms.store(0, Ordering::Relaxed);
+            slot.pid.store(app.root_pid, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Enumerates all applications with an audio session on the default Windows render device
+/// (excluding QuickClipping itself and Windows system sounds), deduplicated by executable name.
+#[cfg(windows)]
+pub fn enumerate_active_audio_apps(running_procs: &[ProcessEntry]) -> Vec<DiscoveredAudioApp> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::S_OK;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
+        IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    let self_pid = std::process::id();
+    let mut by_exe: HashMap<String, DiscoveredAudioApp> = HashMap::new();
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+        if let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        {
+            if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                if let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                    if let Ok(session_enum) = mgr.GetSessionEnumerator() {
+                        let count = session_enum.GetCount().unwrap_or(0);
+                        for i in 0..count {
+                            let Ok(ctrl) = session_enum.GetSession(i) else {
+                                continue;
+                            };
+                            let state = ctrl.GetState().unwrap_or(AudioSessionStateExpired);
+                            if state == AudioSessionStateExpired {
+                                continue;
+                            }
+                            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                                continue;
+                            };
+                            if ctrl2.IsSystemSoundsSession() == S_OK {
+                                continue;
+                            }
+                            let Ok(pid) = ctrl2.GetProcessId() else {
+                                continue;
+                            };
+                            if pid == 0 || pid == self_pid {
+                                continue;
+                            }
+                            let Some((root_pid, exe_name)) =
+                                resolve_ancestor_root_for_pid(running_procs, pid)
+                            else {
+                                continue;
+                            };
+                            let exe_lower = exe_name.to_ascii_lowercase();
+                            if exe_lower == "quickclipping.exe" {
+                                continue;
+                            }
+                            let is_active = state == AudioSessionStateActive;
+                            by_exe
+                                .entry(exe_lower.clone())
+                                .and_modify(|existing| {
+                                    if is_active {
+                                        existing.is_active = true;
+                                        existing.root_pid = root_pid;
+                                    }
+                                })
+                                .or_insert_with(|| DiscoveredAudioApp {
+                                    exe_lower,
+                                    display_name: friendly_app_name(&exe_name),
+                                    root_pid,
+                                    is_active,
+                                });
+                        }
+                    }
+                }
+            }
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+
+    let mut out: Vec<DiscoveredAudioApp> = by_exe.into_values().collect();
+    out.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
+    out
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_active_audio_apps(_running_procs: &[ProcessEntry]) -> Vec<DiscoveredAudioApp> {
+    Vec::new()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub exe_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+}
+
+/// Walks `parent_pid` chains to find the root ancestor PID for multi-process apps.
+pub fn resolve_root_ancestor_pid(entries: &[ProcessEntry], target_exe: &str) -> Option<u32> {
+    let target_lower = target_exe.trim().to_ascii_lowercase();
+    if target_lower.is_empty() {
+        return None;
+    }
+
+    let by_pid: HashMap<u32, &ProcessEntry> = entries.iter().map(|e| (e.pid, e)).collect();
+    let matching: Vec<&ProcessEntry> = entries
+        .iter()
+        .filter(|e| e.exe_name.to_ascii_lowercase() == target_lower)
+        .collect();
+
+    if matching.is_empty() {
+        return None;
+    }
+
+    // Prefer a matching process whose parent is NOT the same exe (the true tree root).
+    let mut roots: Vec<u32> = Vec::new();
+    for entry in &matching {
+        let mut cur = *entry;
+        let mut visited = 0usize;
+        while visited < 64 {
+            visited += 1;
+            if let Some(parent) = by_pid.get(&cur.parent_pid) {
+                if parent.pid != cur.pid
+                    && parent.exe_name.to_ascii_lowercase() == target_lower
+                {
+                    cur = *parent;
+                    continue;
+                }
+            }
+            break;
+        }
+        if !roots.contains(&cur.pid) {
+            roots.push(cur.pid);
+        }
+    }
+
+    roots.sort_unstable();
+    roots.first().copied()
+}
+
+/// Tracks changes to the isolated app's root PID and signals when BOTH Track 0 (EXCLUDE)
+/// and Track 2 (INCLUDE) must atomically re-initialize.
+#[derive(Debug, Default)]
+pub struct AudioIsolationWatcher {
+    current_root_pid: Option<u32>,
+}
+
+impl AudioIsolationWatcher {
+    pub fn new(initial_pid: Option<u32>) -> Self {
+        Self {
+            current_root_pid: initial_pid,
+        }
+    }
+
+    pub fn current_pid(&self) -> Option<u32> {
+        self.current_root_pid
+    }
+
+    /// Returns `true` if the root PID changed and coordinated Track 0 + Track 2 re-init is required.
+    pub fn update_pid(&mut self, next_pid: Option<u32>) -> bool {
+        if self.current_root_pid != next_pid {
+            self.current_root_pid = next_pid;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Normalizes interleaved `f32` PCM from arbitrary channel layouts (mono, stereo, 5.1/7.1)
+/// and sample rates into canonical 48 kHz stereo `s16` PCM.
+pub fn normalize_pcm_to_48k_stereo_s16(
+    input: &[f32],
+    src_channels: u16,
+    src_rate: u32,
+) -> Vec<i16> {
+    if input.is_empty() || src_channels == 0 || src_rate == 0 {
+        return Vec::new();
+    }
+
+    let ch = src_channels as usize;
+    let in_frames = input.len() / ch;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+
+    // Step 1: fold to stereo f32
+    let mut stereo = Vec::with_capacity(in_frames * 2);
+    for f in 0..in_frames {
+        let base = f * ch;
+        let (l, r) = match ch {
+            1 => (input[base], input[base]),
+            2 => (input[base], input[base + 1]),
+            _ => {
+                // Standard surround folddown (FL, FR, FC, LFE, RL, RR...)
+                let fl = input[base];
+                let fr = input[base + 1];
+                let fc = if ch >= 3 { input[base + 2] * 0.707 } else { 0.0 };
+                let rl = if ch >= 5 { input[base + 4] * 0.5 } else { 0.0 };
+                let rr = if ch >= 6 { input[base + 5] * 0.5 } else { 0.0 };
+                (fl + fc + rl, fr + fc + rr)
+            }
+        };
+        stereo.push(l);
+        stereo.push(r);
+    }
+
+    // Step 2: linear resample to 48 kHz if needed
+    let out_frames = if src_rate == AUDIO_SAMPLE_RATE {
+        in_frames
+    } else {
+        ((in_frames as f64) * (AUDIO_SAMPLE_RATE as f64) / (src_rate as f64))
+            .round()
+            .max(1.0) as usize
+    };
+
+    let mut out = Vec::with_capacity(out_frames * 2);
+    if src_rate == AUDIO_SAMPLE_RATE {
+        for s in stereo {
+            out.push((s.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+    } else {
+        let ratio = (in_frames as f64) / (out_frames as f64);
+        for i in 0..out_frames {
+            let pos = i as f64 * ratio;
+            let idx0 = (pos.floor() as usize).min(in_frames - 1);
+            let idx1 = (idx0 + 1).min(in_frames - 1);
+            let frac = (pos - idx0 as f64) as f32;
+            let l = stereo[idx0 * 2] * (1.0 - frac) + stereo[idx1 * 2] * frac;
+            let r = stereo[idx0 * 2 + 1] * (1.0 - frac) + stereo[idx1 * 2 + 1] * frac;
+            out.push((l.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            out.push((r.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+    }
+
+    out
+}
+
+/// Enumerates running Windows processes via Toolhelp32 snapshot.
+#[cfg(windows)]
+pub fn enumerate_processes_toolhelp32() -> Vec<ProcessEntry> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut result = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return result;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                result.push(ProcessEntry {
+                    pid: entry.th32ProcessID,
+                    parent_pid: entry.th32ParentProcessID,
+                    exe_name,
+                });
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    result
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_processes_toolhelp32() -> Vec<ProcessEntry> {
+    Vec::new()
+}
+
+/// Returns deduplicated, sorted running `.exe` names for the Settings isolated-app picker.
+pub fn list_running_app_names() -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for p in enumerate_processes_toolhelp32() {
+        if p.exe_name.to_ascii_lowercase().ends_with(".exe") {
+            names.insert(p.exe_name);
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// Enumerates active Windows audio capture (microphone) endpoints.
+#[cfg(windows)]
+pub fn list_audio_input_devices() -> Vec<AudioDeviceInfo> {
+    use windows::Win32::Media::Audio::{
+        eCapture, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
+    use windows::core::GUID;
+
+    // PKEY_Device_FriendlyName = {a45c254e-df1c-4efd-8020-67d146a850e0}, 14
+    const PKEY_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+
+    let mut devices = Vec::new();
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = hr.is_ok();
+        if let Ok(enumerator) =
+            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        {
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) {
+                let count = collection.GetCount().unwrap_or(0);
+                for i in 0..count {
+                    if let Ok(dev) = collection.Item(i) {
+                        let id = dev
+                            .GetId()
+                            .ok()
+                            .map(|p| {
+                                let s = p.to_string().unwrap_or_default();
+                                CoTaskMemFree(Some(p.0 as *const _));
+                                s
+                            })
+                            .unwrap_or_default();
+                        let name = dev
+                            .OpenPropertyStore(STGM_READ)
+                            .ok()
+                            .and_then(|store| store.GetValue(&PKEY_FRIENDLY_NAME).ok())
+                            .map(|prop| prop.to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("Microphone {}", i + 1));
+                        if !id.is_empty() {
+                            devices.push(AudioDeviceInfo { id, name });
+                        }
+                    }
+                }
+            }
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+    devices
+}
+
+#[cfg(not(windows))]
+pub fn list_audio_input_devices() -> Vec<AudioDeviceInfo> {
+    Vec::new()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WasapiMode {
+    /// System/Game loopback; excludes `isolated_pid` process tree when `Some(pid)`.
+    SystemLoopbackExclude,
+    /// Microphone capture (`eCapture`).
+    Microphone,
+    /// Isolated app process loopback (`INCLUDE_TARGET_PROCESS_TREE`).
+    IsolatedAppInclude,
+}
+
+#[cfg(windows)]
+struct ComGuard(bool);
+
+#[cfg(windows)]
+impl ComGuard {
+    fn init_mta() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Runs a dedicated WASAPI capture loop writing continuous QPC-paced 48 kHz stereo `s16` PCM
+/// chunks to `pipe_name`. Automatically pads silence when silent/absent and re-initializes
+/// Track 0 + Track 2 cleanly whenever `shared_isolated_pid` changes.
+#[cfg(windows)]
+pub fn run_wasapi_pipe_writer(
+    pipe_name: String,
+    mode: WasapiMode,
+    mic_enabled: bool,
+    mic_device_id: Option<String>,
+    slot: Arc<AudioSlotState>,
+    stop_flag: Arc<AtomicBool>,
+    start_instant: Instant,
+) {
+    use std::collections::VecDeque;
+    use std::io::Write;
+
+    let _com = ComGuard::init_mta();
+
+    let Ok(mut pipe) = super::create_and_connect_named_pipe(&pipe_name, &stop_flag) else {
+        return;
+    };
+
+    let silence = [0u8; CHUNK_BYTES];
+    let mut pcm_queue: VecDeque<i16> = VecDeque::with_capacity(CHUNK_SAMPLES * 8);
+    let mut active_pid = slot.pid.load(Ordering::Relaxed);
+    let mut client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
+    let mut last_retry = Instant::now();
+
+    let mut chunk_index: u64 = 0;
+    while !stop_flag.load(Ordering::Relaxed) {
+        // Re-initialize loopback whenever the slot's target PID changes
+        if matches!(
+            mode,
+            WasapiMode::SystemLoopbackExclude | WasapiMode::IsolatedAppInclude
+        ) {
+            let latest_pid = slot.pid.load(Ordering::Relaxed);
+            if latest_pid != active_pid {
+                active_pid = latest_pid;
+                client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
+                last_retry = Instant::now();
+            }
+        }
+
+        // Periodic recovery if a device was transiently invalidated (e.g. mic unplugged / default switch)
+        if client.is_none() && last_retry.elapsed() >= Duration::from_secs(2) {
+            let should_retry = match mode {
+                WasapiMode::Microphone => mic_enabled,
+                WasapiMode::IsolatedAppInclude => active_pid != 0,
+                WasapiMode::SystemLoopbackExclude => true,
+            };
+            if should_retry {
+                client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
+            }
+            last_retry = Instant::now();
+        }
+
+        // Drain available WASAPI packets into pcm_queue
+        if let Some(ref mut cap) = client {
+            if let Err(_) = cap.drain_into(&mut pcm_queue) {
+                // Device invalidated or app exited — drop and retry cleanly
+                client = None;
+            }
+        }
+
+        // Pace strictly to 10ms intervals from shared QPC clock so A/V never drifts
+        let target_time = start_instant + Duration::from_millis((chunk_index + 1) * 10);
+        let now = Instant::now();
+        if target_time > now {
+            std::thread::sleep((target_time - now).min(Duration::from_millis(10)));
+        }
+
+        let mut out_bytes = silence;
+        let mut peak: u16 = 0;
+        if pcm_queue.len() >= CHUNK_SAMPLES {
+            for i in 0..CHUNK_SAMPLES {
+                let s = pcm_queue.pop_front().unwrap_or(0);
+                let mag = s.unsigned_abs();
+                if mag > peak {
+                    peak = mag;
+                }
+                let b = s.to_le_bytes();
+                out_bytes[i * 2] = b[0];
+                out_bytes[i * 2 + 1] = b[1];
+            }
+        }
+        if peak > AUDIBLE_PEAK_THRESHOLD {
+            let elapsed_ms = (start_instant.elapsed().as_millis() as u64).max(1);
+            slot.last_active_ms.store(elapsed_ms, Ordering::Relaxed);
+            slot.active_in_manual.store(true, Ordering::Relaxed);
+        }
+        // Prevent unbounded latency buildup if producer slightly outpaces 48kHz
+        if pcm_queue.len() > CHUNK_SAMPLES * 10 {
+            let drop_n = pcm_queue.len() - CHUNK_SAMPLES * 4;
+            pcm_queue.drain(..drop_n);
+        }
+
+        if pipe.write_all(&out_bytes).is_err() {
+            break;
+        }
+        chunk_index += 1;
+    }
+}
+
+#[cfg(windows)]
+struct ActiveWasapiCapture {
+    _client: windows::Win32::Media::Audio::IAudioClient,
+    capture: windows::Win32::Media::Audio::IAudioCaptureClient,
+    channels: u16,
+    sample_rate: u32,
+    is_float: bool,
+}
+
+#[cfg(windows)]
+impl ActiveWasapiCapture {
+    fn drain_into(&mut self, out: &mut std::collections::VecDeque<i16>) -> Result<(), ()> {
+        use windows::Win32::Media::Audio::AUDCLNT_BUFFERFLAGS_SILENT;
+        unsafe {
+            loop {
+                let packet_len = self.capture.GetNextPacketSize().map_err(|_| ())?;
+                if packet_len == 0 {
+                    break;
+                }
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut num_frames = 0u32;
+                let mut flags = 0u32;
+                self.capture
+                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                    .map_err(|_| ())?;
+
+                let frames = num_frames as usize;
+                let ch = self.channels as usize;
+                if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
+                    let silence_samples = ((frames as f64) * (AUDIO_SAMPLE_RATE as f64)
+                        / (self.sample_rate as f64))
+                        .round() as usize
+                        * 2;
+                    for _ in 0..silence_samples {
+                        out.push_back(0);
+                    }
+                } else if self.is_float {
+                    let slice = std::slice::from_raw_parts(data_ptr as *const f32, frames * ch);
+                    let norm =
+                        normalize_pcm_to_48k_stereo_s16(slice, self.channels, self.sample_rate);
+                    out.extend(norm);
+                } else {
+                    let slice = std::slice::from_raw_parts(data_ptr as *const i16, frames * ch);
+                    if self.channels == AUDIO_CHANNELS && self.sample_rate == AUDIO_SAMPLE_RATE {
+                        out.extend(slice.iter().copied());
+                    } else {
+                        let f32_buf: Vec<f32> =
+                            slice.iter().map(|&s| (s as f32) / 32768.0).collect();
+                        let norm = normalize_pcm_to_48k_stereo_s16(
+                            &f32_buf,
+                            self.channels,
+                            self.sample_rate,
+                        );
+                        out.extend(norm);
+                    }
+                }
+
+                let _ = self.capture.ReleaseBuffer(num_frames);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn open_wasapi_client(
+    mode: WasapiMode,
+    mic_enabled: bool,
+    mic_device_id: Option<&str>,
+    isolated_pid: u32,
+) -> Option<ActiveWasapiCapture> {
+    use windows::Win32::Media::Audio::{
+        eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+        AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
+        WAVE_FORMAT_PCM,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+    unsafe {
+        match mode {
+            WasapiMode::IsolatedAppInclude => {
+                if isolated_pid == 0 {
+                    return None;
+                }
+                activate_process_loopback(isolated_pid, true)
+            }
+            WasapiMode::SystemLoopbackExclude => {
+                if isolated_pid != 0 {
+                    if let Some(cap) = activate_process_loopback(isolated_pid, false) {
+                        return Some(cap);
+                    }
+                }
+                // Fallback to standard system loopback when no isolated app is running
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+                let fmt = canonical_s16_waveformat();
+                let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500_000, 0, &fmt, None)
+                    .ok()?;
+                let capture: IAudioCaptureClient = client.GetService().ok()?;
+                client.Start().ok()?;
+                Some(ActiveWasapiCapture {
+                    _client: client,
+                    capture,
+                    channels: AUDIO_CHANNELS,
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    is_float: false,
+                })
+            }
+            WasapiMode::Microphone => {
+                if !mic_enabled {
+                    return None;
+                }
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                let device = if let Some(id) = mic_device_id {
+                    let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                    enumerator
+                        .GetDevice(windows::core::PCWSTR(wide.as_ptr()))
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(eCapture, eConsole))
+                        .ok()?
+                } else {
+                    enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?
+                };
+                let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
+                let fmt = canonical_s16_waveformat();
+                let flags =
+                    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500_000, 0, &fmt, None)
+                    .ok()?;
+                let capture: IAudioCaptureClient = client.GetService().ok()?;
+                client.Start().ok()?;
+                let _ = WAVE_FORMAT_PCM;
+                let _ = std::mem::size_of::<WAVEFORMATEX>();
+                Some(ActiveWasapiCapture {
+                    _client: client,
+                    capture,
+                    channels: AUDIO_CHANNELS,
+                    sample_rate: AUDIO_SAMPLE_RATE,
+                    is_float: false,
+                })
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn canonical_s16_waveformat() -> windows::Win32::Media::Audio::WAVEFORMATEX {
+    use windows::Win32::Media::Audio::{WAVEFORMATEX, WAVE_FORMAT_PCM};
+    let bits = 16u16;
+    let block_align = AUDIO_CHANNELS * (bits / 8);
+    WAVEFORMATEX {
+        wFormatTag: WAVE_FORMAT_PCM as u16,
+        nChannels: AUDIO_CHANNELS,
+        nSamplesPerSec: AUDIO_SAMPLE_RATE,
+        nAvgBytesPerSec: AUDIO_SAMPLE_RATE * (block_align as u32),
+        nBlockAlign: block_align,
+        wBitsPerSample: bits,
+        cbSize: 0,
+    }
+}
+
+/// Activates Windows 10/11 Process Loopback (`VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK`)
+/// in either INCLUDE (`include == true`) or EXCLUDE (`include == false`) mode.
+#[cfg(windows)]
+unsafe fn activate_process_loopback(
+    target_pid: u32,
+    include: bool,
+) -> Option<ActiveWasapiCapture> {
+    use std::sync::{Condvar, Mutex};
+    use windows::core::{implement, IUnknown, Interface, HRESULT, PROPVARIANT};
+    use windows::Win32::Media::Audio::{
+        ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+        IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+        IAudioCaptureClient, IAudioClient, AUDIOCLIENT_ACTIVATION_PARAMS,
+        AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+    };
+    use windows::Win32::System::Variant::VT_BLOB;
+
+    #[implement(IActivateAudioInterfaceCompletionHandler)]
+    struct CompletionHandler {
+        done: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl IActivateAudioInterfaceCompletionHandler_Impl for CompletionHandler_Impl {
+        fn ActivateCompleted(
+            &self,
+            _op: Option<&IActivateAudioInterfaceAsyncOperation>,
+        ) -> windows::core::Result<()> {
+            let (lock, cvar) = &*self.done;
+            let mut finished = lock.lock().unwrap();
+            *finished = true;
+            cvar.notify_all();
+            Ok(())
+        }
+    }
+
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: target_pid,
+                ProcessLoopbackMode: if include {
+                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                } else {
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                },
+            },
+        },
+    };
+
+    // Wrap PROPVARIANT in ManuallyDrop so Drop NEVER calls PropVariantClear/CoTaskMemFree on stack `params`
+    let mut prop = std::mem::ManuallyDrop::new(PROPVARIANT::default());
+    let raw_ptr = (&mut *prop as *mut PROPVARIANT) as *mut u8;
+    // PROPVARIANT layout on x64: vt (u16 @ 0), reserved (6 bytes), blob.cbSize (u32 @ 8), pad (4), blob.pBlobData (*mut u8 @ 16)
+    *(raw_ptr as *mut u16) = VT_BLOB.0;
+    *(raw_ptr.add(8) as *mut u32) = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
+    *(raw_ptr.add(16) as *mut *mut u8) = (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS) as *mut u8;
+
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let handler: IActivateAudioInterfaceCompletionHandler = CompletionHandler {
+        done: Arc::clone(&done),
+    }
+    .into();
+
+    let op_res = ActivateAudioInterfaceAsync(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        &IAudioClient::IID,
+        Some(&*prop as *const PROPVARIANT),
+        &handler,
+    );
+    *(raw_ptr as *mut u16) = 0;
+    let op = op_res.ok()?;
+
+    let (lock, cvar) = &*done;
+    let mut finished = lock.lock().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !*finished {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return None;
+        }
+        let (guard, _) = cvar.wait_timeout(finished, rem).unwrap();
+        finished = guard;
+    }
+
+    let mut activate_hr = HRESULT(0);
+    let mut iface: Option<IUnknown> = None;
+    op.GetActivateResult(&mut activate_hr, &mut iface).ok()?;
+    if activate_hr.is_err() {
+        return None;
+    }
+
+    let client: IAudioClient = iface?.cast().ok()?;
+    let fmt = canonical_s16_waveformat();
+    // Explicit WAVEFORMATEX + AUTOCONVERTPCM (GetMixFormat returns E_NOTIMPL on process loopback)
+    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    client
+        .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 500_000, 0, &fmt, None)
+        .ok()?;
+    let capture: IAudioCaptureClient = client.GetService().ok()?;
+    client.Start().ok()?;
+
+    Some(ActiveWasapiCapture {
+        _client: client,
+        capture,
+        channels: AUDIO_CHANNELS,
+        sample_rate: AUDIO_SAMPLE_RATE,
+        is_float: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_root_ancestor_pid_resolution_walks_parent_chain() {
+        let procs = vec![
+            ProcessEntry {
+                pid: 100,
+                parent_pid: 4,
+                exe_name: "explorer.exe".into(),
+            },
+            ProcessEntry {
+                pid: 500,
+                parent_pid: 100,
+                exe_name: "VoiceApp.exe".into(),
+            },
+            ProcessEntry {
+                pid: 501,
+                parent_pid: 500,
+                exe_name: "VoiceApp.exe".into(),
+            },
+            ProcessEntry {
+                pid: 502,
+                parent_pid: 501,
+                exe_name: "VoiceApp.exe".into(),
+            },
+        ];
+
+        assert_eq!(resolve_root_ancestor_pid(&procs, "voiceapp.exe"), Some(500));
+        assert_eq!(resolve_root_ancestor_pid(&procs, "MusicApp.exe"), None);
+    }
+
+    #[test]
+    fn test_process_watcher_triggers_coordinated_reinit_on_pid_change() {
+        let mut watcher = AudioIsolationWatcher::new(None);
+        assert!(!watcher.update_pid(None));
+        assert!(watcher.update_pid(Some(1234)));
+        assert!(!watcher.update_pid(Some(1234)));
+        assert!(watcher.update_pid(Some(5678))); // App restarted with new root PID
+        assert!(watcher.update_pid(None)); // App closed
+    }
+
+    #[test]
+    fn test_pcm_normalizer_converts_mono_and_surround_to_48k_stereo() {
+        // 480 mono frames at 48 kHz -> 960 stereo i16 samples
+        let mono = vec![0.5f32; 480];
+        let out_mono = normalize_pcm_to_48k_stereo_s16(&mono, 1, 48_000);
+        assert_eq!(out_mono.len(), 960);
+        assert!((out_mono[0] - 16384).abs() <= 1);
+        assert_eq!(out_mono[0], out_mono[1]);
+
+        // 441 frames of 6-channel surround at 44.1 kHz -> ~480 frames (960 stereo samples) at 48 kHz
+        let surround = vec![0.25f32; 441 * 6];
+        let out_surr = normalize_pcm_to_48k_stereo_s16(&surround, 6, 44_100);
+        assert_eq!(out_surr.len(), 960);
+    }
+
+    #[test]
+    fn test_friendly_app_name_and_slot_assignment() {
+        assert_eq!(friendly_app_name("browser.exe"), "Browser");
+        assert_eq!(friendly_app_name("MyGameClient.exe"), "MyGameClient");
+        assert_eq!(friendly_app_name("VoiceApp.exe"), "VoiceApp");
+
+        let slots: Vec<Arc<AudioSlotState>> = (0..3).map(|_| Arc::new(AudioSlotState::new())).collect();
+        let procs = vec![
+            ProcessEntry { pid: 10, parent_pid: 1, exe_name: "browser.exe".into() },
+            ProcessEntry { pid: 20, parent_pid: 1, exe_name: "VoiceApp.exe".into() },
+            ProcessEntry { pid: 30, parent_pid: 1, exe_name: "MediaApp.exe".into() },
+        ];
+        let discovered = vec![
+            DiscoveredAudioApp {
+                exe_lower: "browser.exe".into(),
+                display_name: "Browser".into(),
+                root_pid: 10,
+                is_active: true,
+            },
+            DiscoveredAudioApp {
+                exe_lower: "voiceapp.exe".into(),
+                display_name: "VoiceApp".into(),
+                root_pid: 20,
+                is_active: false,
+            },
+        ];
+
+        assign_audio_slots(&slots, &discovered, &procs, 1000, 150_000);
+        assert_eq!(slots[0].pid.load(Ordering::Relaxed), 10);
+        assert_eq!(slots[0].app.lock().unwrap().as_ref().unwrap().display_name, "Browser");
+        assert_eq!(slots[1].pid.load(Ordering::Relaxed), 20);
+        assert_eq!(slots[2].pid.load(Ordering::Relaxed), 0);
+
+        // Simulate Browser producing sound then closing — label must survive inside replay window
+        slots[0].last_active_ms.store(1500, Ordering::Relaxed);
+        let procs_after = vec![
+            ProcessEntry { pid: 20, parent_pid: 1, exe_name: "VoiceApp.exe".into() },
+        ];
+        assign_audio_slots(&slots, &discovered[1..], &procs_after, 5000, 150_000);
+        assert_eq!(slots[0].pid.load(Ordering::Relaxed), 0);
+        assert_eq!(slots[0].app.lock().unwrap().as_ref().unwrap().display_name, "Browser");
+
+        // After replay window passes, closed Browser slot is recycled
+        assign_audio_slots(&slots, &discovered[1..], &procs_after, 200_000, 150_000);
+        assert!(slots[0].app.lock().unwrap().is_none());
+    }
+}

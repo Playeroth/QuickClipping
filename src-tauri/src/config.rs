@@ -1,0 +1,241 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+fn default_back_hotkey() -> String {
+    "Shift".to_string()
+}
+
+fn default_launch_on_startup() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub clip_folder: String,
+    pub replay_buffer_secs: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub clip_hotkey: String,
+    pub quick_edit_hotkey: String,
+    pub manual_record_hotkey: String,
+    #[serde(default = "default_back_hotkey")]
+    pub back_hotkey: String,
+    pub auto_open_editor: bool,
+    pub capture_cursor: bool,
+    pub mic_enabled: bool,
+    pub mic_device_id: Option<String>,
+    pub isolated_app_exe: Option<String>,
+    pub buffer_on_startup: bool,
+    #[serde(default = "default_launch_on_startup")]
+    pub launch_on_startup: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        let user_profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".into());
+        let default_folder = PathBuf::from(user_profile)
+            .join("Videos")
+            .join("QuickClipping")
+            .to_string_lossy()
+            .to_string();
+
+        Self {
+            clip_folder: default_folder,
+            replay_buffer_secs: 150,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 15_000,
+            clip_hotkey: String::new(),
+            quick_edit_hotkey: String::new(),
+            manual_record_hotkey: String::new(),
+            back_hotkey: default_back_hotkey(),
+            auto_open_editor: false,
+            capture_cursor: true,
+            mic_enabled: true,
+            mic_device_id: None,
+            isolated_app_exe: None,
+            buffer_on_startup: true,
+            launch_on_startup: true,
+        }
+    }
+}
+
+/// Syncs the per-user Windows Startup registry key (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`)
+/// so the app starts automatically at login minimized to the System Tray.
+/// Skips registering temporary Cargo `target\debug\` dev binaries that require a live Vite server.
+pub fn sync_windows_startup_entry(enabled: bool) {
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    const VALUE_NAME: &str = "QuickClipping";
+
+    if enabled {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe_str = exe.to_string_lossy();
+        if exe_str.to_ascii_lowercase().contains(r"\target\debug\") {
+            return;
+        }
+        let launch_cmd = format!("\"{exe_str}\" --minimized");
+        let _ = crate::sys::hidden_command("reg.exe")
+            .args([
+                "ADD",
+                RUN_KEY,
+                "/v",
+                VALUE_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &launch_cmd,
+                "/f",
+            ])
+            .status();
+    } else {
+        let _ = crate::sys::hidden_command("reg.exe")
+            .args(["DELETE", RUN_KEY, "/v", VALUE_NAME, "/f"])
+            .status();
+    }
+}
+
+impl AppSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.replay_buffer_secs = self.replay_buffer_secs.clamp(30, 300);
+        self.fps = self.fps.clamp(15, 120);
+        self.bitrate_kbps = self.bitrate_kbps.clamp(1_000, 100_000);
+        if self.width < 320 || self.height < 240 {
+            self.width = 1920;
+            self.height = 1080;
+        }
+        // Ensure even dimensions for NV12 / H.264
+        self.width &= !1;
+        self.height &= !1;
+        if let Some(ref exe) = self.isolated_app_exe {
+            if exe.trim().is_empty() {
+                self.isolated_app_exe = None;
+            }
+        }
+        self
+    }
+
+    pub fn has_capture_bind(&self) -> bool {
+        !self.clip_hotkey.trim().is_empty() || !self.manual_record_hotkey.trim().is_empty()
+    }
+
+    pub fn default_config_path() -> PathBuf {
+        let base = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        base.join("QuickClipping").join("settings.json")
+    }
+
+    pub fn load_default() -> Self {
+        let path = Self::default_config_path();
+        Self::load_from_path(&path).unwrap_or_default()
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        let parsed: Self = serde_json::from_str(&raw)?;
+        Ok(parsed.sanitized())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let clean = self.clone().sanitized();
+        let json = serde_json::to_string_pretty(&clean)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        crate::sys::replace_file_atomically(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn save_default(&self) -> Result<(), ConfigError> {
+        self.save_to_path(&Self::default_config_path())
+    }
+
+    pub fn ensure_clip_folder(&self) -> Result<PathBuf, ConfigError> {
+        let dir = PathBuf::from(&self.clip_folder);
+        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(dir.join(crate::sys::CACHE_DIR_NAME))?;
+        Ok(dir)
+    }
+}
+
+/// Resolves a bundled sidecar binary (`ffmpeg` or `ffprobe`) in both dev/test and installed builds.
+pub fn resolve_sidecar_binary(base_name: &str) -> PathBuf {
+    let target_name = format!("{base_name}-x86_64-pc-windows-msvc.exe");
+    let plain_name = format!("{base_name}.exe");
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join(&plain_name),
+                dir.join(&target_name),
+                dir.join("binaries").join(&target_name),
+            ] {
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+    }
+
+    // Dev / cargo test fallback relative to CARGO_MANIFEST_DIR
+    let manifest_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("binaries")
+        .join(&target_name);
+    if manifest_bin.exists() {
+        return manifest_bin;
+    }
+
+    PathBuf::from(plain_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn test_settings_roundtrip_and_sanitization() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("settings.json");
+
+        let mut s = AppSettings::default();
+        s.replay_buffer_secs = 999; // should clamp to 300
+        s.width = 1921; // odd -> 1920
+        s.isolated_app_exe = Some("   ".into()); // empty -> None
+        s.save_to_path(&cfg_path).unwrap();
+
+        let loaded = AppSettings::load_from_path(&cfg_path).unwrap();
+        assert_eq!(loaded.replay_buffer_secs, 300);
+        assert_eq!(loaded.width, 1920);
+        assert_eq!(loaded.isolated_app_exe, None);
+    }
+
+    #[test]
+    fn test_resolve_ffmpeg_sidecar_exists_in_dev() {
+        let ffmpeg = resolve_sidecar_binary("ffmpeg");
+        let ffprobe = resolve_sidecar_binary("ffprobe");
+        assert!(ffmpeg.exists(), "expected ffmpeg sidecar at {:?}", ffmpeg);
+        assert!(ffprobe.exists(), "expected ffprobe sidecar at {:?}", ffprobe);
+    }
+}
