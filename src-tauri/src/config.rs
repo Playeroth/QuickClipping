@@ -57,7 +57,7 @@ impl Default for AppSettings {
             width: 1920,
             height: 1080,
             fps: 60,
-            bitrate_kbps: 15_000,
+            bitrate_kbps: 10_000,
             clip_hotkey: String::new(),
             quick_edit_hotkey: String::new(),
             manual_record_hotkey: String::new(),

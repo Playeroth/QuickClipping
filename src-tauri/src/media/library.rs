@@ -350,22 +350,22 @@ pub fn ensure_timeline_filmstrip(
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    let strip_path = cache_dir.join(format!("{safe_id}_strip_{count}.jpg"));
+    let strip_path = cache_dir.join(format!("{safe_id}_strip_{count}_v2.jpg"));
     if is_non_empty_file(&strip_path) {
         return Ok(strip_path);
     }
 
     let dur = duration_secs.max(0.5);
     let fps = (count as f64) / dur;
-    let tmp_path = unique_cache_temp_path(cache_dir, &format!("{safe_id}_strip_{count}"), "jpg");
+    let tmp_path = unique_cache_temp_path(cache_dir, &format!("{safe_id}_strip_{count}_v2"), "jpg");
     let vf = format!(
-        "fps={fps:.5},scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={count}x1"
+        "fps={fps:.5}:round=near,scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={count}x1"
     );
 
     let mut cmd = hidden_command(ffmpeg_exe);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-    // Keyframe-only decode makes >=8s clips 10-20x faster (~80-150ms)
-    if dur >= 8.0 {
+    // Keyframe-only decode is only safe when there are enough 2s GOP keyframes (>=22) to fill all tiles
+    if dur >= 45.0 {
         cmd.args(["-skip_frame", "nokey"]);
     }
     let output = cmd
@@ -698,7 +698,17 @@ pub fn ensure_preview_audio_tracks(
     Ok(paths)
 }
 
+static RECYCLE_OP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn recycle_lock() -> std::sync::MutexGuard<'static, ()> {
+    RECYCLE_OP_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn delete_clip(clip_path: &Path) -> Result<(), LibraryError> {
+    let _guard = recycle_lock();
     if !clip_path.exists() {
         return Ok(());
     }
@@ -711,6 +721,125 @@ pub fn delete_clip(clip_path: &Path) -> Result<(), LibraryError> {
     {
         fs::remove_file(clip_path)?;
         Ok(())
+    }
+}
+
+/// Parses a Windows Recycle Bin `$I` metadata file (v1 or v2) and returns the original full path.
+pub fn parse_recycle_bin_i_file(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 28 {
+        return None;
+    }
+    let version = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let utf16_slice = match version {
+        2 => {
+            let char_len = u32::from_le_bytes(bytes[24..28].try_into().ok()?) as usize;
+            let byte_len = char_len.checked_mul(2)?;
+            let end = 28usize.checked_add(byte_len)?.min(bytes.len());
+            &bytes[28..end]
+        }
+        1 => &bytes[24..bytes.len().min(24 + 520)],
+        _ => return None,
+    };
+    let mut units = Vec::with_capacity(utf16_slice.len() / 2);
+    for pair in utf16_slice.chunks_exact(2) {
+        let u = u16::from_le_bytes([pair[0], pair[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    if units.is_empty() {
+        return None;
+    }
+    String::from_utf16(&units).ok()
+}
+
+/// Restores a previously recycled clip back to `original_path` from the Windows Recycle Bin.
+/// Serialized with `delete_clip` so instant Ctrl+Z right after deleting never races.
+pub fn restore_deleted_clip(original_path: &Path) -> Result<(), LibraryError> {
+    let _guard = recycle_lock();
+    if original_path.exists() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let normalized_target = normalize_windows_shell_path(original_path);
+        let target_lower = normalized_target.to_ascii_lowercase();
+        let drive_prefix = normalized_target
+            .get(0..3)
+            .filter(|p| p.ends_with(":\\"))
+            .ok_or_else(|| {
+                LibraryError::Io(std::io::Error::other(
+                    "cannot determine drive root for Recycle Bin restore",
+                ))
+            })?;
+        let recycle_root = PathBuf::from(format!("{drive_prefix}$Recycle.Bin"));
+        if !recycle_root.is_dir() {
+            return Err(LibraryError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Recycle Bin folder not found",
+            )));
+        }
+
+        let mut best: Option<(std::time::SystemTime, PathBuf, PathBuf)> = None;
+        for sid_entry in fs::read_dir(&recycle_root)?.flatten() {
+            let sid_dir = sid_entry.path();
+            if !sid_dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&sid_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with("$I") && !name.starts_with("$i") {
+                    continue;
+                }
+                let i_path = entry.path();
+                let Ok(bytes) = fs::read(&i_path) else {
+                    continue;
+                };
+                let Some(orig) = parse_recycle_bin_i_file(&bytes) else {
+                    continue;
+                };
+                if orig.to_ascii_lowercase() != target_lower {
+                    continue;
+                }
+                let r_name = format!("$R{}", &name[2..]);
+                let r_path = sid_dir.join(r_name);
+                if !r_path.is_file() {
+                    continue;
+                }
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                if best.as_ref().map(|(t, _, _)| mtime > *t).unwrap_or(true) {
+                    best = Some((mtime, i_path, r_path));
+                }
+            }
+        }
+
+        let Some((_, i_path, r_path)) = best else {
+            return Err(LibraryError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Clip not found in Recycle Bin",
+            )));
+        };
+
+        if let Some(parent) = original_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::rename(&r_path, original_path)?;
+        let _ = fs::remove_file(&i_path);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(LibraryError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Recycle Bin restore is Windows-only",
+        )))
     }
 }
 
@@ -902,6 +1031,21 @@ mod tests {
         let dir = tempdir().unwrap();
         let missing = dir.path().join("does_not_exist.mp4");
         assert!(delete_clip(&missing).is_ok());
+    }
+
+    #[test]
+    fn test_parse_recycle_bin_i_file_v2() {
+        let path = r"E:\Clips\Clip_19-12-26_13-57-23.mp4";
+        let utf16: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2u64.to_le_bytes()); // version 2
+        buf.extend_from_slice(&12345u64.to_le_bytes()); // original size
+        buf.extend_from_slice(&0u64.to_le_bytes()); // deleted timestamp
+        buf.extend_from_slice(&(utf16.len() as u32).to_le_bytes());
+        for u in utf16 {
+            buf.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(parse_recycle_bin_i_file(&buf).as_deref(), Some(path));
     }
 
     fn make_mp4_box(tag: [u8; 4], payload: &[u8]) -> Vec<u8> {

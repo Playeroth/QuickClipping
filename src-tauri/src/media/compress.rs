@@ -46,6 +46,108 @@ pub struct AudioTrackMix {
     pub volume: f32,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CutoutRect {
+    /// Normalized 0..1 coordinates relative to source video frame
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutoutFilterPlan {
+    /// Optional crop `(w, h, x, y)` in even source pixels when cutouts cover full edges.
+    pub crop: Option<(u32, u32, u32, u32)>,
+    /// Interior black-fill boxes `(x, y, w, h)` relative to the post-crop frame.
+    pub drawboxes: Vec<(u32, u32, u32, u32)>,
+}
+
+/// Resolves normalized cutout rectangles into an optional full-side auto-crop plus interior black boxes.
+/// Any cutout spanning a full side edge (>=94% of height on left/right, or >=94% of width on top/bottom)
+/// automatically crops/resizes the output video instead of leaving black bars.
+pub fn resolve_cutout_plan(src_w: u32, src_h: u32, cutouts: &[CutoutRect]) -> CutoutFilterPlan {
+    if cutouts.is_empty() || src_w < 64 || src_h < 64 {
+        return CutoutFilterPlan {
+            crop: None,
+            drawboxes: Vec::new(),
+        };
+    }
+
+    const EDGE_EPS: f64 = 0.03;
+    let mut crop_l = 0.0f64;
+    let mut crop_r = 1.0f64;
+    let mut crop_t = 0.0f64;
+    let mut crop_b = 1.0f64;
+    let mut interior: Vec<(f64, f64, f64, f64)> = Vec::new();
+
+    for c in cutouts {
+        if !c.x.is_finite() || !c.y.is_finite() || !c.w.is_finite() || !c.h.is_finite() {
+            continue;
+        }
+        let x0 = c.x.clamp(0.0, 1.0);
+        let y0 = c.y.clamp(0.0, 1.0);
+        let x1 = (c.x + c.w).clamp(0.0, 1.0);
+        let y1 = (c.y + c.h).clamp(0.0, 1.0);
+        if x1 - x0 < 0.005 || y1 - y0 < 0.005 {
+            continue;
+        }
+        let full_h = y0 <= EDGE_EPS && y1 >= 1.0 - EDGE_EPS;
+        let full_w = x0 <= EDGE_EPS && x1 >= 1.0 - EDGE_EPS;
+
+        if full_h && x0 <= EDGE_EPS && x1 < 0.95 {
+            crop_l = crop_l.max(x1);
+        } else if full_h && x1 >= 1.0 - EDGE_EPS && x0 > 0.05 {
+            crop_r = crop_r.min(x0);
+        } else if full_w && y0 <= EDGE_EPS && y1 < 0.95 {
+            crop_t = crop_t.max(y1);
+        } else if full_w && y1 >= 1.0 - EDGE_EPS && y0 > 0.05 {
+            crop_b = crop_b.min(y0);
+        } else {
+            interior.push((x0, y0, x1, y1));
+        }
+    }
+
+    let mut cx = ((crop_l * src_w as f64).round() as u32) & !1;
+    let mut cy = ((crop_t * src_h as f64).round() as u32) & !1;
+    let right_px = ((crop_r * src_w as f64).round() as u32).min(src_w) & !1;
+    let bottom_px = ((crop_b * src_h as f64).round() as u32).min(src_h) & !1;
+
+    let (crop, out_w, out_h) = if right_px > cx + 64 && bottom_px > cy + 64 {
+        let cw = (right_px - cx) & !1;
+        let ch = (bottom_px - cy) & !1;
+        if cx > 0 || cy > 0 || cw < src_w || ch < src_h {
+            (Some((cw, ch, cx, cy)), cw, ch)
+        } else {
+            cx = 0;
+            cy = 0;
+            (None, src_w, src_h)
+        }
+    } else {
+        cx = 0;
+        cy = 0;
+        (None, src_w, src_h)
+    };
+
+    let mut drawboxes = Vec::new();
+    for (x0, y0, x1, y1) in interior {
+        let px0 = (x0 * src_w as f64).round() as i64 - cx as i64;
+        let py0 = (y0 * src_h as f64).round() as i64 - cy as i64;
+        let px1 = (x1 * src_w as f64).round() as i64 - cx as i64;
+        let py1 = (y1 * src_h as f64).round() as i64 - cy as i64;
+        let bx0 = px0.clamp(0, out_w as i64) as u32;
+        let by0 = py0.clamp(0, out_h as i64) as u32;
+        let bx1 = px1.clamp(0, out_w as i64) as u32;
+        let by1 = py1.clamp(0, out_h as i64) as u32;
+        if bx1 > bx0 + 1 && by1 > by0 + 1 {
+            drawboxes.push((bx0, by0, bx1 - bx0, by1 - by0));
+        }
+    }
+
+    CutoutFilterPlan { crop, drawboxes }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
@@ -60,6 +162,8 @@ pub struct ExportRequest {
     pub source_width: u32,
     pub source_height: u32,
     pub source_fps: f64,
+    #[serde(default)]
+    pub cutouts: Vec<CutoutRect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -320,6 +424,7 @@ pub fn build_ffmpeg_export_args(
     plan: &CompressionPlan,
     use_cpu_encoder: bool,
     override_video_kbps: Option<u32>,
+    cutout_plan: Option<&CutoutFilterPlan>,
 ) -> Vec<String> {
     let mut args = vec![
         "-y".to_string(),
@@ -330,7 +435,11 @@ pub fn build_ffmpeg_export_args(
         "pipe:1".to_string(),
     ];
 
-    if plan.stream_copy {
+    let has_cutouts = cutout_plan
+        .map(|cp| cp.crop.is_some() || !cp.drawboxes.is_empty())
+        .unwrap_or(false);
+
+    if plan.stream_copy && !has_cutouts {
         args.extend([
             "-i".into(),
             input_path.to_string_lossy().to_string(),
@@ -394,6 +503,14 @@ pub fn build_ffmpeg_export_args(
     }
 
     let mut v_post_filters: Vec<String> = Vec::new();
+    if let Some(cp) = cutout_plan {
+        if let Some((cw, ch, cx, cy)) = cp.crop {
+            v_post_filters.push(format!("crop={cw}:{ch}:{cx}:{cy}"));
+        }
+        for &(bx, by, bw, bh) in &cp.drawboxes {
+            v_post_filters.push(format!("drawbox=x={bx}:y={by}:w={bw}:h={bh}:color=black:t=fill"));
+        }
+    }
     if plan.needs_scale {
         v_post_filters.push(format!(
             "scale={}:{}:flags=lanczos",
@@ -514,7 +631,14 @@ pub fn build_ffmpeg_export_args(
                 format!("{bufsize}k"),
             ]);
         } else {
-            args.extend(["-crf".into(), "19".into()]);
+            args.extend([
+                "-crf".into(),
+                "23".into(),
+                "-maxrate".into(),
+                "9500k".into(),
+                "-bufsize".into(),
+                "19000k".into(),
+            ]);
         }
     } else if let Some(vk) = video_kbps {
         let maxrate = ((vk as f64) * 1.15).round() as u32;
@@ -542,13 +666,19 @@ pub fn build_ffmpeg_export_args(
             "-c:v".into(),
             "h264_nvenc".into(),
             "-preset".into(),
-            "p1".into(),
-            "-tune".into(),
-            "hq".into(),
+            "p4".into(),
+            "-spatial-aq".into(),
+            "1".into(),
             "-rc".into(),
             "vbr".into(),
             "-cq".into(),
-            "19".into(),
+            "25".into(),
+            "-b:v".into(),
+            "0".into(),
+            "-maxrate".into(),
+            "9500k".into(),
+            "-bufsize".into(),
+            "19000k".into(),
         ]);
     }
 
@@ -599,16 +729,24 @@ where
     }
 
     let kept = resolve_kept_segments(&req.timeline)?;
-    let plan = compute_compression_plan(
+    let cutout_plan = resolve_cutout_plan(req.source_width, req.source_height, &req.cutouts);
+    let (eff_w, eff_h) = cutout_plan
+        .crop
+        .map(|(cw, ch, _, _)| (cw, ch))
+        .unwrap_or((req.source_width, req.source_height));
+    let mut plan = compute_compression_plan(
         &kept,
         &req.audio_tracks,
         req.target_mb,
         req.allow_auto_downscale,
-        req.source_width,
-        req.source_height,
+        eff_w,
+        eff_h,
         req.source_fps,
         &req.timeline,
     )?;
+    if cutout_plan.crop.is_some() || !cutout_plan.drawboxes.is_empty() {
+        plan.stream_copy = false;
+    }
 
     let input_path = PathBuf::from(&req.input_path);
     let output_path = PathBuf::from(&req.output_path);
@@ -625,6 +763,7 @@ where
         &plan,
         req.use_cpu_two_pass,
         None,
+        Some(&cutout_plan),
     );
 
     if let Err(e) = run_ffmpeg_with_progress(
@@ -658,6 +797,7 @@ where
                 &plan,
                 req.use_cpu_two_pass,
                 Some(retry_vk),
+                Some(&cutout_plan),
             );
             if let Err(e) = run_ffmpeg_with_progress(
                 ffmpeg_exe,
@@ -952,6 +1092,7 @@ mod tests {
             &plan,
             false,
             None,
+            None,
         );
         let joined = args.join(" ");
         assert!(joined.contains("setpts=PTS-STARTPTS"));
@@ -1035,6 +1176,7 @@ mod tests {
             source_width: 1920,
             source_height: 1080,
             source_fps: 60.0,
+            cutouts: Vec::new(),
         };
 
         let mut last_pct = 0.0f32;
@@ -1062,5 +1204,20 @@ mod tests {
             .unwrap();
         let dur: f64 = String::from_utf8_lossy(&probe.stdout).trim().parse().unwrap();
         assert!((dur - 4.0).abs() < 0.25, "expected ~4.0s duration, got {dur}");
+    }
+
+    #[test]
+    fn test_resolve_cutout_plan_auto_crops_full_sides_and_keeps_interior_boxes() {
+        let cutouts = vec![
+            // Full-height left sidebar cutout (0%..20%) -> auto-crops left 384px
+            CutoutRect { x: 0.0, y: 0.0, w: 0.2, h: 1.0 },
+            // Interior box at center (50%..60%, 40%..50%) -> black drawbox translated into cropped space
+            CutoutRect { x: 0.5, y: 0.4, w: 0.1, h: 0.1 },
+        ];
+        let plan = resolve_cutout_plan(1920, 1080, &cutouts);
+        assert_eq!(plan.crop, Some((1536, 1080, 384, 0)));
+        assert_eq!(plan.drawboxes.len(), 1);
+        // 50% of 1920 = 960 -> minus 384 crop offset = 576
+        assert_eq!(plan.drawboxes[0], (576, 432, 192, 108));
     }
 }

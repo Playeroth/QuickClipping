@@ -17,9 +17,15 @@ function isTimeInRanges(t: number, ranges: TimeRange[]): boolean {
   return ranges.some((r) => t >= r.start && t < r.end);
 }
 
+function computeBoostGain(masterVol: number): number {
+  const clamped = Math.min(5, Math.max(0, masterVol));
+  // Perceptual loudness curve above 100% so 300%-500% feels genuinely loud
+  return clamped <= 1 ? clamped : Math.pow(clamped, 1.45);
+}
+
 /**
  * Keeps a muted HTML5 `<video>` synchronized with N independent `.m4a` `<audio>` tracks
- * with live mute/volume sliders, an editor-only preview master volume, and cut-skipping.
+ * with live mute/volume sliders, an editor-only preview master volume (with soft limiter), and cut-skipping.
  * Blank spaces play through cleanly as silent black frames without skipping to the next clip.
  */
 export function useMultiTrackPlayer({
@@ -36,6 +42,7 @@ export function useMultiTrackPlayer({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioElsRef = useRef<HTMLAudioElement[]>([]);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const limiterRef = useRef<DynamicsCompressorNode | null>(null);
   const trackGainsRef = useRef<GainNode[]>([]);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -52,7 +59,16 @@ export function useMultiTrackPlayer({
 
   const getAudioContext = useCallback(() => {
     if (!audioCtxRef.current && typeof AudioContext !== "undefined") {
-      audioCtxRef.current = new AudioContext();
+      const ctx = new AudioContext();
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -2;
+      comp.knee.value = 6;
+      comp.ratio.value = 12;
+      comp.attack.value = 0.002;
+      comp.release.value = 0.08;
+      comp.connect(ctx.destination);
+      audioCtxRef.current = ctx;
+      limiterRef.current = comp;
     }
     return audioCtxRef.current;
   }, []);
@@ -107,7 +123,7 @@ export function useMultiTrackPlayer({
         return;
       }
 
-      const masterVol = Math.min(3, Math.max(0, latestPreviewVolRef.current));
+      const masterVol = computeBoostGain(latestPreviewVolRef.current);
       const pMuted = latestPreviewMutedRef.current;
       const tracks = latestAudioTracksRef.current;
 
@@ -124,7 +140,7 @@ export function useMultiTrackPlayer({
             const gain = ctx.createGain();
             gain.gain.value = targetGain;
             src.connect(gain);
-            gain.connect(ctx.destination);
+            gain.connect(limiterRef.current ?? ctx.destination);
             gains[idx] = gain;
             el.muted = false;
             el.volume = 1;
@@ -177,10 +193,10 @@ export function useMultiTrackPlayer({
     };
   }, [audioPreviewPaths, videoPath, getAudioContext]);
 
-  // Apply live mute/volume + editor-only preview volume (0%–300%) without interrupting playback
+  // Apply live mute/volume + editor-only preview volume (0%–500%) without interrupting playback
   // (also silences preview audio while playhead is inside a blank space)
   useEffect(() => {
-    const masterVol = Math.min(3, Math.max(0, previewVolume));
+    const masterVol = computeBoostGain(previewVolume);
     const embedded = audioPreviewPaths.length === 0;
     const effectiveMuted = previewMuted || inBlank;
 
@@ -203,7 +219,7 @@ export function useMultiTrackPlayer({
     const v = videoRef.current;
     if (v) {
       v.muted = !embedded || effectiveMuted;
-      v.volume = Math.min(1, masterVol);
+      v.volume = Math.min(1, previewVolume);
     }
   }, [audioTracks, previewVolume, previewMuted, inBlank, audioPreviewPaths.length]);
 

@@ -13,7 +13,7 @@ use crate::media::compress::{
 use crate::media::library::{
     cache_dir_for_clips, delete_clip, ensure_preview_audio_tracks, ensure_timeline_filmstrip,
     prewarm_clip_cache, prewarm_clip_cache_with_thumb_cb, replace_file_atomically,
-    reveal_in_explorer, scan_clip_folder, seed_clip_info_fast, ClipInfo,
+    restore_deleted_clip, reveal_in_explorer, scan_clip_folder, seed_clip_info_fast, ClipInfo,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -420,7 +420,9 @@ pub fn stop_hotkey_capture(app: AppHandle, state: State<'_, AppState>) -> Result
 
 #[tauri::command]
 pub fn get_capture_status(state: State<'_, AppState>) -> CaptureStatus {
-    state.capture.lock().unwrap().status()
+    let mut cap = state.capture.lock().unwrap();
+    cap.check_session_alive();
+    cap.status()
 }
 
 #[tauri::command]
@@ -561,7 +563,8 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
     // Hold state.capture only for the microsecond zero-copy Arc snapshot, then release immediately
     // so status polling, hotkeys, and UI commands never stall during FFmpeg remux.
     let (is_active, prepared) = {
-        let cap = state.capture.lock().unwrap();
+        let mut cap = state.capture.lock().unwrap();
+        cap.check_session_alive();
         let is_active = cap.status().state != crate::capture::CaptureState::Idle;
         if is_active {
             let _ = app.emit(
@@ -1010,6 +1013,15 @@ pub async fn delete_clip_file(path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || delete_clip(Path::new(&path)).map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn restore_clip_file(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        restore_deleted_clip(Path::new(&path)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -25,6 +25,10 @@ export const App: React.FC = () => {
   } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const deletingPathsRef = useRef<Set<string>>(new Set());
+  const deletedStackRef = useRef<Array<{ clip: ClipInfo; index: number }>>([]);
+  const recycleQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const clipsRef = useRef<ClipInfo[]>([]);
+  clipsRef.current = clips;
 
   const refreshClips = useCallback(async () => {
     setLoading(true);
@@ -120,6 +124,38 @@ export const App: React.FC = () => {
     };
   }, [refreshClips]);
 
+  // Ctrl+Z in main Clips library restores the most recently recycled clip
+  useEffect(() => {
+    if (editingContext || showSettings) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA") return;
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
+        const entry = deletedStackRef.current.pop();
+        if (!entry) return;
+        e.preventDefault();
+        const { clip, index } = entry;
+        deletingPathsRef.current.delete(clip.path);
+        setClips((prev) => {
+          if (prev.some((c) => c.path === clip.path)) return prev;
+          const next = [...prev];
+          const insertAt = Math.max(0, Math.min(index, next.length));
+          next.splice(insertAt, 0, clip);
+          return next;
+        });
+        // Serialize behind any in-flight deleteClipFile so instant Ctrl+Z never overtakes the delete IPC
+        recycleQueueRef.current = recycleQueueRef.current
+          .then(() => api.restoreClipFile(clip.path))
+          .catch(() => {
+            // If restore failed (e.g. Recycle Bin emptied externally), resync with disk
+            refreshClips().catch(() => {});
+          });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [editingContext, showSettings, refreshClips]);
+
   const hasCaptureBind = Boolean(
     settings?.clipHotkey?.trim() || settings?.manualRecordHotkey?.trim()
   );
@@ -197,15 +233,23 @@ export const App: React.FC = () => {
         }
         onCopyClip={(c) => api.copyClipToClipboard(c.path).catch(() => {})}
         onDeleteClip={(c) => {
+          const idx = clipsRef.current.findIndex((item) => item.path === c.path);
+          deletedStackRef.current.push({ clip: c, index: idx >= 0 ? idx : 0 });
+          if (deletedStackRef.current.length > 25) {
+            deletedStackRef.current.shift();
+          }
           deletingPathsRef.current.add(c.path);
           setClips((prev) => prev.filter((item) => item.path !== c.path));
-          api
-            .deleteClipFile(c.path)
+          recycleQueueRef.current = recycleQueueRef.current
+            .then(() => api.deleteClipFile(c.path))
             .then(() => {
               deletingPathsRef.current.delete(c.path);
             })
             .catch(() => {
               deletingPathsRef.current.delete(c.path);
+              deletedStackRef.current = deletedStackRef.current.filter(
+                (entry) => entry.clip.path !== c.path
+              );
               refreshClips().catch(() => {});
             });
         }}

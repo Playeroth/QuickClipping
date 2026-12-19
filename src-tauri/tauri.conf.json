@@ -31,6 +31,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Playeroth",
     "targets": ["nsis"],
     "icon": ["icons/icon.png", "icons/icon.ico"],
     "externalBin": ["binaries/ffmpeg", "binaries/ffprobe"]

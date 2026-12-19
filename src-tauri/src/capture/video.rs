@@ -11,6 +11,7 @@ pub fn run_video_pipe_writer(
     target_width: u32,
     target_height: u32,
     target_fps: u32,
+    capture_cursor: bool,
     stop_flag: Arc<AtomicBool>,
     start_instant: Instant,
 ) {
@@ -23,10 +24,11 @@ pub fn run_video_pipe_writer(
     };
 
     let nv12_size = (target_width as usize) * (target_height as usize) * 3 / 2;
-    let mut last_nv12 = vec![16u8; nv12_size];
+    let mut desktop_nv12 = vec![16u8; nv12_size];
     // Studio-range (16..235) neutral black (Y=16, UV=128) before first desktop frame
     let y_size = (target_width as usize) * (target_height as usize);
-    last_nv12[y_size..].fill(128);
+    desktop_nv12[y_size..].fill(128);
+    let mut frame_nv12 = desktop_nv12.clone();
 
     let mut capturer = D3d11DuplicationCapturer::new(target_width, target_height).ok();
     let frame_period_ns = 1_000_000_000u64 / (target_fps.max(15) as u64);
@@ -38,17 +40,33 @@ pub fn run_video_pipe_writer(
         }
 
         if let Some(ref mut cap) = capturer {
-            match cap.grab_nv12_frame(&mut last_nv12) {
+            match cap.grab_nv12_frame(&mut desktop_nv12, capture_cursor) {
                 Ok(_) => {}
                 Err(DuplicationError::AccessLost) => {
                     // Fullscreen alt-tab or resolution change -> cleanly recreate capturer
                     capturer = None;
                 }
                 Err(DuplicationError::Timeout) => {
-                    // Static desktop -> keep duplicating last_nv12 for steady CFR
+                    // Static desktop -> keep duplicating desktop_nv12 for steady CFR
                 }
             }
         }
+
+        let out_slice: &[u8] = if capture_cursor {
+            if let Some(ref cap) = capturer {
+                if cap.has_visible_cursor() {
+                    frame_nv12.copy_from_slice(&desktop_nv12);
+                    cap.composite_cursor_onto_nv12(&mut frame_nv12);
+                    &frame_nv12
+                } else {
+                    &desktop_nv12
+                }
+            } else {
+                &desktop_nv12
+            }
+        } else {
+            &desktop_nv12
+        };
 
         let target_time = start_instant + Duration::from_nanos((frame_index + 1) * frame_period_ns);
         let now = Instant::now();
@@ -56,11 +74,26 @@ pub fn run_video_pipe_writer(
             std::thread::sleep(target_time - now);
         }
 
-        if pipe.write_all(&last_nv12).is_err() {
+        if pipe.write_all(out_slice).is_err() {
             break;
         }
         frame_index += 1;
     }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct CursorState {
+    visible: bool,
+    x: i32,
+    y: i32,
+    shape_type: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    hot_x: i32,
+    hot_y: i32,
+    data: Vec<u8>,
 }
 
 #[cfg(windows)]
@@ -81,8 +114,11 @@ struct D3d11DuplicationCapturer {
     nv12_gpu_tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     nv12_staging_tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     out_view: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
+    src_width: u32,
+    src_height: u32,
     target_width: u32,
     target_height: u32,
+    cursor: CursorState,
 }
 
 #[cfg(windows)]
@@ -202,17 +238,147 @@ impl D3d11DuplicationCapturer {
                 nv12_gpu_tex,
                 nv12_staging_tex,
                 out_view,
+                src_width: src_w,
+                src_height: src_h,
                 target_width,
                 target_height,
+                cursor: CursorState::default(),
             })
         }
     }
 
-    fn grab_nv12_frame(&mut self, out_nv12: &mut [u8]) -> Result<(), DuplicationError> {
+    fn has_visible_cursor(&self) -> bool {
+        self.cursor.visible && self.cursor.width > 0 && self.cursor.height > 0 && !self.cursor.data.is_empty()
+    }
+
+    /// Composites the cached DXGI hardware pointer onto an NV12 (Studio BT.709) buffer.
+    fn composite_cursor_onto_nv12(&self, nv12: &mut [u8]) {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+        };
+        let c = &self.cursor;
+        if !self.has_visible_cursor() {
+            return;
+        }
+        let tw = self.target_width as i32;
+        let th = self.target_height as i32;
+        let sx = (self.target_width as f64) / (self.src_width.max(1) as f64);
+        let sy = (self.target_height as f64) / (self.src_height.max(1) as f64);
+
+        // DXGI PointerPosition.Position is already the top-left corner of the pointer bitmap.
+        let base_x = (c.x as f64 * sx).round() as i32;
+        let base_y = (c.y as f64 * sy).round() as i32;
+        let is_mono = c.shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
+        let cw = c.width as i32;
+        let ch = if is_mono { (c.height / 2) as i32 } else { c.height as i32 };
+        let dst_w = ((cw as f64 * sx).round() as i32).max(1);
+        let dst_h = ((ch as f64 * sy).round() as i32).max(1);
+        let pitch = c.pitch as usize;
+        let y_plane_len = (self.target_width as usize) * (self.target_height as usize);
+        let tw_usize = self.target_width as usize;
+
+        let blend_pixel = |nv12: &mut [u8], dx: i32, dy: i32, r: u8, g: u8, b: u8, a: u8| {
+            if dx < 0 || dy < 0 || dx >= tw || dy >= th || a == 0 {
+                return;
+            }
+            let rf = r as f32;
+            let gf = g as f32;
+            let bf = b as f32;
+            // BT.709 Studio-range (16..235 Y, 16..240 UV)
+            let cy = (16.0 + 0.182586 * rf + 0.614231 * gf + 0.062007 * bf).clamp(16.0, 235.0);
+            let cu = (128.0 - 0.100644 * rf - 0.338572 * gf + 0.439216 * bf).clamp(16.0, 240.0);
+            let cv = (128.0 + 0.439216 * rf - 0.398942 * gf - 0.040274 * bf).clamp(16.0, 240.0);
+            let alpha = (a as f32) / 255.0;
+            let y_idx = (dy as usize) * tw_usize + (dx as usize);
+            if a == 255 {
+                nv12[y_idx] = cy as u8;
+            } else {
+                let old_y = nv12[y_idx] as f32;
+                nv12[y_idx] = (old_y * (1.0 - alpha) + cy * alpha).round() as u8;
+            }
+            if (dx & 1) == 0 && (dy & 1) == 0 {
+                let uv_idx = y_plane_len + ((dy as usize) / 2) * tw_usize + (dx as usize);
+                if uv_idx + 1 < nv12.len() {
+                    if a == 255 {
+                        nv12[uv_idx] = cu as u8;
+                        nv12[uv_idx + 1] = cv as u8;
+                    } else {
+                        let old_u = nv12[uv_idx] as f32;
+                        let old_v = nv12[uv_idx + 1] as f32;
+                        nv12[uv_idx] = (old_u * (1.0 - alpha) + cu * alpha).round() as u8;
+                        nv12[uv_idx + 1] = (old_v * (1.0 - alpha) + cv * alpha).round() as u8;
+                    }
+                }
+            }
+        };
+
+        // Inverse-map each destination pixel once so XOR cursors never double-invert on downscale
+        // and upscaled cursors never have gaps.
+        for dy_off in 0..dst_h {
+            let dy = base_y + dy_off;
+            if dy < 0 || dy >= th {
+                continue;
+            }
+            let row = (((dy_off as f64) / sy).floor() as i32).clamp(0, ch - 1);
+            for dx_off in 0..dst_w {
+                let dx = base_x + dx_off;
+                if dx < 0 || dx >= tw {
+                    continue;
+                }
+                let col = (((dx_off as f64) / sx).floor() as i32).clamp(0, cw - 1);
+                if is_mono {
+                    let and_off = (row as usize) * pitch + (col as usize) / 8;
+                    let xor_off = ((row + ch) as usize) * pitch + (col as usize) / 8;
+                    if xor_off >= c.data.len() {
+                        continue;
+                    }
+                    let mask = 0x80u8 >> (col & 7);
+                    let and_bit = (c.data[and_off] & mask) != 0;
+                    let xor_bit = (c.data[xor_off] & mask) != 0;
+                    match (and_bit, xor_bit) {
+                        (false, false) => blend_pixel(nv12, dx, dy, 0, 0, 0, 255),
+                        (false, true) => blend_pixel(nv12, dx, dy, 255, 255, 255, 255),
+                        (true, true) => {
+                            let y_idx = (dy as usize) * tw_usize + (dx as usize);
+                            nv12[y_idx] = 251u8.saturating_sub(nv12[y_idx]).clamp(16, 235);
+                        }
+                        (true, false) => {} // transparent
+                    }
+                } else {
+                    let off = (row as usize) * pitch + (col as usize) * 4;
+                    if off + 3 >= c.data.len() {
+                        continue;
+                    }
+                    let b = c.data[off];
+                    let g = c.data[off + 1];
+                    let r = c.data[off + 2];
+                    let a = c.data[off + 3];
+                    if c.shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+                        blend_pixel(nv12, dx, dy, r, g, b, a);
+                    } else if c.shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+                        if a == 0 {
+                            blend_pixel(nv12, dx, dy, r, g, b, 255);
+                        } else if (r | g | b) != 0 {
+                            let y_idx = (dy as usize) * tw_usize + (dx as usize);
+                            nv12[y_idx] = 251u8.saturating_sub(nv12[y_idx]).clamp(16, 235);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn grab_nv12_frame(
+        &mut self,
+        out_nv12: &mut [u8],
+        capture_cursor: bool,
+    ) -> Result<(), DuplicationError> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::*;
         use windows::Win32::Graphics::Dxgi::{
             DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO,
         };
 
         unsafe {
@@ -230,6 +396,38 @@ impl D3d11DuplicationCapturer {
                     return Err(DuplicationError::AccessLost);
                 }
                 Err(_) => return Err(DuplicationError::AccessLost),
+            }
+
+            if capture_cursor && frame_info.LastMouseUpdateTime != 0 {
+                self.cursor.visible = frame_info.PointerPosition.Visible.as_bool();
+                self.cursor.x = frame_info.PointerPosition.Position.x;
+                self.cursor.y = frame_info.PointerPosition.Position.y;
+                if frame_info.PointerShapeBufferSize > 0 {
+                    let needed = frame_info.PointerShapeBufferSize as usize;
+                    if self.cursor.data.len() < needed {
+                        self.cursor.data.resize(needed, 0);
+                    }
+                    let mut req_size = 0u32;
+                    let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                    if self
+                        .duplication
+                        .GetFramePointerShape(
+                            frame_info.PointerShapeBufferSize,
+                            self.cursor.data.as_mut_ptr() as *mut _,
+                            &mut req_size,
+                            &mut shape_info,
+                        )
+                        .is_ok()
+                    {
+                        self.cursor.shape_type = shape_info.Type;
+                        self.cursor.width = shape_info.Width;
+                        self.cursor.height = shape_info.Height;
+                        self.cursor.pitch = shape_info.Pitch;
+                        self.cursor.hot_x = shape_info.HotSpot.x;
+                        self.cursor.hot_y = shape_info.HotSpot.y;
+                        self.cursor.data.truncate(req_size as usize);
+                    }
+                }
             }
 
             // Skip GPU Blt + 3.1 MB CPU copy on cursor-only / zero-pixel-change DXGI notifications

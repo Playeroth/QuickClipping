@@ -4,8 +4,11 @@ import {
   ArrowLeft,
   Check,
   Copy,
+  Crop,
   Eraser,
   FolderOpen,
+  Maximize2,
+  Minimize2,
   PanelRightClose,
   PanelRightOpen,
   Pause,
@@ -24,6 +27,7 @@ import {
   type AudioTrackMix,
   type ClipInfo,
   type CompressionPlan,
+  type CutoutRect,
   type ExportRequest,
   type ExportResult,
 } from "../types/ipc";
@@ -109,6 +113,15 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   const [exportError, setExportError] = useState<string | null>(null);
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
+  const [timelineWidthPx, setTimelineWidthPx] = useState(800);
+  const videoBoxRef = useRef<HTMLDivElement | null>(null);
+  const [videoContentSize, setVideoContentSize] = useState<{ width: number; height: number } | null>(null);
+  const [zoomedPreview, setZoomedPreview] = useState(false);
+  const [cutoutMode, setCutoutMode] = useState(false);
+  const [cutouts, setCutouts] = useState<CutoutRect[]>([]);
+  const [draftCutout, setDraftCutout] = useState<CutoutRect | null>(null);
+  const [cutoutDragOrigin, setCutoutDragOrigin] = useState<{ startX: number; startY: number } | null>(null);
+
   const [dragState, setDragState] = useState<
     | { kind: "playhead"; wasPlaying: boolean }
     | {
@@ -134,8 +147,20 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     readStoredBoolean(TOOLS_COLLAPSED_KEY, false)
   );
   const [resizingTools, setResizingTools] = useState(false);
+
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w && w > 0) setTimelineWidthPx(w);
+    });
+    ro.observe(el);
+    setTimelineWidthPx(el.getBoundingClientRect().width || 800);
+    return () => ro.disconnect();
+  }, [zoomedPreview, configCollapsed]);
   const [previewVolume, setPreviewVolume] = useState<number>(() =>
-    readStoredNumber(EDITOR_VOLUME_KEY, 1, 0, 3)
+    readStoredNumber(EDITOR_VOLUME_KEY, 1, 0, 5)
   );
   const [previewMuted, setPreviewMuted] = useState(false);
 
@@ -319,7 +344,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   }, [togglePlay, currentTime, state.selectedIndex, state.clips]);
 
   const ripple = useMemo(() => buildRippleLayout(state.clips), [state.clips]);
-  const keptSecs = ripple.keptDuration;
   const totalDur = Math.max(0.1, state.totalDuration);
   const totalVisualDur = ripple.totalVisualDuration;
   const visualPlayhead = sourceToVisualTime(currentTime, ripple);
@@ -476,6 +500,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       sourceWidth: clip.width,
       sourceHeight: clip.height,
       sourceFps: clip.fps,
+      cutouts,
     }),
     [
       clip.path,
@@ -487,6 +512,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       targetMb,
       allowAutoDownscale,
       useCpuTwoPass,
+      cutouts,
     ]
   );
 
@@ -498,8 +524,9 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         targetMb,
         allowAutoDownscale,
         useCpuTwoPass,
+        cutouts,
       }),
-    [state.timeline, audioTracks, targetMb, allowAutoDownscale, useCpuTwoPass]
+    [state.timeline, audioTracks, targetMb, allowAutoDownscale, useCpuTwoPass, cutouts]
   );
 
   // When reopened right after an in-place save, mark the fresh clip state as already up-to-date
@@ -574,15 +601,115 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     }
   };
 
+  const getVideoContentRect = () => {
+    const box = videoBoxRef.current;
+    if (!box) return null;
+    const rect = box.getBoundingClientRect();
+    const srcAr = (clip.width || 16) / Math.max(1, clip.height || 9);
+    const boxAr = rect.width / Math.max(1, rect.height);
+    let w = rect.width;
+    let h = rect.height;
+    let left = rect.left;
+    let top = rect.top;
+    if (boxAr > srcAr) {
+      w = h * srcAr;
+      left += (rect.width - w) / 2;
+    } else {
+      h = w / srcAr;
+      top += (rect.height - h) / 2;
+    }
+    return { left, top, width: Math.max(1, w), height: Math.max(1, h) };
+  };
+
+  // Keep the inner video + cutout wrapper sized to the exact object-contain frame bounds
+  useEffect(() => {
+    const box = videoBoxRef.current;
+    if (!box || typeof ResizeObserver === "undefined") return;
+    const updateSize = () => {
+      const vr = getVideoContentRect();
+      if (vr) setVideoContentSize({ width: Math.round(vr.width), height: Math.round(vr.height) });
+    };
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(box);
+    updateSize();
+    return () => ro.disconnect();
+  }, [clip.width, clip.height, zoomedPreview, configCollapsed, toolsWidth]);
+
+  const snapEdge = (v: number) => (v <= 0.025 ? 0 : v >= 0.975 ? 1 : v);
+
+  // Window-level drag tracking for cutout drawing so releasing outside the video box never gets stuck
+  useEffect(() => {
+    if (!cutoutDragOrigin) return;
+    let latest: CutoutRect | null = null;
+    const onMove = (e: MouseEvent) => {
+      const vr = getVideoContentRect();
+      if (!vr) return;
+      const nx = snapEdge(Math.max(0, Math.min(1, (e.clientX - vr.left) / vr.width)));
+      const ny = snapEdge(Math.max(0, Math.min(1, (e.clientY - vr.top) / vr.height)));
+      latest = {
+        x: Math.min(cutoutDragOrigin.startX, nx),
+        y: Math.min(cutoutDragOrigin.startY, ny),
+        w: Math.abs(nx - cutoutDragOrigin.startX),
+        h: Math.abs(ny - cutoutDragOrigin.startY),
+      };
+      setDraftCutout(latest);
+    };
+    const onUp = () => {
+      if (latest && latest.w >= 0.015 && latest.h >= 0.015) {
+        const finalized = latest;
+        setCutouts((prev) => [...prev, finalized]);
+      }
+      setDraftCutout(null);
+      setCutoutDragOrigin(null);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
+    };
+  }, [cutoutDragOrigin, clip.width, clip.height]);
+
+  const isFullSideCutout = (c: CutoutRect) => {
+    const x1 = c.x + c.w;
+    const y1 = c.y + c.h;
+    const fullH = c.y <= 0.03 && y1 >= 0.97;
+    const fullW = c.x <= 0.03 && x1 >= 0.97;
+    return (
+      (fullH && ((c.x <= 0.03 && x1 < 0.95) || (x1 >= 0.97 && c.x > 0.05))) ||
+      (fullW && ((c.y <= 0.03 && y1 < 0.95) || (y1 >= 0.97 && c.y > 0.05)))
+    );
+  };
+
+  useEffect(() => {
+    if (!zoomedPreview && !cutoutMode) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (cutoutMode) {
+          setCutoutMode(false);
+          setDraftCutout(null);
+          setCutoutDragOrigin(null);
+        } else if (zoomedPreview) {
+          setZoomedPreview(false);
+        }
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [zoomedPreview, cutoutMode]);
+
   return (
     <div className="flex h-full flex-col bg-zinc-950 text-zinc-100">
-      {/* Header */}
+      {/* Header (hidden in zoomed preview mode) */}
+      {!zoomedPreview && (
       <header className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-4 py-2">
         <div className="flex items-center gap-3 min-w-0">
           <button
             onClick={onBack}
             className={cx(ui.button.secondary, "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium")}
-            title={backHotkey ? `Back to Clips (${backHotkey})` : "Back to Clips"}
+            title={backHotkey ? `Clips (${backHotkey})` : "Clips"}
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             Clips
@@ -590,9 +717,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
           <div className="min-w-0">
             <h2 className="truncate text-sm font-semibold text-zinc-100">{clip.fileName}</h2>
             <p className="text-[11px] text-zinc-400">
-              {clip.width}×{clip.height} @ {Math.round(clip.fps)}fps • Kept:{" "}
-              <span className="font-medium text-zinc-200">{formatTime(keptSecs)}</span> /{" "}
-              {formatTime(totalDur)}
+              {clip.width}×{clip.height} @ {Math.round(clip.fps)}fps
             </p>
           </div>
         </div>
@@ -606,48 +731,137 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
           <span><Kbd>Ctrl+Z</Kbd> Undo</span>
         </div>
       </header>
+      )}
 
       {/* Main 2-Column Workspace: Preview + Timeline (Left) | Collapsible Config Sidebar (Right) */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left: Video Preview + Compact Filmstrip Timeline Dock */}
         <div className="flex min-w-0 flex-1 flex-col">
-          {/* Video Preview Canvas (Poster & video share identical h-full w-full object-contain box for zero size jump) */}
-          <div className="relative flex min-h-0 flex-1 items-center justify-center bg-black p-3">
-            <div className="relative h-full w-full">
-              {posterUrl && (
-                <img
-                  src={posterUrl}
-                  alt=""
-                  className={`pointer-events-none absolute inset-0 h-full w-full object-contain transition-opacity duration-150 ${
-                    videoReady ? "opacity-0" : "opacity-100"
-                  }`}
+          {/* Video Preview Canvas (Poster stays solidly underneath until decoded video paints to eliminate 1-frame black flicker) */}
+          <div className={`relative flex min-h-0 flex-1 items-center justify-center bg-black ${zoomedPreview ? "p-0" : "p-3"}`}>
+            <div
+              ref={videoBoxRef}
+              onMouseDown={(e) => {
+                if (!cutoutMode || e.button !== 0) return;
+                const vr = getVideoContentRect();
+                if (!vr) return;
+                e.preventDefault();
+                const nx = snapEdge(Math.max(0, Math.min(1, (e.clientX - vr.left) / vr.width)));
+                const ny = snapEdge(Math.max(0, Math.min(1, (e.clientY - vr.top) / vr.height)));
+                setCutoutDragOrigin({ startX: nx, startY: ny });
+                setDraftCutout({ x: nx, y: ny, w: 0, h: 0 });
+              }}
+              className={`relative flex h-full w-full items-center justify-center ${cutoutMode ? "cursor-crosshair" : ""}`}
+            >
+              <div
+                className="relative"
+                style={
+                  videoContentSize
+                    ? { width: `${videoContentSize.width}px`, height: `${videoContentSize.height}px` }
+                    : { width: "100%", height: "100%" }
+                }
+              >
+                {posterUrl && !inBlank && (
+                  <img
+                    src={posterUrl}
+                    alt=""
+                    className="pointer-events-none absolute inset-0 h-full w-full object-contain"
+                  />
+                )}
+                <video
+                  ref={videoRef}
+                  src={mediaUrl(clip.path, clip.id)}
+                  poster={posterUrl ?? undefined}
+                  muted={!useEmbeddedAudio || previewMuted}
+                  playsInline
+                  onLoadedMetadata={(e) => {
+                    if (initialTime > 0 && Number.isFinite(e.currentTarget.duration)) {
+                      const clamped = Math.min(initialTime, Math.max(0, e.currentTarget.duration - 0.05));
+                      seekTo(clamped);
+                    }
+                  }}
+                  onCanPlay={() => {
+                    window.requestAnimationFrame(() => setVideoReady(true));
+                  }}
+                  onClick={() => {
+                    if (!cutoutMode) togglePlay();
+                  }}
+                  className={`relative z-10 h-full w-full rounded-chip object-contain ${
+                    cutoutMode ? "cursor-crosshair" : "cursor-pointer"
+                  } ${videoReady && !inBlank ? "opacity-100" : "opacity-0"}`}
                 />
-              )}
-              <video
-                ref={videoRef}
-                src={mediaUrl(clip.path, clip.id)}
-                poster={posterUrl ?? undefined}
-                muted={!useEmbeddedAudio || previewMuted}
-                playsInline
-                onLoadedMetadata={(e) => {
-                  if (initialTime > 0 && Number.isFinite(e.currentTarget.duration)) {
-                    const clamped = Math.min(initialTime, Math.max(0, e.currentTarget.duration - 0.05));
-                    seekTo(clamped);
-                  }
-                }}
-                onLoadedData={() => setVideoReady(true)}
-                onClick={togglePlay}
-                className={`h-full w-full cursor-pointer rounded-chip object-contain transition-opacity duration-150 ${
-                  videoReady && !inBlank ? "opacity-100" : "opacity-0"
-                }`}
-              />
-              {inBlank && (
-                <div
-                  onClick={togglePlay}
-                  className="absolute inset-0 cursor-pointer bg-black"
-                />
-              )}
+                {inBlank && (
+                  <div
+                    onClick={() => {
+                      if (!cutoutMode) togglePlay();
+                    }}
+                    className="absolute inset-0 z-10 cursor-pointer bg-black"
+                  />
+                )}
+
+                {/* Live Cutout Overlays (black boxes + auto-crop indicators) */}
+                {cutouts.map((c, idx) => {
+                  const autoCrop = isFullSideCutout(c);
+                  return (
+                    <div
+                      key={idx}
+                      style={{
+                        left: `${c.x * 100}%`,
+                        top: `${c.y * 100}%`,
+                        width: `${c.w * 100}%`,
+                        height: `${c.h * 100}%`,
+                      }}
+                      className={`group/cutout absolute z-20 bg-black ${
+                        cutoutMode
+                          ? "border border-dashed border-zinc-400/80"
+                          : "pointer-events-none"
+                      }`}
+                    >
+                      {cutoutMode && (
+                        <>
+                          {autoCrop && (
+                            <span className="pointer-events-none absolute left-1 top-1 rounded-[2px] bg-zinc-800/90 px-1 py-0.5 text-[9px] font-medium text-zinc-200">
+                              Auto-Crop
+                            </span>
+                          )}
+                          <button
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCutouts((prev) => prev.filter((_, i) => i !== idx));
+                            }}
+                            title="Remove cutout"
+                            className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+                {draftCutout && draftCutout.w > 0 && draftCutout.h > 0 && (
+                  <div
+                    style={{
+                      left: `${draftCutout.x * 100}%`,
+                      top: `${draftCutout.y * 100}%`,
+                      width: `${draftCutout.w * 100}%`,
+                      height: `${draftCutout.h * 100}%`,
+                    }}
+                    className="pointer-events-none absolute z-30 border border-dashed border-white bg-black/75"
+                  />
+                )}
+              </div>
             </div>
+
+            {/* Bottom-right Zoom / Fill-Window toggle button */}
+            <button
+              onClick={() => setZoomedPreview((z) => !z)}
+              title={zoomedPreview ? "Exit Zoom (Esc)" : "Zoom Preview"}
+              className="absolute bottom-2 right-2 z-30 flex h-7 w-7 items-center justify-center rounded-control bg-zinc-900/85 text-zinc-300 shadow transition hover:bg-zinc-800 hover:text-white"
+            >
+              {zoomedPreview ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+            </button>
           </div>
 
           {/* Compact Timeline & Transport Dock */}
@@ -656,7 +870,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         <div className={cx("grid grid-cols-3 items-center gap-3", ui.card.toolbar)}>
           <div
             className="flex items-center gap-2"
-            title="Editor preview volume only (0%–300%) — does not affect exported clip audio"
+            title="Editor Preview Volume"
           >
             <button
               onClick={() => setPreviewMuted((m) => !m)}
@@ -666,7 +880,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                   ? "bg-red-950/70 text-red-400 hover:bg-red-900/60"
                   : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
               )}
-              title={previewMuted ? "Unmute editor preview" : "Mute editor preview"}
+              title={previewMuted ? "Unmute" : "Mute"}
             >
               {previewMuted || previewVolume === 0 ? (
                 <VolumeX className="h-3.5 w-3.5" />
@@ -677,7 +891,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             <input
               type="range"
               min={0}
-              max={3}
+              max={5}
               step={0.05}
               value={previewMuted ? 0 : previewVolume}
               onChange={(e) => {
@@ -696,7 +910,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             <button
               onClick={togglePlay}
               className={cx(ui.button.primary, "flex h-8 w-8 items-center justify-center")}
-              title="Bind: Space"
+              title="Space"
             >
               {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
             </button>
@@ -707,9 +921,29 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
           <div className="flex items-center justify-end gap-1.5">
             <button
+              onClick={() => setCutoutMode((m) => !m)}
+              className={cx(
+                cutoutMode ? ui.button.primary : ui.button.secondary,
+                "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
+              )}
+              title="Cutout Area"
+            >
+              <Crop className="h-3.5 w-3.5" />
+              Cutout{cutouts.length > 0 ? ` (${cutouts.length})` : ""}
+            </button>
+            {cutouts.length > 0 && (
+              <button
+                onClick={() => setCutouts([])}
+                className={cx(ui.button.secondary, "px-2 py-1.5 text-xs text-zinc-400 hover:text-zinc-100")}
+                title="Clear Cutouts"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+            <button
               onClick={() => dispatch({ type: "SPLIT_AT", time: currentTime })}
               className={cx(ui.button.secondary, "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium")}
-              title="Bind: W"
+              title="W"
             >
               <Scissors className="h-3.5 w-3.5 text-zinc-300" />
               Split
@@ -718,7 +952,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
               <button
                 onClick={() => dispatch({ type: "DELETE_ALL_BLANKS" })}
                 className={cx(ui.button.secondary, "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium")}
-                title="Bind: S"
+                title="S"
               >
                 <Eraser className="h-3.5 w-3.5 text-zinc-300" />
                 Clear Blanks
@@ -728,7 +962,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
               onClick={() => dispatch({ type: "UNDO" })}
               disabled={state.history.length === 0}
               className={cx(ui.button.secondary, "flex items-center gap-1 px-2.5 py-1.5 text-xs")}
-              title="Bind: Ctrl+Z"
+              title="Ctrl+Z"
             >
               <Undo2 className="h-3.5 w-3.5" />
               Undo
@@ -763,7 +997,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                 seekTo(sourceT);
                 setDragState({ kind: "playhead", wasPlaying });
               }}
-              title="Click or drag ruler to scrub playback"
+              title="Scrub"
               className="relative mb-2.5 h-10 w-full cursor-ew-resize select-none border-b border-zinc-700/80 pb-1"
             >
               {rulerTicks.map((tk, idx) => (
@@ -797,7 +1031,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             >
               {/* Independent Clip & Blank Instances — clicking selects THAT clip or blank */}
               {ripple.keptSegments.map((seg, i) => {
-                const leftPct = (seg.visualStart / totalVisualDur) * 100;
                 const widthPct = ((seg.visualEnd - seg.visualStart) / totalVisualDur) * 100;
                 const segDur = Math.max(0.01, seg.range.end - seg.range.start);
                 const isSelected = state.selectedIndex === i;
@@ -833,13 +1066,26 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                 };
 
                 const isTrimmingThis = trimPreview !== null && trimPreview.clipIndex === i;
+                const effRangeStart =
+                  isTrimmingThis && trimPreview.kind === "trim-start"
+                    ? Math.min(seg.range.start, trimPreview.value)
+                    : seg.range.start;
+                const effRangeEnd =
+                  isTrimmingThis && trimPreview.kind === "trim-end"
+                    ? Math.max(seg.range.end, trimPreview.value)
+                    : seg.range.end;
+                const effSegDur = Math.max(0.01, effRangeEnd - effRangeStart);
+                const rawLeftPct = ((seg.visualStart - (seg.range.start - effRangeStart)) / totalVisualDur) * 100;
+                const effLeftPct = Math.max(0, Math.min(100, rawLeftPct));
+                const rawRightPct = rawLeftPct + (effSegDur / totalVisualDur) * 100;
+                const effWidthPct = Math.max(0, Math.min(100, rawRightPct) - effLeftPct);
                 const leftInsetPct =
                   isTrimmingThis && trimPreview.kind === "trim-start"
-                    ? Math.max(0, Math.min(100, ((trimPreview.value - seg.range.start) / segDur) * 100))
+                    ? Math.max(0, Math.min(100, ((trimPreview.value - effRangeStart) / effSegDur) * 100))
                     : 0;
                 const rightInsetPct =
                   isTrimmingThis && trimPreview.kind === "trim-end"
-                    ? Math.max(0, Math.min(100, ((seg.range.end - trimPreview.value) / segDur) * 100))
+                    ? Math.max(0, Math.min(100, ((effRangeEnd - trimPreview.value) / effSegDur) * 100))
                     : 0;
                 const previewDur = isTrimmingThis
                   ? trimPreview.kind === "trim-start"
@@ -847,6 +1093,8 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                     : Math.max(0.1, trimPreview.value - seg.range.start)
                   : segDur;
                 const previewDelta = previewDur - segDur;
+                const segWidthPx = Math.max(16, (effWidthPct / 100) * timelineWidthPx);
+                const tileCount = Math.max(1, Math.ceil(segWidthPx / 85));
 
                 return (
                   <div
@@ -860,8 +1108,8 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                       if (isSelected) deleteSegment();
                     }}
                     style={{
-                      left: `calc(${leftPct}% + ${i > 0 ? 1 : 0}px)`,
-                      width: `calc(${widthPct}% - ${ripple.keptSegments.length > 1 ? 2 : 0}px)`,
+                      left: `calc(${effLeftPct}% + ${i > 0 ? 1 : 0}px)`,
+                      width: `calc(${effWidthPct}% - ${ripple.keptSegments.length > 1 ? 2 : 0}px)`,
                     }}
                     className={`group absolute inset-y-0 cursor-pointer ${isSelected ? "z-20" : "z-10"}`}
                   >
@@ -886,20 +1134,34 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                           )}
                         </div>
                       ) : filmstripPath ? (
-                        <img
-                          src={mediaUrl(filmstripPath)}
-                          alt=""
-                          draggable={false}
-                          className={`pointer-events-none h-full max-w-none object-fill transition ${
+                        <div
+                          className={`pointer-events-none flex h-full w-full overflow-hidden transition ${
                             isSelected
                               ? "brightness-100"
                               : "brightness-75 group-hover:brightness-95"
                           }`}
-                          style={{
-                            width: `${(totalDur / segDur) * 100}%`,
-                            transform: `translateX(-${(seg.range.start / totalDur) * 100}%)`,
-                          }}
-                        />
+                        >
+                          {Array.from({ length: tileCount }).map((_, ti) => {
+                            const sampleT =
+                              effRangeStart + ((ti + 0.5) / tileCount) * effSegDur;
+                            const frameIdx = Math.max(
+                              0,
+                              Math.min(19, Math.floor((sampleT / totalDur) * 20))
+                            );
+                            return (
+                              <div
+                                key={ti}
+                                className="h-full shrink-0 bg-no-repeat"
+                                style={{
+                                  width: `${100 / tileCount}%`,
+                                  backgroundImage: `url("${mediaUrl(filmstripPath)}")`,
+                                  backgroundSize: "2000% 100%",
+                                  backgroundPosition: `${(frameIdx / 19) * 100}% 0%`,
+                                }}
+                              />
+                            );
+                          })}
+                        </div>
                       ) : (
                         <div className="h-full w-full bg-zinc-800/60" />
                       )}
@@ -924,11 +1186,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                             e.stopPropagation();
                             deleteSegment();
                           }}
-                          title={
-                            isBlank
-                              ? "Delete blank space (D / Del / S for all blanks)"
-                              : "Delete clip to blank space (D / Del / Ctrl+Z to undo)"
-                          }
+                          title={isBlank ? "Delete Blank (D)" : "Delete (D)"}
                           className="absolute inset-0 m-auto flex h-6 w-6 items-center justify-center rounded-[2px] bg-black/80 text-zinc-200 opacity-90 shadow transition hover:bg-red-700 hover:text-white"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
@@ -947,7 +1205,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                           onMouseDown={(e) => startTrim("trim-start", e)}
                           style={{ left: `${leftInsetPct}%` }}
                           className="absolute -inset-y-[3px] z-30 flex w-3.5 -translate-x-full cursor-ew-resize items-center justify-center rounded-l-[3px] bg-zinc-200 shadow-lg hover:bg-white"
-                          title="Drag to trim start of this clip (Esc to cancel)"
+                          title="Trim Start"
                         >
                           <div className="h-5 w-1 rounded-[1px] bg-zinc-900/75" />
                         </div>
@@ -955,7 +1213,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                           onMouseDown={(e) => startTrim("trim-end", e)}
                           style={{ right: `${rightInsetPct}%` }}
                           className="absolute -inset-y-[3px] z-30 flex w-3.5 translate-x-full cursor-ew-resize items-center justify-center rounded-r-[3px] bg-zinc-200 shadow-lg hover:bg-white"
-                          title="Drag to trim end of this clip (Esc to cancel)"
+                          title="Trim End"
                         >
                           <div className="h-5 w-1 rounded-[1px] bg-zinc-900/75" />
                         </div>
@@ -994,8 +1252,8 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
           </div>
         </div>
 
-        {/* Right: Collapsible & Resizable Config Sidebar */}
-        {configCollapsed ? (
+        {/* Right: Collapsible & Resizable Config Sidebar (hidden in zoomed preview mode) */}
+        {!zoomedPreview && (configCollapsed ? (
           <div className="flex shrink-0 flex-col items-center border-l border-zinc-800 bg-zinc-900/90 py-2.5 px-1.5">
             <button
               onClick={() => setConfigCollapsed(false)}
@@ -1068,12 +1326,11 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                             setAudioTracks((prev) => prev.map((t) => ({ ...t, muted: false })));
                           }}
                           className="rounded-chip bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-700 hover:text-white"
-                          title="Unmute all audio tracks"
+                          title="Unmute All"
                         >
                           All On
                         </button>
                       )}
-                      <span className="text-[10px] text-zinc-500">Live + Export</span>
                     </div>
                   </div>
                   <div className="space-y-3">
@@ -1170,9 +1427,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                 <SectionCard variant="sidebar" className="space-y-2.5">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-zinc-200">Output Size</span>
-                    <span className="text-[10px] text-zinc-400">
-                      {targetMb === null ? "Original" : `${targetMb} MB`}
-                    </span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-1.5">
@@ -1204,7 +1458,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
                   <div
                     className={cx(
-                      "flex items-center justify-between gap-1.5 rounded-control border px-2.5 py-1 transition",
+                      "mx-auto flex w-36 items-center justify-between gap-1.5 rounded-control border px-2.5 py-1 transition",
                       sizeMbValue > 0 && sizeMbValue !== 20
                         ? "border-accent-border bg-zinc-900"
                         : "border-zinc-800 bg-zinc-900/60"
@@ -1244,9 +1498,9 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                         setSizeMbValue(next);
                         setSizeMbInput(String(next));
                       }}
-                      placeholder="0 = Original (or e.g. 2+2)"
-                      title="0 = Original. Scroll mousewheel to adjust, or type math like 2+2 and press Enter"
-                      className="w-full bg-transparent font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none"
+                      placeholder="0"
+                      title="Target MB (0 = Original, mousewheel or math)"
+                      className="w-full bg-transparent text-center font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none"
                     />
                     <span className="text-[11px] text-zinc-400">MB</span>
                   </div>
@@ -1366,7 +1620,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
               </div>
             </aside>
           </>
-        )}
+        ))}
       </div>
     </div>
   );

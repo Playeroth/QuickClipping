@@ -315,6 +315,7 @@ pub fn run() {
             commands::cancel_export,
             commands::copy_clip_to_clipboard,
             commands::delete_clip_file,
+            commands::restore_clip_file,
             commands::reveal_clip_in_explorer,
             commands::list_audio_devices,
         ])

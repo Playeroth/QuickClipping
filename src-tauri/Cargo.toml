@@ -2,7 +2,7 @@
 name = "quickclipping"
 version = "0.1.0"
 description = "Lightweight, zero-bloat Windows screen recorder & instant quick editor"
-authors = ["QuickClipping"]
+authors = ["Playeroth"]
 edition = "2021"
 
 [lib]

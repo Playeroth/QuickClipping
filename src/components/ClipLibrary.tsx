@@ -27,6 +27,8 @@ import {
   matchesClipQuery,
 } from "../utils/format";
 
+declare const __APP_VERSION__: string;
+
 export interface PreviewCacheEntry {
   timeSecs: number;
   frameDataUrl: string | null;
@@ -371,8 +373,8 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
             )}
             title={
               settings?.manualRecordHotkey
-                ? `Manual Start/Stop (${settings.manualRecordHotkey})`
-                : "Manual Start/Stop Recording"
+                ? `Toggle Recording (${settings.manualRecordHotkey})`
+                : "Toggle Recording"
             }
           >
             {isRecording ? (
@@ -549,12 +551,18 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                           ref={hoverVideoRef}
                           src={mediaUrl(clip.path, clip.id)}
                           crossOrigin="anonymous"
-                          muted
                           autoPlay
                           loop
                           playsInline
                           onLoadedMetadata={(e) => {
                             const v = e.currentTarget;
+                            v.muted = false;
+                            v.volume = 1;
+                            v.play().catch(() => {
+                              // Fallback to muted autoplay if WebView2 requires a prior user gesture
+                              v.muted = true;
+                              v.play().catch(() => {});
+                            });
                             const saved = savedPreviewCache.get(clip.id)?.timeSecs;
                             const dur =
                               Number.isFinite(v.duration) && v.duration > 0
@@ -614,7 +622,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                           setScrubbingClipId(clip.id);
                           seekHoverVideo(clip.id, e.clientX, clip.durationSecs);
                         }}
-                        title="Drag to scrub preview"
+                        title="Scrub"
                         className="group/scrub absolute inset-x-0 bottom-0 z-10 flex h-5 cursor-ew-resize items-end bg-gradient-to-t from-black/75 to-transparent px-0 pb-0"
                       >
                         <div className="relative h-1.5 w-full bg-zinc-700/80 transition-all group-hover/scrub:h-2">
@@ -669,7 +677,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                       <button
                         onClick={() => handleCopy(clip)}
                         className={ui.button.icon}
-                        title="Copy file to clipboard (Ctrl+V to paste)"
+                        title="Copy"
                       >
                         <Copy className={`h-3.5 w-3.5 ${copiedId === clip.id ? "text-emerald-400" : ""}`} />
                       </button>
@@ -677,7 +685,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                       <button
                         onClick={() => onRevealClip(clip)}
                         className={ui.button.icon}
-                        title="Reveal in File Explorer"
+                        title="Folder Location"
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
                       </button>
@@ -685,7 +693,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                       <button
                         onClick={() => onDeleteClip(clip)}
                         className={ui.button.iconDanger}
-                        title="Move clip to Recycle Bin"
+                        title="Move to Recycle Bin"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -697,6 +705,9 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
           </div>
         )}
       </main>
+      <div className="pointer-events-none fixed bottom-1.5 right-3 select-none font-mono text-[10px] text-zinc-600">
+        {typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "v0.1.0"}
+      </div>
     </div>
   );
 };

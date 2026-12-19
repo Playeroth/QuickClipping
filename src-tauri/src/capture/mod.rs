@@ -45,8 +45,21 @@ impl PreparedInstantClip {
 }
 
 const DISCORD_EXES: &[&str] = &["discord.exe", "discordptb.exe", "discordcanary.exe"];
+const BROWSER_EXES: &[&str] = &[
+    "chrome.exe",
+    "firefox.exe",
+    "msedge.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "waterfox.exe",
+    "zen.exe",
+];
 const IGNORED_FOREGROUND_EXES: &[&str] = &[
     "quickclipping.exe",
+    "msedgewebview2.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
     "explorer.exe",
     "dwm.exe",
     "searchhost.exe",
@@ -75,35 +88,55 @@ fn upsert_priority_app(
             display_name,
             root_pid,
             is_active: false,
-            // Only force priority without an audio session for guaranteed apps (Discord),
-            // so alt-tabbing to a non-audio utility (Notepad, IDE, etc.) can claim an empty slot
-            // without evicting an audible app still inside the replay buffer window.
             priority: force_priority_without_audio_session,
         });
     }
 }
 
-/// Discovers active audio-producing apps and automatically prioritizes the current
-/// foreground game/app (when it has an audio session) and Discord so both are always
-/// guaranteed capture slots alongside Mic.
+/// Discovers audio-producing apps strictly limited to:
+/// 1. Current foreground game/app (when not a system shell/WebView2/launcher helper),
+/// 2. Discord (always prioritized even before voice starts),
+/// 3. Web browsers (Chrome, Firefox, Edge, Brave, Opera, etc.) when they have an audio session.
+/// Excludes noisy background apps like `steam.exe` and `msedgewebview2.exe`.
 fn discover_audio_apps() -> (Vec<ProcessEntry>, Vec<DiscoveredAudioApp>) {
     let procs = enumerate_processes_toolhelp32();
-    let mut discovered = enumerate_active_audio_apps(&procs);
+    let all_sessions = enumerate_active_audio_apps(&procs);
+
+    let fg_exe_opt: Option<(u32, String, String)> = foreground_window_pid()
+        .and_then(|fg_pid| resolve_ancestor_root_for_pid(&procs, fg_pid))
+        .and_then(|(root_pid, exe_name)| {
+            let exe_lower = exe_name.to_ascii_lowercase();
+            (!IGNORED_FOREGROUND_EXES.contains(&exe_lower.as_str()))
+                .then_some((root_pid, exe_name, exe_lower))
+        });
+
+    // Keep only Discord, known browsers, or the current foreground game/app from WASAPI sessions
+    let mut discovered: Vec<DiscoveredAudioApp> = all_sessions
+        .into_iter()
+        .filter(|d| {
+            let exe = d.exe_lower.as_str();
+            if IGNORED_FOREGROUND_EXES.contains(&exe) {
+                return false;
+            }
+            let is_discord = DISCORD_EXES.contains(&exe);
+            let is_browser = BROWSER_EXES.contains(&exe);
+            let is_fg = fg_exe_opt
+                .as_ref()
+                .map(|(_, _, fg_lower)| fg_lower == exe)
+                .unwrap_or(false);
+            is_discord || is_browser || is_fg
+        })
+        .collect();
 
     // 1. Prioritize the current foreground game/app
-    if let Some(fg_pid) = foreground_window_pid() {
-        if let Some((root_pid, exe_name)) = resolve_ancestor_root_for_pid(&procs, fg_pid) {
-            let exe_lower = exe_name.to_ascii_lowercase();
-            if !IGNORED_FOREGROUND_EXES.contains(&exe_lower.as_str()) {
-                upsert_priority_app(
-                    &mut discovered,
-                    exe_lower,
-                    friendly_app_name(&exe_name),
-                    root_pid,
-                    false,
-                );
-            }
-        }
+    if let Some((root_pid, exe_name, exe_lower)) = fg_exe_opt {
+        upsert_priority_app(
+            &mut discovered,
+            exe_lower,
+            friendly_app_name(&exe_name),
+            root_pid,
+            false,
+        );
     }
 
     // 2. Always prioritize Discord whenever it is running (even before anyone speaks)
@@ -331,9 +364,14 @@ impl CaptureEngine {
         {
             let sf = Arc::clone(&stop_flag);
             let vp = vid_pipe.clone();
-            let (w, h, fps) = (settings.width, settings.height, settings.fps);
+            let (w, h, fps, capture_cursor) = (
+                settings.width,
+                settings.height,
+                settings.fps,
+                settings.capture_cursor,
+            );
             threads.push(std::thread::spawn(move || {
-                video::run_video_pipe_writer(vp, w, h, fps, sf, start_instant);
+                video::run_video_pipe_writer(vp, w, h, fps, capture_cursor, sf, start_instant);
             }));
 
             // Track 0: Microphone
@@ -408,7 +446,7 @@ impl CaptureEngine {
 
         let ffmpeg = crate::sys::ffmpeg_exe();
         let gop_frames = settings.fps * 2;
-        let maxrate = ((settings.bitrate_kbps as f64) * 1.2).round() as u32;
+        let maxrate = settings.bitrate_kbps;
         let bufsize = settings.bitrate_kbps * 2;
 
         let mut cmd = crate::sys::hidden_command(ffmpeg);
@@ -456,10 +494,14 @@ impl CaptureEngine {
             "h264_nvenc",
             "-preset",
             "p4",
+            "-spatial-aq",
+            "1",
             "-rc",
             "vbr",
+            "-cq",
+            "24",
             "-b:v",
-            &format!("{}k", settings.bitrate_kbps),
+            "0",
             "-maxrate",
             &format!("{maxrate}k"),
             "-bufsize",
@@ -578,6 +620,23 @@ impl CaptureEngine {
         Ok(())
     }
 
+    /// Checks whether the background FFmpeg child process exited unexpectedly.
+    /// If it died, cleans up the dead session and clears stale ring-buffer fragments
+    /// so subsequent clips never silently save stale duplicates.
+    pub fn check_session_alive(&mut self) -> bool {
+        let exited = self
+            .session
+            .as_mut()
+            .and_then(|s| s.child.try_wait().ok().flatten())
+            .is_some();
+        if exited {
+            self.stop();
+            self.ring_buffer.lock().unwrap().clear();
+            return false;
+        }
+        self.session.is_some()
+    }
+
     pub fn stop(&mut self) {
         if let Some(mut sess) = self.session.take() {
             sess.stop_flag.store(true, Ordering::Relaxed);
@@ -602,7 +661,7 @@ impl CaptureEngine {
             .ensure_clip_folder()
             .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
         let base_stamp = chrono::Local::now()
-            .format("Clip_d%d-m%m-y%y_%H-%M-%S")
+            .format("Clip_%d-%m-%y_%H-%M-%S")
             .to_string();
         let output_path = {
             let mut guard = LAST_STAMP
@@ -663,7 +722,7 @@ impl CaptureEngine {
         let clip_dir = settings
             .ensure_clip_folder()
             .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
-        let stamp = chrono::Local::now().format("Rec_d%d-m%m-y%y_%H-%M-%S");
+        let stamp = chrono::Local::now().format("Rec_%d-%m-%y_%H-%M-%S");
         let final_path = clip_dir.join(format!("{stamp}.mp4"));
         let temp_path = clip_dir.join(format!(".{stamp}.fmp4.tmp"));
 

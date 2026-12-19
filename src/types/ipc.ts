@@ -81,6 +81,14 @@ export interface CompressionPlan {
   streamCopy: boolean;
 }
 
+export interface CutoutRect {
+  /** Normalized 0..1 coordinates relative to source video frame */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export interface ExportRequest {
   inputPath: string;
   outputPath: string;
@@ -92,6 +100,7 @@ export interface ExportRequest {
   sourceWidth: number;
   sourceHeight: number;
   sourceFps: number;
+  cutouts?: CutoutRect[];
 }
 
 export interface ExportResult {
@@ -165,6 +174,7 @@ export const api = {
   cancelExport: () => invoke<void>("cancel_export"),
   copyClipToClipboard: (path: string) => invoke<void>("copy_clip_to_clipboard", { path }),
   deleteClipFile: (path: string) => invoke<void>("delete_clip_file", { path }),
+  restoreClipFile: (path: string) => invoke<void>("restore_clip_file", { path }),
   revealClipInExplorer: (path: string) => invoke<void>("reveal_clip_in_explorer", { path }),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
 };
