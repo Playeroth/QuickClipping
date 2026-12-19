@@ -7,14 +7,20 @@ pub mod sys;
 
 use capture::CaptureEngine;
 use commands::AppState;
-use config::AppSettings;
+use config::{AppSettings, WindowState, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use media::protocol::serve_media_request;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, LogicalSize, Manager, Size};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+struct SavedWindowState {
+    state: Mutex<WindowState>,
+    save_gen: AtomicU64,
+}
 
 pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
     let gs = app.global_shortcut();
@@ -92,8 +98,14 @@ pub fn run() {
         prebake: std::sync::Arc::new(Mutex::new(commands::PrebakeSlot::default())),
     };
 
+    let initial_window_state = Arc::new(SavedWindowState {
+        state: Mutex::new(WindowState::load_default()),
+        save_gen: AtomicU64::new(0),
+    });
+
     tauri::Builder::default()
         .manage(app_state)
+        .manage(Arc::clone(&initial_window_state))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
@@ -164,6 +176,9 @@ pub fn run() {
                         "exit" => {
                             let app_clone = app_handle.clone();
                             std::thread::spawn(move || {
+                                let win_st = app_clone.state::<Arc<SavedWindowState>>();
+                                let snapshot = *win_st.state.lock().unwrap();
+                                let _ = snapshot.save_default();
                                 let st = app_clone.state::<AppState>();
                                 st.prebake.lock().unwrap().clear();
                                 st.capture.lock().unwrap().stop();
@@ -188,10 +203,28 @@ pub fn run() {
             let _ = register_hotkeys(handle, &settings);
             config::sync_windows_startup_entry(settings.launch_on_startup);
 
-            // When auto-launched by Windows at login (`--minimized`), stay hidden in the System Tray
-            if std::env::args().any(|a| a == "--minimized") {
-                if let Some(w) = handle.get_webview_window("main") {
+            let start_minimized = std::env::args().any(|a| a == "--minimized");
+            if let Some(w) = handle.get_webview_window("main") {
+                // Restore persisted window size (clamped to current monitor logical bounds)
+                let saved = *handle.state::<Arc<SavedWindowState>>().state.lock().unwrap();
+                let mut target_w = saved.width as f64;
+                let mut target_h = saved.height as f64;
+                if let Ok(Some(mon)) = w.current_monitor() {
+                    let mon_scale = mon.scale_factor();
+                    let mon_logical = mon.size().to_logical::<f64>(mon_scale);
+                    if mon_logical.width >= MIN_WINDOW_WIDTH as f64 {
+                        target_w = target_w.min(mon_logical.width);
+                    }
+                    if mon_logical.height >= MIN_WINDOW_HEIGHT as f64 {
+                        target_h = target_h.min(mon_logical.height);
+                    }
+                }
+                let _ = w.set_size(Size::Logical(LogicalSize::new(target_w, target_h)));
+                if start_minimized {
+                    // When auto-launched by Windows at login (`--minimized`), stay hidden in the System Tray
                     let _ = w.hide();
+                } else if saved.maximized {
+                    let _ = w.maximize();
                 }
             }
 
@@ -205,9 +238,58 @@ pub fn run() {
         .on_window_event(|window, event| {
             // Keep main window alive in the Windows System Tray when closed via the X button
             if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                match event {
+                    tauri::WindowEvent::Resized(physical_size) => {
+                        if window.is_minimized().unwrap_or(false) {
+                            return;
+                        }
+                        let is_max = window.is_maximized().unwrap_or(false);
+                        let win_state = Arc::clone(window.state::<Arc<SavedWindowState>>().inner());
+                        let mut changed = false;
+                        {
+                            let mut guard = win_state.state.lock().unwrap();
+                            if is_max {
+                                if !guard.maximized {
+                                    guard.maximized = true;
+                                    changed = true;
+                                }
+                            } else {
+                                let scale = window.scale_factor().unwrap_or(1.0);
+                                let logical = physical_size.to_logical::<f64>(scale);
+                                let w = logical.width.round() as u32;
+                                let h = logical.height.round() as u32;
+                                if w >= MIN_WINDOW_WIDTH && h >= MIN_WINDOW_HEIGHT {
+                                    let next = WindowState {
+                                        width: w,
+                                        height: h,
+                                        maximized: false,
+                                    };
+                                    if *guard != next {
+                                        *guard = next;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            let my_gen = win_state.save_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(400));
+                                if win_state.save_gen.load(Ordering::SeqCst) == my_gen {
+                                    let snapshot = *win_state.state.lock().unwrap();
+                                    let _ = snapshot.save_default();
+                                }
+                            });
+                        }
+                    }
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        let win_state = window.state::<Arc<SavedWindowState>>();
+                        let snapshot = *win_state.state.lock().unwrap();
+                        let _ = snapshot.save_default();
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    _ => {}
                 }
             }
         })

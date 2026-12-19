@@ -179,6 +179,74 @@ impl AppSettings {
     }
 }
 
+pub const MIN_WINDOW_WIDTH: u32 = 900;
+pub const MIN_WINDOW_HEIGHT: u32 = 600;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1240;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 780;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+            maximized: false,
+        }
+    }
+}
+
+impl WindowState {
+    pub fn sanitized(mut self) -> Self {
+        self.width = self.width.clamp(MIN_WINDOW_WIDTH, 7680);
+        self.height = self.height.clamp(MIN_WINDOW_HEIGHT, 4320);
+        self
+    }
+
+    pub fn default_path() -> PathBuf {
+        let base = std::env::var("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        base.join("QuickClipping").join("window_state.json")
+    }
+
+    pub fn load_default() -> Self {
+        Self::load_from_path(&Self::default_path()).unwrap_or_default()
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        let parsed: Self = serde_json::from_str(&raw)?;
+        Ok(parsed.sanitized())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let clean = self.sanitized();
+        let json = serde_json::to_string_pretty(&clean)?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, json)?;
+        crate::sys::replace_file_atomically(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn save_default(&self) -> Result<(), ConfigError> {
+        self.save_to_path(&Self::default_path())
+    }
+}
+
 /// Resolves a bundled sidecar binary (`ffmpeg` or `ffprobe`) in both dev/test and installed builds.
 pub fn resolve_sidecar_binary(base_name: &str) -> PathBuf {
     let target_name = format!("{base_name}-x86_64-pc-windows-msvc.exe");
@@ -229,6 +297,34 @@ mod tests {
         assert_eq!(loaded.replay_buffer_secs, 300);
         assert_eq!(loaded.width, 1920);
         assert_eq!(loaded.isolated_app_exe, None);
+    }
+
+    #[test]
+    fn test_window_state_roundtrip_and_clamping() {
+        let dir = tempdir().unwrap();
+        let state_path = dir.path().join("window_state.json");
+
+        // Tiny / zero dimensions clamp up to minimum window size
+        let tiny = WindowState {
+            width: 0,
+            height: 120,
+            maximized: true,
+        };
+        tiny.save_to_path(&state_path).unwrap();
+        let loaded_tiny = WindowState::load_from_path(&state_path).unwrap();
+        assert_eq!(loaded_tiny.width, MIN_WINDOW_WIDTH);
+        assert_eq!(loaded_tiny.height, MIN_WINDOW_HEIGHT);
+        assert!(loaded_tiny.maximized);
+
+        // Normal resized dimensions persist accurately
+        let custom = WindowState {
+            width: 1680,
+            height: 980,
+            maximized: false,
+        };
+        custom.save_to_path(&state_path).unwrap();
+        let loaded_custom = WindowState::load_from_path(&state_path).unwrap();
+        assert_eq!(loaded_custom, custom);
     }
 
     #[test]
