@@ -110,7 +110,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const [dragState, setDragState] = useState<
-    | { kind: "playhead" }
+    | { kind: "playhead"; wasPlaying: boolean }
     | {
         kind: "trim-start" | "trim-end";
         clipIndex: number;
@@ -187,7 +187,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       ? state.clips[state.clips.length - 1].end
       : state.timeline.trimEnd;
 
-  const { videoRef, playing, currentTime, inBlank, seekTo, pause, togglePlay, useEmbeddedAudio } =
+  const { videoRef, playing, currentTime, inBlank, seekTo, play, pause, togglePlay, useEmbeddedAudio } =
     useMultiTrackPlayer({
       videoPath: clip.path,
       audioPreviewPaths,
@@ -375,7 +375,11 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       }
     };
     const onUp = () => {
-      if (!cancelled && dragState.kind !== "playhead") {
+      if (dragState.kind === "playhead") {
+        if (dragState.wasPlaying) {
+          play();
+        }
+      } else if (!cancelled) {
         if (Math.abs(latestPreview - dragState.initialValue) >= 0.01) {
           dispatch({
             type: dragState.kind === "trim-start" ? "TRIM_CLIP_START" : "TRIM_CLIP_END",
@@ -397,13 +401,15 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [dragState, totalVisualDur, ripple, seekTo]);
+  }, [dragState, totalVisualDur, ripple, seekTo, play]);
 
   // Resizable Tools sidebar drag handling + preference persistence
   useEffect(() => {
@@ -743,13 +749,19 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             {/* Enlarged Clickable & Draggable Playback Ruler Zone separated by a clean divider line */}
             <div
               onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
                 e.stopPropagation();
+                const wasPlaying = playing;
+                if (wasPlaying) {
+                  pause();
+                }
                 const el = timelineRef.current ?? e.currentTarget;
                 const rect = el.getBoundingClientRect();
                 const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
                 const sourceT = visualToSourceTime(ratio * totalVisualDur, ripple);
                 seekTo(sourceT);
-                setDragState({ kind: "playhead" });
+                setDragState({ kind: "playhead", wasPlaying });
               }}
               title="Click or drag ruler to scrub playback"
               className="relative mb-2.5 h-10 w-full cursor-ew-resize select-none border-b border-zinc-700/80 pb-1"

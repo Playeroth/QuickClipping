@@ -234,6 +234,21 @@ export function useMultiTrackPlayer({
     [playableStart, playableEnd, blanks, syncAudioTime]
   );
 
+  const play = useCallback(() => {
+    const v = videoRef.current;
+    if (!v || !v.paused) return;
+    const ctx = audioCtxRef.current;
+    if (ctx && ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    if (v.currentTime < playableStart || v.currentTime >= playableEnd - 0.05) {
+      seekTo(playableStart);
+    }
+    v.play().catch(() => {});
+    syncAudioTime(v.currentTime, true);
+    setPlaying(true);
+  }, [seekTo, syncAudioTime, playableStart, playableEnd]);
+
   const pause = useCallback(() => {
     const v = videoRef.current;
     if (v && !v.paused) {
@@ -249,22 +264,11 @@ export function useMultiTrackPlayer({
     const v = videoRef.current;
     if (!v) return;
     if (v.paused) {
-      const ctx = audioCtxRef.current;
-      if (ctx && ctx.state === "suspended") {
-        ctx.resume().catch(() => {});
-      }
-      if (v.currentTime < playableStart || v.currentTime >= playableEnd - 0.05) {
-        seekTo(playableStart);
-      }
-      v.play().catch(() => {});
-      syncAudioTime(v.currentTime, true);
-      setPlaying(true);
+      play();
     } else {
-      v.pause();
-      audioElsRef.current.forEach((a) => a.pause());
-      setPlaying(false);
+      pause();
     }
-  }, [seekTo, syncAudioTime, playableStart, playableEnd]);
+  }, [play, pause]);
 
   // High-frequency rAF loop: updates playhead, plays smoothly through blank spaces (black frame + silence),
   // skips removed cuts (non-blank gaps), loops at playableEnd, corrects audio drift (>45ms)
@@ -325,6 +329,7 @@ export function useMultiTrackPlayer({
     currentTime,
     inBlank,
     seekTo,
+    play,
     pause,
     togglePlay,
     useEmbeddedAudio: audioPreviewPaths.length === 0,

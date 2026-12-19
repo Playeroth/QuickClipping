@@ -6,12 +6,127 @@ use std::time::{Duration, Instant};
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
-/// 40 ms at 48 kHz stereo = 1920 frames = 3840 i16 samples = 7680 bytes (4x fewer wakeups/syscalls than 10ms)
-pub const CHUNK_MS: u64 = 40;
+/// 20 ms at 48 kHz stereo = 960 frames = 1920 i16 samples = 3840 bytes.
+/// Balances low wakeup overhead (50 Hz vs 100 Hz) with low latency and zero Windows 15.6 ms timer underruns.
+pub const CHUNK_MS: u64 = 20;
 pub const CHUNK_FRAMES: usize = (AUDIO_SAMPLE_RATE as usize * CHUNK_MS as usize) / 1000;
 pub const CHUNK_SAMPLES: usize = CHUNK_FRAMES * (AUDIO_CHANNELS as usize);
 pub const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
+/// Minimum queued samples (40 ms = 2 chunks) required before starting playback after silence,
+/// giving a 20 ms jitter cushion so Windows' 15.6 ms timer tick never injects silence holes.
+const PRIME_SAMPLES: usize = CHUNK_SAMPLES * 2;
+/// Maximum queued samples (160 ms) before trimming excess latency.
+const MAX_QUEUED_SAMPLES: usize = CHUNK_SAMPLES * 8;
+/// Target queue depth (40 ms) after an overflow trim.
+const TRIM_TARGET_SAMPLES: usize = CHUNK_SAMPLES * 2;
+/// Audio named pipe outbound buffer size (256 KB = ~1.3s of 48 kHz stereo s16 PCM).
+const AUDIO_PIPE_BUFFER_BYTES: u32 = 256 * 1024;
 static SILENCE_CHUNK: [u8; CHUNK_BYTES] = [0u8; CHUNK_BYTES];
+
+/// Jitter-tolerant PCM chunk buffer that decouples irregular WASAPI packet arrival + Windows
+/// 15.6 ms sleep granularity from fixed-size `CHUNK_BYTES` pipe writes.
+pub struct PcmChunkBuffer {
+    queue: std::collections::VecDeque<i16>,
+    primed: bool,
+    last_unprimed_len: usize,
+    stale_prime_ticks: u8,
+}
+
+impl PcmChunkBuffer {
+    pub fn new() -> Self {
+        Self {
+            queue: std::collections::VecDeque::with_capacity(MAX_QUEUED_SAMPLES),
+            primed: false,
+            last_unprimed_len: 0,
+            stale_prime_ticks: 0,
+        }
+    }
+
+    pub fn queue_mut(&mut self) -> &mut std::collections::VecDeque<i16> {
+        &mut self.queue
+    }
+
+    /// Pops one `CHUNK_BYTES` frame into `out_bytes` and returns `Some(peak)`,
+    /// or returns `None` when pure silence (`&SILENCE_CHUNK`) should be written.
+    pub fn pop_chunk(&mut self, out_bytes: &mut [u8; CHUNK_BYTES]) -> Option<u16> {
+        if !self.primed {
+            if self.queue.len() >= PRIME_SAMPLES {
+                self.primed = true;
+                self.last_unprimed_len = 0;
+                self.stale_prime_ticks = 0;
+            } else if !self.queue.is_empty() {
+                // Flush short standalone bursts (<40ms) if no more samples arrive after 2 ticks
+                if self.queue.len() == self.last_unprimed_len {
+                    self.stale_prime_ticks = self.stale_prime_ticks.saturating_add(1);
+                    if self.stale_prime_ticks >= 2 {
+                        self.last_unprimed_len = 0;
+                        self.stale_prime_ticks = 0;
+                        return self.drain_partial(out_bytes);
+                    }
+                } else {
+                    self.last_unprimed_len = self.queue.len();
+                    self.stale_prime_ticks = 0;
+                }
+                return None;
+            } else {
+                self.last_unprimed_len = 0;
+                self.stale_prime_ticks = 0;
+                return None;
+            }
+        }
+
+        if self.queue.len() >= CHUNK_SAMPLES {
+            let mut peak: u16 = 0;
+            for i in 0..CHUNK_SAMPLES {
+                let s = self.queue.pop_front().unwrap_or(0);
+                let mag = s.unsigned_abs();
+                if mag > peak {
+                    peak = mag;
+                }
+                let b = s.to_le_bytes();
+                out_bytes[i * 2] = b[0];
+                out_bytes[i * 2 + 1] = b[1];
+            }
+            if self.queue.len() > MAX_QUEUED_SAMPLES {
+                let drop_n = self.queue.len() - TRIM_TARGET_SAMPLES;
+                self.queue.drain(..drop_n);
+            }
+            Some(peak)
+        } else if !self.queue.is_empty() {
+            self.primed = false;
+            self.drain_partial(out_bytes)
+        } else {
+            self.primed = false;
+            None
+        }
+    }
+
+    fn drain_partial(&mut self, out_bytes: &mut [u8; CHUNK_BYTES]) -> Option<u16> {
+        let avail = self.queue.len().min(CHUNK_SAMPLES);
+        if avail == 0 {
+            return None;
+        }
+        let mut peak: u16 = 0;
+        for i in 0..avail {
+            let s = self.queue.pop_front().unwrap_or(0);
+            let mag = s.unsigned_abs();
+            if mag > peak {
+                peak = mag;
+            }
+            let b = s.to_le_bytes();
+            out_bytes[i * 2] = b[0];
+            out_bytes[i * 2 + 1] = b[1];
+        }
+        out_bytes[avail * 2..].fill(0);
+        Some(peak)
+    }
+}
+
+impl Default for PcmChunkBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 /// Maximum simultaneous auto-isolated per-app audio tracks (+1 dedicated Microphone track).
 pub const MAX_APP_AUDIO_SLOTS: usize = 8;
 /// PCM peak magnitude above which a chunk is considered non-silent (~ -60 dBFS).
@@ -623,17 +738,18 @@ pub fn run_wasapi_pipe_writer(
     stop_flag: Arc<AtomicBool>,
     start_instant: Instant,
 ) {
-    use std::collections::VecDeque;
     use std::io::Write;
 
     let _com = ComGuard::init_mta();
 
-    let Ok(mut pipe) = super::create_and_connect_named_pipe(&pipe_name, &stop_flag, 64 * 1024) else {
+    let Ok(mut pipe) =
+        super::create_and_connect_named_pipe(&pipe_name, &stop_flag, AUDIO_PIPE_BUFFER_BYTES)
+    else {
         return;
     };
 
     let mut out_bytes = [0u8; CHUNK_BYTES];
-    let mut pcm_queue: VecDeque<i16> = VecDeque::with_capacity(CHUNK_SAMPLES * 4);
+    let mut pcm_buf = PcmChunkBuffer::new();
     let mut active_pid = slot.pid.load(Ordering::Relaxed);
     let mut client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
     let mut last_retry = Instant::now();
@@ -666,42 +782,27 @@ pub fn run_wasapi_pipe_writer(
             last_retry = Instant::now();
         }
 
-        // Drain available WASAPI packets into pcm_queue
-        if let Some(ref mut cap) = client {
-            if let Err(_) = cap.drain_into(&mut pcm_queue) {
-                // Device invalidated or app exited — drop and retry cleanly
-                client = None;
-            }
-        }
-
-        // Pace strictly to CHUNK_MS intervals from shared QPC clock so A/V never drifts
+        // Pace strictly to CHUNK_MS intervals from shared QPC clock FIRST, then drain WASAPI
+        // so all audio packets produced during the sleep interval are available immediately.
         let target_time = start_instant + Duration::from_millis((chunk_index + 1) * CHUNK_MS);
         let now = Instant::now();
         if target_time > now {
             std::thread::sleep((target_time - now).min(Duration::from_millis(CHUNK_MS)));
         }
 
-        let payload: &[u8] = if pcm_queue.len() >= CHUNK_SAMPLES {
-            let mut peak: u16 = 0;
-            for i in 0..CHUNK_SAMPLES {
-                let s = pcm_queue.pop_front().unwrap_or(0);
-                let mag = s.unsigned_abs();
-                if mag > peak {
-                    peak = mag;
-                }
-                let b = s.to_le_bytes();
-                out_bytes[i * 2] = b[0];
-                out_bytes[i * 2 + 1] = b[1];
+        // Drain available WASAPI packets into pcm_buf
+        if let Some(ref mut cap) = client {
+            if let Err(_) = cap.drain_into(pcm_buf.queue_mut()) {
+                // Device invalidated or app exited — drop and retry cleanly
+                client = None;
             }
+        }
+
+        let payload: &[u8] = if let Some(peak) = pcm_buf.pop_chunk(&mut out_bytes) {
             if peak > AUDIBLE_PEAK_THRESHOLD {
                 let elapsed_ms = (start_instant.elapsed().as_millis() as u64).max(1);
                 slot.last_active_ms.store(elapsed_ms, Ordering::Relaxed);
                 slot.active_in_manual.store(true, Ordering::Relaxed);
-            }
-            // Prevent unbounded latency buildup if producer slightly outpaces 48kHz
-            if pcm_queue.len() > CHUNK_SAMPLES * 4 {
-                let drop_n = pcm_queue.len() - CHUNK_SAMPLES * 2;
-                pcm_queue.drain(..drop_n);
             }
             &out_bytes
         } else {
@@ -1103,5 +1204,57 @@ mod tests {
         // After replay window passes, closed Browser slot is recycled
         assign_audio_slots(&slots, &discovered[1..], &procs_after, 200_000, 150_000);
         assert!(slots[0].app.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_pcm_chunk_buffer_survives_windows_timer_jitter_without_silence_holes() {
+        // Simulate Windows 15.625 ms timer jitter around a 20 ms chunk loop while WASAPI
+        // delivers steady 10 ms packets (480 stereo frames = 960 i16 samples per packet).
+        let packet_samples = (AUDIO_SAMPLE_RATE as usize / 100) * (AUDIO_CHANNELS as usize);
+        let mut buf = PcmChunkBuffer::new();
+        let mut out = [0u8; CHUNK_BYTES];
+        let mut next_sample: i16 = 100;
+
+        // Pattern of WASAPI 10ms packets arriving per 20ms wake under 15.6ms Windows tick jitter
+        // (averages 2 packets = 20ms per iteration, alternating 1 and 3 packets).
+        let arrivals = [2usize, 2, 1, 3, 1, 3, 2, 1, 3, 2, 1, 3, 2, 2, 1, 3];
+        let mut primed_seen = false;
+        let mut silence_holes_after_prime = 0usize;
+        let mut emitted_samples = Vec::new();
+
+        for &pkts in &arrivals {
+            for _ in 0..(pkts * packet_samples) {
+                buf.queue_mut().push_back(next_sample);
+                next_sample = next_sample.wrapping_add(1);
+                if next_sample == 0 {
+                    next_sample = 1;
+                }
+            }
+            if let Some(peak) = buf.pop_chunk(&mut out) {
+                primed_seen = true;
+                assert!(peak > 0);
+                for chunk in out.chunks_exact(2) {
+                    emitted_samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                }
+            } else if primed_seen {
+                silence_holes_after_prime += 1;
+            }
+        }
+
+        assert!(primed_seen, "buffer should prime after initial cushion");
+        assert_eq!(
+            silence_holes_after_prime, 0,
+            "Windows timer jitter must not inject silence holes during continuous audio"
+        );
+        // Verify emitted PCM is strictly contiguous with zero dropped or zeroed samples
+        assert!(emitted_samples.len() >= CHUNK_SAMPLES * 10);
+        for w in emitted_samples.windows(2) {
+            let expected = if w[0].wrapping_add(1) == 0 {
+                1
+            } else {
+                w[0].wrapping_add(1)
+            };
+            assert_eq!(w[1], expected, "PCM stream must remain contiguous without drops");
+        }
     }
 }
