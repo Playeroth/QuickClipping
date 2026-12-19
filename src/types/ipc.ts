@@ -15,7 +15,6 @@ export interface AppSettings {
   captureCursor: boolean;
   micEnabled: boolean;
   micDeviceId: string | null;
-  isolatedAppExe: string | null;
   bufferOnStartup: boolean;
   launchOnStartup: boolean;
 }
@@ -27,8 +26,6 @@ export interface CaptureStatus {
   bufferedSecs: number;
   bufferedMb: number;
   manualRecordingSecs: number;
-  isolatedAppExe: string | null;
-  isolatedAppActive: boolean;
   lastError: string | null;
 }
 
@@ -170,5 +167,4 @@ export const api = {
   deleteClipFile: (path: string) => invoke<void>("delete_clip_file", { path }),
   revealClipInExplorer: (path: string) => invoke<void>("reveal_clip_in_explorer", { path }),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
-  listRunningApps: () => invoke<string[]>("list_running_apps"),
 };

@@ -37,7 +37,6 @@ pub struct AppSettings {
     pub capture_cursor: bool,
     pub mic_enabled: bool,
     pub mic_device_id: Option<String>,
-    pub isolated_app_exe: Option<String>,
     pub buffer_on_startup: bool,
     #[serde(default = "default_launch_on_startup")]
     pub launch_on_startup: bool,
@@ -67,7 +66,6 @@ impl Default for AppSettings {
             capture_cursor: true,
             mic_enabled: true,
             mic_device_id: None,
-            isolated_app_exe: None,
             buffer_on_startup: true,
             launch_on_startup: true,
         }
@@ -122,11 +120,6 @@ impl AppSettings {
         // Ensure even dimensions for NV12 / H.264
         self.width &= !1;
         self.height &= !1;
-        if let Some(ref exe) = self.isolated_app_exe {
-            if exe.trim().is_empty() {
-                self.isolated_app_exe = None;
-            }
-        }
         self
     }
 
@@ -290,13 +283,22 @@ mod tests {
         let mut s = AppSettings::default();
         s.replay_buffer_secs = 999; // should clamp to 300
         s.width = 1921; // odd -> 1920
-        s.isolated_app_exe = Some("   ".into()); // empty -> None
         s.save_to_path(&cfg_path).unwrap();
 
         let loaded = AppSettings::load_from_path(&cfg_path).unwrap();
         assert_eq!(loaded.replay_buffer_secs, 300);
         assert_eq!(loaded.width, 1920);
-        assert_eq!(loaded.isolated_app_exe, None);
+
+        // Legacy settings.json containing removed "isolatedAppExe" must still load cleanly
+        let legacy_path = dir.path().join("legacy_settings.json");
+        let mut legacy_val = serde_json::to_value(&loaded).unwrap();
+        legacy_val
+            .as_object_mut()
+            .unwrap()
+            .insert("isolatedAppExe".into(), serde_json::json!("Discord.exe"));
+        fs::write(&legacy_path, serde_json::to_string_pretty(&legacy_val).unwrap()).unwrap();
+        let loaded_legacy = AppSettings::load_from_path(&legacy_path).unwrap();
+        assert_eq!(loaded_legacy.width, 1920);
     }
 
     #[test]

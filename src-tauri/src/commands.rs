@@ -1,4 +1,4 @@
-use crate::capture::audio::{list_audio_input_devices, list_running_app_names, AudioDeviceInfo};
+use crate::capture::audio::{list_audio_input_devices, AudioDeviceInfo};
 use crate::capture::{CaptureEngine, CaptureStatus};
 use crate::clipboard::copy_file_to_clipboard;
 use crate::config::AppSettings;
@@ -125,7 +125,6 @@ pub fn save_settings(
         || guard.bitrate_kbps != clean.bitrate_kbps
         || guard.mic_enabled != clean.mic_enabled
         || guard.mic_device_id != clean.mic_device_id
-        || guard.isolated_app_exe != clean.isolated_app_exe
         || guard.replay_buffer_secs != clean.replay_buffer_secs;
     *guard = clean.clone();
     drop(guard);
@@ -1021,9 +1020,4 @@ pub fn reveal_clip_in_explorer(path: String) -> Result<(), String> {
 #[tauri::command]
 pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
     list_audio_input_devices()
-}
-
-#[tauri::command]
-pub fn list_running_apps() -> Vec<String> {
-    list_running_app_names()
 }

@@ -5,8 +5,9 @@ pub mod video;
 use crate::config::AppSettings;
 use audio::{
     assign_audio_slots, enumerate_active_audio_apps, enumerate_processes_toolhelp32,
-    friendly_app_name, resolve_root_ancestor_pid, AudioSlotState, DiscoveredAudioApp, ProcessEntry,
-    WasapiMode, MAX_APP_AUDIO_SLOTS,
+    foreground_window_pid, friendly_app_name, resolve_ancestor_root_for_pid,
+    resolve_root_ancestor_pid, AudioSlotState, DiscoveredAudioApp, ProcessEntry, WasapiMode,
+    MAX_APP_AUDIO_SLOTS,
 };
 use ring_buffer::{
     remux_fmp4_file_to_mp4, remux_fmp4_fragments_to_mp4, FlushResult, GopRingBuffer,
@@ -43,24 +44,81 @@ impl PreparedInstantClip {
     }
 }
 
-fn discover_audio_apps_with_preferred(
-    preferred_exe: Option<&str>,
-) -> (Vec<ProcessEntry>, Vec<DiscoveredAudioApp>) {
+const DISCORD_EXES: &[&str] = &["discord.exe", "discordptb.exe", "discordcanary.exe"];
+const IGNORED_FOREGROUND_EXES: &[&str] = &[
+    "quickclipping.exe",
+    "explorer.exe",
+    "dwm.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "applicationframehost.exe",
+    "lockapp.exe",
+];
+
+fn upsert_priority_app(
+    discovered: &mut Vec<DiscoveredAudioApp>,
+    exe_lower: String,
+    display_name: String,
+    root_pid: u32,
+    force_priority_without_audio_session: bool,
+) {
+    if let Some(existing) = discovered.iter_mut().find(|d| d.exe_lower == exe_lower) {
+        existing.priority = true;
+        // Preserve the WASAPI-verified process tree root when the session is already active
+        if !existing.is_active {
+            existing.root_pid = root_pid;
+        }
+    } else {
+        discovered.push(DiscoveredAudioApp {
+            exe_lower,
+            display_name,
+            root_pid,
+            is_active: false,
+            // Only force priority without an audio session for guaranteed apps (Discord),
+            // so alt-tabbing to a non-audio utility (Notepad, IDE, etc.) can claim an empty slot
+            // without evicting an audible app still inside the replay buffer window.
+            priority: force_priority_without_audio_session,
+        });
+    }
+}
+
+/// Discovers active audio-producing apps and automatically prioritizes the current
+/// foreground game/app (when it has an audio session) and Discord so both are always
+/// guaranteed capture slots alongside Mic.
+fn discover_audio_apps() -> (Vec<ProcessEntry>, Vec<DiscoveredAudioApp>) {
     let procs = enumerate_processes_toolhelp32();
     let mut discovered = enumerate_active_audio_apps(&procs);
-    if let Some(pref_exe) = preferred_exe {
-        let pref_lower = pref_exe.trim().to_ascii_lowercase();
-        if !pref_lower.is_empty() && !discovered.iter().any(|d| d.exe_lower == pref_lower) {
-            if let Some(pid) = resolve_root_ancestor_pid(&procs, pref_exe) {
-                discovered.push(DiscoveredAudioApp {
-                    exe_lower: pref_lower,
-                    display_name: friendly_app_name(pref_exe),
-                    root_pid: pid,
-                    is_active: false,
-                });
+
+    // 1. Prioritize the current foreground game/app
+    if let Some(fg_pid) = foreground_window_pid() {
+        if let Some((root_pid, exe_name)) = resolve_ancestor_root_for_pid(&procs, fg_pid) {
+            let exe_lower = exe_name.to_ascii_lowercase();
+            if !IGNORED_FOREGROUND_EXES.contains(&exe_lower.as_str()) {
+                upsert_priority_app(
+                    &mut discovered,
+                    exe_lower,
+                    friendly_app_name(&exe_name),
+                    root_pid,
+                    false,
+                );
             }
         }
     }
+
+    // 2. Always prioritize Discord whenever it is running (even before anyone speaks)
+    for &exe in DISCORD_EXES {
+        if let Some(pid) = resolve_root_ancestor_pid(&procs, exe) {
+            upsert_priority_app(
+                &mut discovered,
+                exe.to_string(),
+                friendly_app_name(exe),
+                pid,
+                true,
+            );
+        }
+    }
+
     (procs, discovered)
 }
 
@@ -91,8 +149,6 @@ pub struct CaptureStatus {
     pub buffered_secs: f64,
     pub buffered_mb: f64,
     pub manual_recording_secs: f64,
-    pub isolated_app_exe: Option<String>,
-    pub isolated_app_active: bool,
     pub last_error: Option<String>,
 }
 
@@ -118,7 +174,6 @@ pub struct CaptureEngine {
     mic_slot: Arc<AudioSlotState>,
     app_slots: Vec<Arc<AudioSlotState>>,
     session_start: Option<Instant>,
-    isolated_app_exe: Option<String>,
     last_error: Arc<Mutex<Option<String>>>,
     session: Option<RunningSession>,
 }
@@ -145,7 +200,6 @@ impl CaptureEngine {
             mic_slot: Arc::new(AudioSlotState::with_label("microphone", "Microphone")),
             app_slots,
             session_start: None,
-            isolated_app_exe: None,
             last_error: Arc::new(Mutex::new(None)),
             session: None,
         }
@@ -170,17 +224,11 @@ impl CaptureEngine {
             .as_ref()
             .map(|t| t.started_at.elapsed().as_secs_f64())
             .unwrap_or(0.0);
-        let any_app_active = self
-            .app_slots
-            .iter()
-            .any(|s| s.pid.load(Ordering::Relaxed) != 0);
         CaptureStatus {
             state: self.state,
             buffered_secs: rb.buffered_duration_secs(),
             buffered_mb: (rb.buffered_bytes() as f64) / 1_000_000.0,
             manual_recording_secs: manual_secs,
-            isolated_app_exe: self.isolated_app_exe.clone(),
-            isolated_app_active: any_app_active,
             last_error: self.last_error.lock().unwrap().clone(),
         }
     }
@@ -260,12 +308,11 @@ impl CaptureEngine {
             *slot.app.lock().unwrap() = None;
         }
 
-        self.isolated_app_exe = settings.isolated_app_exe.clone();
         let evict_silence_ms = ((settings.replay_buffer_secs as u64) + 15) * 1000;
 
-        // Initial discovery of all active audio apps (plus preferred app if running)
-        let (procs, discovered) = discover_audio_apps_with_preferred(settings.isolated_app_exe.as_deref());
-        assign_audio_slots(&self.app_slots, &discovered, &procs, 0, evict_silence_ms);
+        // Initial discovery of all active audio apps (auto-prioritizing foreground game + Discord)
+        let (procs, discovered) = discover_audio_apps();
+        assign_audio_slots(&self.app_slots, &discovered, &procs, 0, evict_silence_ms, false);
 
         let id = Uuid::new_v4().simple().to_string();
         let vid_pipe = format!(r"\\.\pipe\quickclipping_vid_{id}");
@@ -331,7 +378,7 @@ impl CaptureEngine {
             {
                 let sf = Arc::clone(&stop_flag);
                 let slots = self.app_slots.clone();
-                let pref_exe = settings.isolated_app_exe.clone();
+                let manual_tee_ref = Arc::clone(&self.manual_tee);
                 threads.push(std::thread::spawn(move || {
                     while !sf.load(Ordering::Relaxed) {
                         for _ in 0..12 {
@@ -340,10 +387,17 @@ impl CaptureEngine {
                             }
                             std::thread::sleep(Duration::from_millis(250));
                         }
-                        let (procs, discovered) =
-                            discover_audio_apps_with_preferred(pref_exe.as_deref());
+                        let (procs, discovered) = discover_audio_apps();
                         let now_ms = start_instant.elapsed().as_millis() as u64;
-                        assign_audio_slots(&slots, &discovered, &procs, now_ms, evict_silence_ms);
+                        let is_manual = manual_tee_ref.lock().unwrap().is_some();
+                        assign_audio_slots(
+                            &slots,
+                            &discovered,
+                            &procs,
+                            now_ms,
+                            evict_silence_ms,
+                            is_manual,
+                        );
                     }
                 }));
             }

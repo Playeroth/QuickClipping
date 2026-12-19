@@ -358,12 +358,6 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                         ).toFixed(0)} MB)`
                       : "Capture Paused"}
               </span>
-              {status?.isolatedAppExe && (
-                <span className="text-zinc-500">
-                  • {status.isolatedAppExe}{" "}
-                  {status.isolatedAppActive ? "(isolated)" : "(waiting)"}
-                </span>
-              )}
             </div>
           </div>
         </div>

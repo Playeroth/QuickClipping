@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -144,6 +144,28 @@ pub struct DiscoveredAudioApp {
     pub display_name: String,
     pub root_pid: u32,
     pub is_active: bool,
+    /// High-priority apps (current foreground game/app and Discord) are always guaranteed a slot.
+    pub priority: bool,
+}
+
+/// Returns the PID owning the current foreground Windows window, if any.
+#[cfg(windows)]
+pub fn foreground_window_pid() -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_window_pid() -> Option<u32> {
+    None
 }
 
 #[derive(Debug)]
@@ -239,6 +261,7 @@ pub fn assign_audio_slots(
     running_procs: &[ProcessEntry],
     now_ms: u64,
     evict_silence_ms: u64,
+    is_manual_recording: bool,
 ) {
     let discovered_by_exe: HashMap<&str, &DiscoveredAudioApp> = discovered
         .iter()
@@ -261,17 +284,24 @@ pub fn assign_audio_slots(
             // App exited: stop loopback immediately, keep label until outside replay window
             slot.pid.store(0, Ordering::Relaxed);
             let last_ms = slot.last_active_ms.load(Ordering::Relaxed);
-            let in_manual = slot.active_in_manual.load(Ordering::Relaxed);
-            if !in_manual && (last_ms == 0 || now_ms.saturating_sub(last_ms) > evict_silence_ms) {
+            let protected_by_manual =
+                is_manual_recording && slot.active_in_manual.load(Ordering::Relaxed);
+            if !protected_by_manual
+                && (last_ms == 0 || now_ms.saturating_sub(last_ms) > evict_silence_ms)
+            {
                 *slot.app.lock().unwrap() = None;
                 slot.last_active_ms.store(0, Ordering::Relaxed);
             }
         }
     }
 
-    // Step 2: Assign newly discovered apps (active sessions first)
+    // Step 2: Assign newly discovered apps (priority apps first, then active sessions)
     let mut pending: Vec<&DiscoveredAudioApp> = discovered.iter().collect();
-    pending.sort_by(|a, b| b.is_active.cmp(&a.is_active));
+    pending.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.is_active.cmp(&a.is_active))
+    });
 
     for app in pending {
         let already_assigned = slots.iter().any(|s| {
@@ -286,26 +316,56 @@ pub fn assign_audio_slots(
             continue;
         }
 
+        let is_slot_priority = |s: &Arc<AudioSlotState>| -> bool {
+            let cur_exe = s.app.lock().unwrap().as_ref().map(|a| a.exe_lower.clone());
+            cur_exe
+                .as_deref()
+                .and_then(|e| discovered_by_exe.get(e))
+                .map(|d| d.priority)
+                .unwrap_or(false)
+        };
+        let is_slot_manual_protected = |s: &Arc<AudioSlotState>| -> bool {
+            is_manual_recording && s.active_in_manual.load(Ordering::Relaxed)
+        };
+
         // Prefer an empty slot
         let target_slot = slots
             .iter()
             .find(|s| s.app.lock().unwrap().is_none())
-            // Otherwise, if this app is actively making sound, recycle a slot that has never had audio and is not active
+            // Otherwise, if this app is priority or actively making sound, recycle a non-priority silent slot
             .or_else(|| {
-                if !app.is_active {
+                if !app.priority && !app.is_active {
                     return None;
                 }
                 slots.iter().find(|s| {
+                    if is_slot_priority(s) || is_slot_manual_protected(s) {
+                        return false;
+                    }
                     let last_ms = s.last_active_ms.load(Ordering::Relaxed);
-                    let in_manual = s.active_in_manual.load(Ordering::Relaxed);
                     let cur_exe = s.app.lock().unwrap().as_ref().map(|a| a.exe_lower.clone());
                     let cur_is_active = cur_exe
                         .as_deref()
                         .and_then(|e| discovered_by_exe.get(e))
                         .map(|d| d.is_active)
                         .unwrap_or(false);
-                    !in_manual && last_ms == 0 && !cur_is_active
+                    last_ms == 0 && !cur_is_active
                 })
+            })
+            // For priority apps (foreground audio game + Discord), reclaim the stalest non-priority slot
+            // (preferring slots already outside the replay window first)
+            .or_else(|| {
+                if !app.priority {
+                    return None;
+                }
+                slots
+                    .iter()
+                    .filter(|s| !is_slot_priority(s) && !is_slot_manual_protected(s))
+                    .min_by_key(|s| {
+                        let last_ms = s.last_active_ms.load(Ordering::Relaxed);
+                        let outside_window =
+                            last_ms == 0 || now_ms.saturating_sub(last_ms) > evict_silence_ms;
+                        (!outside_window, last_ms)
+                    })
             });
 
         if let Some(slot) = target_slot {
@@ -389,6 +449,7 @@ pub fn enumerate_active_audio_apps(running_procs: &[ProcessEntry]) -> Vec<Discov
                                     display_name: friendly_app_name(&exe_name),
                                     root_pid,
                                     is_active,
+                                    priority: false,
                                 });
                         }
                     }
@@ -614,17 +675,6 @@ pub fn enumerate_processes_toolhelp32() -> Vec<ProcessEntry> {
 #[cfg(not(windows))]
 pub fn enumerate_processes_toolhelp32() -> Vec<ProcessEntry> {
     Vec::new()
-}
-
-/// Returns deduplicated, sorted running `.exe` names for the Settings isolated-app picker.
-pub fn list_running_app_names() -> Vec<String> {
-    let mut names = BTreeSet::new();
-    for p in enumerate_processes_toolhelp32() {
-        if p.exe_name.to_ascii_lowercase().ends_with(".exe") {
-            names.insert(p.exe_name);
-        }
-    }
-    names.into_iter().collect()
 }
 
 /// Enumerates active Windows audio capture (microphone) endpoints.
@@ -1177,32 +1227,103 @@ mod tests {
                 display_name: "Browser".into(),
                 root_pid: 10,
                 is_active: true,
+                priority: false,
             },
             DiscoveredAudioApp {
                 exe_lower: "voiceapp.exe".into(),
                 display_name: "VoiceApp".into(),
                 root_pid: 20,
                 is_active: false,
+                priority: false,
             },
         ];
 
-        assign_audio_slots(&slots, &discovered, &procs, 1000, 150_000);
+        assign_audio_slots(&slots, &discovered, &procs, 1000, 150_000, false);
         assert_eq!(slots[0].pid.load(Ordering::Relaxed), 10);
         assert_eq!(slots[0].app.lock().unwrap().as_ref().unwrap().display_name, "Browser");
         assert_eq!(slots[1].pid.load(Ordering::Relaxed), 20);
         assert_eq!(slots[2].pid.load(Ordering::Relaxed), 0);
+
+        // Priority apps (e.g. foreground game + Discord) must reclaim stalest non-priority slots
+        // during normal replay buffering EVEN IF active_in_manual was set by earlier audible chunks
+        let priority_procs = vec![
+            ProcessEntry { pid: 10, parent_pid: 1, exe_name: "browser.exe".into() },
+            ProcessEntry { pid: 20, parent_pid: 1, exe_name: "VoiceApp.exe".into() },
+            ProcessEntry { pid: 30, parent_pid: 1, exe_name: "MediaApp.exe".into() },
+            ProcessEntry { pid: 40, parent_pid: 1, exe_name: "GameClient.exe".into() },
+            ProcessEntry { pid: 50, parent_pid: 1, exe_name: "Discord.exe".into() },
+        ];
+        let full_slots: Vec<Arc<AudioSlotState>> =
+            (0..2).map(|_| Arc::new(AudioSlotState::new())).collect();
+        let bg = vec![
+            DiscoveredAudioApp {
+                exe_lower: "browser.exe".into(),
+                display_name: "Browser".into(),
+                root_pid: 10,
+                is_active: true,
+                priority: false,
+            },
+            DiscoveredAudioApp {
+                exe_lower: "mediaapp.exe".into(),
+                display_name: "MediaApp".into(),
+                root_pid: 30,
+                is_active: true,
+                priority: false,
+            },
+        ];
+        assign_audio_slots(&full_slots, &bg, &priority_procs, 1000, 150_000, false);
+        full_slots[0].last_active_ms.store(500, Ordering::Relaxed);
+        full_slots[0].active_in_manual.store(true, Ordering::Relaxed);
+        full_slots[1].last_active_ms.store(900, Ordering::Relaxed);
+        full_slots[1].active_in_manual.store(true, Ordering::Relaxed);
+
+        let with_priority = vec![
+            bg[0].clone(),
+            bg[1].clone(),
+            DiscoveredAudioApp {
+                exe_lower: "gameclient.exe".into(),
+                display_name: "GameClient".into(),
+                root_pid: 40,
+                is_active: true,
+                priority: true,
+            },
+            DiscoveredAudioApp {
+                exe_lower: "discord.exe".into(),
+                display_name: "Discord".into(),
+                root_pid: 50,
+                is_active: false,
+                priority: true,
+            },
+        ];
+        // While manual recording is active, audible manual tracks must NOT be evicted
+        assign_audio_slots(&full_slots, &with_priority, &priority_procs, 2000, 150_000, true);
+        let during_manual: Vec<String> = full_slots
+            .iter()
+            .filter_map(|s| s.app.lock().unwrap().as_ref().map(|a| a.exe_lower.clone()))
+            .collect();
+        assert!(during_manual.contains(&"browser.exe".to_string()));
+        assert!(during_manual.contains(&"mediaapp.exe".to_string()));
+
+        // During normal replay buffering, priority apps reclaim non-priority slots cleanly
+        assign_audio_slots(&full_slots, &with_priority, &priority_procs, 2000, 150_000, false);
+        let assigned_exes: Vec<String> = full_slots
+            .iter()
+            .filter_map(|s| s.app.lock().unwrap().as_ref().map(|a| a.exe_lower.clone()))
+            .collect();
+        assert!(assigned_exes.contains(&"gameclient.exe".to_string()));
+        assert!(assigned_exes.contains(&"discord.exe".to_string()));
 
         // Simulate Browser producing sound then closing — label must survive inside replay window
         slots[0].last_active_ms.store(1500, Ordering::Relaxed);
         let procs_after = vec![
             ProcessEntry { pid: 20, parent_pid: 1, exe_name: "VoiceApp.exe".into() },
         ];
-        assign_audio_slots(&slots, &discovered[1..], &procs_after, 5000, 150_000);
+        assign_audio_slots(&slots, &discovered[1..], &procs_after, 5000, 150_000, false);
         assert_eq!(slots[0].pid.load(Ordering::Relaxed), 0);
         assert_eq!(slots[0].app.lock().unwrap().as_ref().unwrap().display_name, "Browser");
 
         // After replay window passes, closed Browser slot is recycled
-        assign_audio_slots(&slots, &discovered[1..], &procs_after, 200_000, 150_000);
+        assign_audio_slots(&slots, &discovered[1..], &procs_after, 200_000, 150_000, false);
         assert!(slots[0].app.lock().unwrap().is_none());
     }
 

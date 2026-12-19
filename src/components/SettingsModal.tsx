@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Save, X } from "lucide-react";
@@ -18,27 +18,13 @@ type HotkeyField = "clipHotkey" | "quickEditHotkey" | "manualRecordHotkey" | "ba
 export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, onClose }) => {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
-  const [apps, setApps] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
   const [recordingField, setRecordingField] = useState<HotkeyField | null>(null);
   const [capturedPreview, setCapturedPreview] = useState<string>("");
 
   useEffect(() => {
     api.listAudioDevices().then(setMics).catch(() => {});
-    api.listRunningApps().then(setApps).catch(() => {});
   }, []);
-
-  const appOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const a of apps) {
-      map.set(a.toLowerCase(), a);
-    }
-    const current = draft.isolatedAppExe?.trim();
-    if (current && !map.has(current.toLowerCase())) {
-      map.set(current.toLowerCase(), current);
-    }
-    return Array.from(map.values());
-  }, [apps, draft.isolatedAppExe]);
 
   // Native Win32 GetAsyncKeyState capture while recording a hotkey so WebView2 browser
   // accelerators (Alt+F, Alt+E, Ctrl+W, F5, etc.) can never swallow the second key.
@@ -161,12 +147,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
     }
   };
 
-  const selectedIsolatedApp = useMemo(() => {
-    const current = draft.isolatedAppExe?.trim();
-    if (!current) return "";
-    return appOptions.find((a) => a.toLowerCase() === current.toLowerCase()) ?? current;
-  }, [appOptions, draft.isolatedAppExe]);
-
   return (
     <div className={ui.modal.backdrop}>
       <div className={ui.modal.shell}>
@@ -287,24 +267,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
                 {mics.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Priority Isolated App</label>
-              <select
-                value={selectedIsolatedApp}
-                onChange={(e) =>
-                  setDraft({ ...draft, isolatedAppExe: e.target.value || null })
-                }
-                className={cx(ui.input.select, "w-52")}
-              >
-                <option value="">None</option>
-                {appOptions.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
                   </option>
                 ))}
               </select>
