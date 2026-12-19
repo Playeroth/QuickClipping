@@ -97,6 +97,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   const [audioPreviewPaths, setAudioPreviewPaths] = useState<string[]>([]);
   const [filmstripPath, setFilmstripPath] = useState<string | null>(null);
   const [videoReady, setVideoReady] = useState(false);
+  const didAutoPlayRef = useRef(false);
 
   const [sizeMbValue, setSizeMbValue] = useState<number>(0);
   const [sizeMbInput, setSizeMbInput] = useState<string>("0");
@@ -782,6 +783,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                   }}
                   onCanPlay={() => {
                     window.requestAnimationFrame(() => setVideoReady(true));
+                    if (!didAutoPlayRef.current) {
+                      didAutoPlayRef.current = true;
+                      play();
+                    }
                   }}
                   onClick={() => {
                     if (!cutoutMode) togglePlay();
