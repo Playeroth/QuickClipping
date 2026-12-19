@@ -305,7 +305,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
                 onChange={(e) => setDraft({ ...draft, autoOpenEditor: e.target.checked })}
                 className={ui.input.checkbox}
               />
-              Auto-open Editor on Clipping
+              Open editor on clipping
             </label>
             <label className="flex cursor-pointer items-center gap-2.5 text-zinc-300">
               <input
@@ -314,7 +314,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
                 onChange={(e) => setDraft({ ...draft, bufferOnStartup: e.target.checked })}
                 className={ui.input.checkbox}
               />
-              Always auto start Replay-Buffer
+              Auto start replay-buffer
             </label>
             <label className="flex cursor-pointer items-center gap-2.5 text-zinc-300">
               <input
@@ -323,7 +323,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
                 onChange={(e) => setDraft({ ...draft, launchOnStartup: e.target.checked })}
                 className={ui.input.checkbox}
               />
-              Auto start with Windows (minimized to system Tray)
+              Start with Windows (system tray)
             </label>
           </SectionCard>
         </div>
