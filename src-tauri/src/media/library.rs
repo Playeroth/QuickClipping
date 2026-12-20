@@ -90,6 +90,18 @@ pub fn scan_clip_folder(
     ffprobe_exe: &Path,
     ffmpeg_exe: &Path,
 ) -> Result<Vec<ClipInfo>, LibraryError> {
+    scan_clip_folder_with_pending(clip_folder, ffprobe_exe, ffmpeg_exe, &std::collections::HashMap::new())
+}
+
+/// Like `scan_clip_folder`, but skips running `ffprobe` on any raw fMP4 clip currently undergoing
+/// Stage 2 background remuxing (returning its seeded `ClipInfo` instead so raw fMP4 `tfdt`
+/// timestamps and unused audio slots never pollute the UI or `.probe.json` cache).
+pub fn scan_clip_folder_with_pending(
+    clip_folder: &Path,
+    ffprobe_exe: &Path,
+    ffmpeg_exe: &Path,
+    pending_remux: &std::collections::HashMap<String, Option<ClipInfo>>,
+) -> Result<Vec<ClipInfo>, LibraryError> {
     if !clip_folder.exists() {
         fs::create_dir_all(clip_folder)?;
     }
@@ -119,6 +131,13 @@ pub fn scan_clip_folder(
 
     let mut clips = Vec::with_capacity(entries.len());
     for (path, size_bytes, modified_ms) in entries {
+        let norm_key = crate::sys::strip_verbatim_prefix(&path).to_ascii_lowercase();
+        if let Some(maybe_seeded) = pending_remux.get(&norm_key) {
+            if let Some(seeded) = maybe_seeded {
+                clips.push(seeded.clone());
+            }
+            continue;
+        }
         let key = clip_cache_key(&path, size_bytes, modified_ms);
         let probe = load_or_probe(&path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
         let thumb_path = ensure_thumbnail(&path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs);

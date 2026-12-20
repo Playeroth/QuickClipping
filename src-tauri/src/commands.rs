@@ -13,7 +13,7 @@ use crate::media::compress::{
 use crate::media::library::{
     cache_dir_for_clips, delete_clip, ensure_preview_audio_tracks, ensure_timeline_filmstrip,
     prewarm_clip_cache, prewarm_clip_cache_with_thumb_cb, replace_file_atomically,
-    restore_deleted_clip, reveal_in_explorer, scan_clip_folder, seed_clip_info_fast, ClipInfo,
+    restore_deleted_clip, reveal_in_explorer, seed_clip_info_fast, ClipInfo,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -25,9 +25,56 @@ use tauri::{AppHandle, Emitter, Manager, State};
 struct PendingRemux {
     cancel: AtomicBool,
     done: (Mutex<bool>, Condvar),
+    seeded_clip: Option<ClipInfo>,
 }
 
 static PENDING_REMUXES: OnceLock<Mutex<HashMap<String, Arc<PendingRemux>>>> = OnceLock::new();
+static IN_FLIGHT_SAVES: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+
+fn in_flight_saves() -> &'static (Mutex<usize>, Condvar) {
+    IN_FLIGHT_SAVES.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+struct InFlightSaveGuard;
+
+impl InFlightSaveGuard {
+    fn acquire() -> Self {
+        let (lock, _cvar) = in_flight_saves();
+        let mut count = lock.lock().unwrap();
+        *count += 1;
+        Self
+    }
+}
+
+impl Drop for InFlightSaveGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = in_flight_saves();
+        let mut count = lock.lock().unwrap();
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Waits up to `timeout` for any in-flight instant clip or manual recording save to finish
+/// writing and updating `latest_clip_path`.
+pub fn wait_for_in_flight_saves(timeout: std::time::Duration) {
+    let (lock, cvar) = in_flight_saves();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut count = lock.lock().unwrap();
+    while *count > 0 {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let (guard, wait_res) = cvar.wait_timeout(count, deadline - now).unwrap();
+        count = guard;
+        if wait_res.timed_out() {
+            return;
+        }
+    }
+}
 
 fn pending_remux_map() -> &'static Mutex<HashMap<String, Arc<PendingRemux>>> {
     PENDING_REMUXES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -37,16 +84,26 @@ fn normalize_clip_key(path: &Path) -> String {
     crate::sys::strip_verbatim_prefix(path).to_ascii_lowercase()
 }
 
-fn register_pending_remux(path: &Path) -> Arc<PendingRemux> {
+fn register_pending_remux(path: &Path, seeded_clip: Option<ClipInfo>) -> Arc<PendingRemux> {
     let entry = Arc::new(PendingRemux {
         cancel: AtomicBool::new(false),
         done: (Mutex::new(false), Condvar::new()),
+        seeded_clip,
     });
     pending_remux_map()
         .lock()
         .unwrap()
         .insert(normalize_clip_key(path), Arc::clone(&entry));
     entry
+}
+
+fn pending_remux_seeded_map() -> HashMap<String, Option<ClipInfo>> {
+    pending_remux_map()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.seeded_clip.clone()))
+        .collect()
 }
 
 fn finish_pending_remux(path: &Path, entry: &Arc<PendingRemux>) {
@@ -74,7 +131,7 @@ impl Drop for PendingRemuxGuard {
     }
 }
 
-fn wait_for_pending_remux(path: &Path) {
+pub fn wait_for_pending_remux(path: &Path) {
     let maybe = pending_remux_map()
         .lock()
         .unwrap()
@@ -608,6 +665,7 @@ pub fn toggle_manual_recording_inner(
     let settings = state.settings.lock().unwrap().clone();
     let mut cap = state.capture.lock().unwrap();
     if cap.status().state == crate::capture::CaptureState::Recording {
+        let _save_guard = InFlightSaveGuard::acquire();
         let pending_id = next_pending_clip_id();
         let _ = app.emit(
             "clip-saving",
@@ -673,6 +731,7 @@ pub fn save_instant_clip(app: AppHandle, state: State<'_, AppState>) -> Result<S
 }
 
 pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, String> {
+    let _save_guard = InFlightSaveGuard::acquire();
     let settings = state.settings.lock().unwrap().clone();
     let pending_id = next_pending_clip_id();
 
@@ -787,7 +846,7 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
     );
 
     let remux_path = res.output_path.clone();
-    let pending_entry = register_pending_remux(&remux_path);
+    let pending_entry = register_pending_remux(&remux_path, clip_info.clone());
 
     let path_str = res.output_path.to_string_lossy().to_string();
     *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
@@ -816,6 +875,7 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         }
         drop(guard);
 
+        let remux_ok = matches!(remux_res, Ok(true));
         let should_prewarm = !cancelled
             && remux_path.exists()
             && matches!(remux_res, Ok(true) | Err(_));
@@ -837,6 +897,9 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
                     );
                 },
             );
+            if remux_ok {
+                let _ = app_bg.emit("clips-changed", &clip_path_str);
+            }
         }
     });
 
@@ -875,10 +938,18 @@ pub fn open_quick_editor_window(app: AppHandle, clip_path: String) {
 #[tauri::command]
 pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipInfo>, String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
-    tokio::task::spawn_blocking(move || scan_clip_folder(&clip_folder, ffprobe_exe(), ffmpeg_exe()))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    let pending = pending_remux_seeded_map();
+    tokio::task::spawn_blocking(move || {
+        crate::media::library::scan_clip_folder_with_pending(
+            &clip_folder,
+            ffprobe_exe(),
+            ffmpeg_exe(),
+            &pending,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

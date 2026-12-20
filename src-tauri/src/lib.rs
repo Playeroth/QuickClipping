@@ -47,20 +47,25 @@ pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), S
     if !edit_key.trim().is_empty() {
         if let Err(e) = gs.on_shortcut(edit_key.as_str(), |app_handle, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
-                let state = app_handle.state::<AppState>();
-                let latest = state
-                    .latest_clip_path
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .filter(|p| std::path::Path::new(p).is_file())
-                    .or_else(|| {
-                        let folder = state.settings.lock().unwrap().clip_folder.clone();
-                        commands::find_most_recent_clip_path(std::path::Path::new(&folder))
-                    });
-                if let Some(path) = latest {
-                    commands::open_editor_for_clip(app_handle, &path);
-                }
+                let app_clone = app_handle.clone();
+                std::thread::spawn(move || {
+                    commands::wait_for_in_flight_saves(std::time::Duration::from_secs(10));
+                    let state = app_clone.state::<AppState>();
+                    let latest = state
+                        .latest_clip_path
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .filter(|p| std::path::Path::new(p).is_file())
+                        .or_else(|| {
+                            let folder = state.settings.lock().unwrap().clip_folder.clone();
+                            commands::find_most_recent_clip_path(std::path::Path::new(&folder))
+                        });
+                    if let Some(path) = latest {
+                        commands::wait_for_pending_remux(std::path::Path::new(&path));
+                        commands::open_editor_for_clip(&app_clone, &path);
+                    }
+                });
             }
         }) {
             eprintln!("[QuickClipping] Failed to register edit hotkey '{edit_key}': {e}");

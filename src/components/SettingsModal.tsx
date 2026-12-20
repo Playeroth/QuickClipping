@@ -281,7 +281,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
             </div>
 
             <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Open Recent Clip to Editor</label>
+              <label className="font-medium text-zinc-300">Open clip to Editor</label>
               {renderHotkeyRecorder("quickEditHotkey", "none")}
             </div>
 
