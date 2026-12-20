@@ -25,11 +25,19 @@ pnpm tauri dev
 ### Release Build
 
 ```powershell
-pnpm tauri build
+pnpm build:exe
 ```
 
 Outputs:
-- Standalone executable: `src-tauri/target/release/quickclipping.exe` (keep `ffmpeg.exe` and `ffprobe.exe` alongside it if moving it out of the build directory)
+- Standalone folder: `release/QuickClipping.exe` (includes `ffmpeg.exe` and `ffprobe.exe` alongside it)
+
+For the optional Windows installer (NSIS):
+
+```powershell
+pnpm tauri build
+```
+
+Output:
 - Windows installer (NSIS): `src-tauri/target/release/bundle/nsis/QuickClipping_0.1.0_x64-setup.exe`
 
 ### Tests
