@@ -92,13 +92,33 @@ pub fn unique_temp_path(target: &Path, tag: &str, seq: u64, ext: &str) -> PathBu
 /// Atomically replaces `dst` with `src`, retrying briefly on Windows if another reader
 /// (e.g., WebView2 `<video>` or Explorer thumbnailer) is releasing its file handle.
 pub fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
+    replace_file_atomically_cancellable(src, dst, 10, 40, None)
+}
+
+/// Atomically replaces `dst` with `src` with a configurable retry budget.
+/// If `cancel` is provided, stops early when cancelled or if `dst` was deleted.
+pub fn replace_file_atomically_cancellable(
+    src: &Path,
+    dst: &Path,
+    max_attempts: usize,
+    delay_ms: u64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
     let mut last_err = None;
-    for _ in 0..10 {
+    for _ in 0..max_attempts.max(1) {
+        if let Some(flag) = cancel {
+            if flag.load(std::sync::atomic::Ordering::Acquire) || !dst.exists() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "replace cancelled",
+                ));
+            }
+        }
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
         }
     }

@@ -10,8 +10,8 @@ use audio::{
     MAX_APP_AUDIO_SLOTS,
 };
 use ring_buffer::{
-    remux_fmp4_file_to_mp4, remux_fmp4_fragments_to_mp4, FlushResult, GopRingBuffer,
-    RemuxAudioTrack, RingBufferSnapshot,
+    remux_fmp4_file_to_mp4, remux_fmp4_fragments_to_mp4, remux_fmp4_fragments_to_mp4_cancellable,
+    write_fmp4_fragments_to_file, FlushResult, GopRingBuffer, RemuxAudioTrack, RingBufferSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -41,6 +41,31 @@ impl PreparedInstantClip {
             Some(&self.active_tracks),
         )?;
         Ok(res)
+    }
+
+    /// Stage 1 instant save: writes the encoded fMP4 fragments straight from RAM to disk
+    /// with zero FFmpeg spawn or pipe overhead.
+    pub fn flush_raw_instant(&self) -> Result<FlushResult, CaptureError> {
+        let mut res = write_fmp4_fragments_to_file(&self.snapshot, &self.output_path)?;
+        res.audio_track_labels = self
+            .active_tracks
+            .iter()
+            .map(|t| t.title.clone())
+            .collect();
+        Ok(res)
+    }
+
+    /// Stage 2 background remux: converts the RAM snapshot into a clean progressive MP4
+    /// and atomically swaps it into place unless cancelled or deleted.
+    pub fn remux_in_background_from_ram(self, cancel: &AtomicBool) -> Result<bool, CaptureError> {
+        let res = remux_fmp4_fragments_to_mp4_cancellable(
+            crate::sys::ffmpeg_exe(),
+            &self.snapshot,
+            &self.output_path,
+            Some(&self.active_tracks),
+            cancel,
+        )?;
+        Ok(res.is_some())
     }
 }
 

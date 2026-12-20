@@ -16,10 +16,126 @@ use crate::media::library::{
     restore_deleted_clip, reveal_in_explorer, scan_clip_folder, seed_clip_info_fast, ClipInfo,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+struct PendingRemux {
+    cancel: AtomicBool,
+    done: (Mutex<bool>, Condvar),
+}
+
+static PENDING_REMUXES: OnceLock<Mutex<HashMap<String, Arc<PendingRemux>>>> = OnceLock::new();
+
+fn pending_remux_map() -> &'static Mutex<HashMap<String, Arc<PendingRemux>>> {
+    PENDING_REMUXES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn normalize_clip_key(path: &Path) -> String {
+    crate::sys::strip_verbatim_prefix(path).to_ascii_lowercase()
+}
+
+fn register_pending_remux(path: &Path) -> Arc<PendingRemux> {
+    let entry = Arc::new(PendingRemux {
+        cancel: AtomicBool::new(false),
+        done: (Mutex::new(false), Condvar::new()),
+    });
+    pending_remux_map()
+        .lock()
+        .unwrap()
+        .insert(normalize_clip_key(path), Arc::clone(&entry));
+    entry
+}
+
+fn finish_pending_remux(path: &Path, entry: &Arc<PendingRemux>) {
+    let key = normalize_clip_key(path);
+    {
+        let mut map = pending_remux_map().lock().unwrap();
+        if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, entry)) {
+            map.remove(&key);
+        }
+    }
+    let (lock, cvar) = &entry.done;
+    let mut done = lock.lock().unwrap();
+    *done = true;
+    cvar.notify_all();
+}
+
+struct PendingRemuxGuard {
+    path: PathBuf,
+    entry: Arc<PendingRemux>,
+}
+
+impl Drop for PendingRemuxGuard {
+    fn drop(&mut self) {
+        finish_pending_remux(&self.path, &self.entry);
+    }
+}
+
+fn wait_for_pending_remux(path: &Path) {
+    let maybe = pending_remux_map()
+        .lock()
+        .unwrap()
+        .get(&normalize_clip_key(path))
+        .cloned();
+    if let Some(entry) = maybe {
+        let (lock, cvar) = &entry.done;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cvar.wait(done).unwrap();
+        }
+    }
+}
+
+fn cancel_and_wait_pending_remux(path: &Path) {
+    let maybe = pending_remux_map()
+        .lock()
+        .unwrap()
+        .get(&normalize_clip_key(path))
+        .cloned();
+    if let Some(entry) = maybe {
+        entry.cancel.store(true, Ordering::Release);
+        let (lock, cvar) = &entry.done;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            done = cvar.wait(done).unwrap();
+        }
+    }
+}
+
+/// Cancels any active Stage 2 background remuxes and waits briefly for cleanup before app exit.
+pub fn drain_pending_remuxes_on_exit() {
+    let entries: Vec<Arc<PendingRemux>> = pending_remux_map()
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    for entry in &entries {
+        entry.cancel.store(true, Ordering::Release);
+    }
+    for entry in entries {
+        let (lock, cvar) = &entry.done;
+        let mut done = lock.lock().unwrap();
+        while !*done {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let (guard, timeout) = cvar.wait_timeout(done, deadline - now).unwrap();
+            done = guard;
+            if timeout.timed_out() {
+                return;
+            }
+        }
+    }
+}
 
 static PENDING_CLIP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -578,8 +694,8 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         (is_active, cap.prepare_instant_clip(&settings))
     };
 
-    let res = match prepared.and_then(|p| p.finish()) {
-        Ok(r) => r,
+    let prepared = match prepared {
+        Ok(p) => p,
         Err(e) => {
             let err = e.to_string();
             if is_active {
@@ -595,6 +711,70 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         }
     };
 
+    // Two-stage instant save when editor isn't auto-opening:
+    // Stage 1 writes raw encoded fMP4 fragments directly from RAM (no FFmpeg delay).
+    // Stage 2 silently remuxes the RAM snapshot into a clean progressive MP4 in the background.
+    let use_two_stage = !settings.auto_open_editor;
+    let res = if use_two_stage {
+        match prepared.flush_raw_instant() {
+            Ok(r) => r,
+            Err(e) => {
+                let err = e.to_string();
+                if is_active {
+                    let _ = app.emit(
+                        "clip-save-failed",
+                        ClipSaveFailedPayload {
+                            id: pending_id,
+                            error: err.clone(),
+                        },
+                    );
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        let output_path = prepared.output_path.clone();
+        let clip_folder = PathBuf::from(&settings.clip_folder);
+        let res = match prepared.finish() {
+            Ok(r) => r,
+            Err(e) => {
+                let err = e.to_string();
+                if is_active {
+                    let _ = app.emit(
+                        "clip-save-failed",
+                        ClipSaveFailedPayload {
+                            id: pending_id,
+                            error: err.clone(),
+                        },
+                    );
+                }
+                return Err(err);
+            }
+        };
+        let clip_info = seed_clip_info_fast(
+            &res.output_path,
+            &clip_folder,
+            res.duration_secs,
+            settings.width,
+            settings.height,
+            settings.fps as f64,
+            res.audio_track_labels,
+        );
+        let path_str = output_path.to_string_lossy().to_string();
+        *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
+        let _ = app.emit(
+            "clip-saved",
+            ClipSavedPayload {
+                id: pending_id,
+                path: path_str.clone(),
+                clip: clip_info,
+            },
+        );
+        spawn_prewarm_clip_cache_with_event(app.clone(), output_path, clip_folder);
+        open_editor_for_clip(app, &path_str);
+        return Ok(path_str);
+    };
+
     let clip_folder = PathBuf::from(&settings.clip_folder);
     let clip_info = seed_clip_info_fast(
         &res.output_path,
@@ -605,6 +785,9 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         settings.fps as f64,
         res.audio_track_labels,
     );
+
+    let remux_path = res.output_path.clone();
+    let pending_entry = register_pending_remux(&remux_path);
 
     let path_str = res.output_path.to_string_lossy().to_string();
     *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
@@ -617,11 +800,45 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         },
     );
 
-    spawn_prewarm_clip_cache_with_event(app.clone(), res.output_path, clip_folder);
+    let app_bg = app.clone();
+    std::thread::spawn(move || {
+        let guard = PendingRemuxGuard {
+            path: remux_path.clone(),
+            entry: pending_entry,
+        };
+        let remux_res = prepared.remux_in_background_from_ram(&guard.entry.cancel);
+        let cancelled = guard.entry.cancel.load(Ordering::Acquire);
+        if let Err(ref e) = remux_res {
+            eprintln!(
+                "[QuickClipping] Background remux failed for {}: {e}",
+                remux_path.display()
+            );
+        }
+        drop(guard);
 
-    if settings.auto_open_editor {
-        open_editor_for_clip(app, &path_str);
-    }
+        let should_prewarm = !cancelled
+            && remux_path.exists()
+            && matches!(remux_res, Ok(true) | Err(_));
+        if should_prewarm {
+            let clip_path_str = remux_path.to_string_lossy().to_string();
+            prewarm_clip_cache_with_thumb_cb(
+                &remux_path,
+                &clip_folder,
+                ffprobe_exe(),
+                ffmpeg_exe(),
+                |clip_id, thumb_path| {
+                    let _ = app_bg.emit(
+                        "clip-thumbnail-ready",
+                        ClipThumbnailReadyPayload {
+                            id: clip_id.to_string(),
+                            path: clip_path_str.clone(),
+                            thumbnail_path: thumb_path.to_string_lossy().to_string(),
+                        },
+                    );
+                },
+            );
+        }
+    });
 
     Ok(path_str)
 }
@@ -675,6 +892,7 @@ pub async fn prepare_audio_previews(
     let cache_dir = cache_dir_for_clips(&clip_folder);
 
     tokio::task::spawn_blocking(move || {
+        wait_for_pending_remux(Path::new(&clip_path));
         ensure_preview_audio_tracks(
             Path::new(&clip_path),
             &clip_id,
@@ -701,6 +919,7 @@ pub async fn get_timeline_filmstrip(
     let count = frame_count.unwrap_or(20);
 
     let path = tokio::task::spawn_blocking(move || {
+        wait_for_pending_remux(Path::new(&clip_path));
         ensure_timeline_filmstrip(
             Path::new(&clip_path),
             &clip_id,
@@ -806,6 +1025,7 @@ pub async fn prebake_export(
     req.output_path = temp_path.to_string_lossy().to_string();
 
     tokio::task::spawn_blocking(move || {
+        wait_for_pending_remux(&orig_input);
         let res = execute_export_cancellable(ffmpeg_exe(), &req, Arc::clone(&cancel_flag), |p| {
             progress_bits.store(p.to_bits(), Ordering::Relaxed);
             if emit_progress.load(Ordering::Relaxed) {
@@ -967,6 +1187,7 @@ pub async fn export_clip(
     };
 
     let result_res = tokio::task::spawn_blocking(move || {
+        wait_for_pending_remux(&orig_input);
         execute_export_cancellable(ffmpeg_exe(), &req, cancel_flag, |progress| {
             let _ = app_clone.emit("export-progress", progress);
         })
@@ -1004,15 +1225,25 @@ pub fn cancel_export(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub fn copy_clip_to_clipboard(path: String) -> Result<(), String> {
-    copy_file_to_clipboard(Path::new(&path)).map_err(|e| e.to_string())
+pub async fn copy_clip_to_clipboard(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        wait_for_pending_remux(p);
+        copy_file_to_clipboard(p).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn delete_clip_file(path: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || delete_clip(Path::new(&path)).map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        cancel_and_wait_pending_remux(p);
+        delete_clip(p).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

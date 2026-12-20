@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -397,19 +397,42 @@ fn run_remux_pass(
     })
 }
 
-fn remux_fmp4_to_mp4(
+struct TempFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn remux_fmp4_to_mp4_inner(
     ffmpeg_exe: &Path,
     input: RemuxInput<'_>,
     output_path: &Path,
     duration_secs: f64,
     fragment_count: usize,
     audio_tracks: Option<&[RemuxAudioTrack]>,
-) -> Result<FlushResult, RingBufferError> {
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Option<FlushResult>, RingBufferError> {
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire))
+        || (cancel_flag.is_some() && !output_path.exists())
+    {
+        return Ok(None);
+    }
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = crate::sys::unique_temp_path(output_path, "remux", seq, "mp4");
+    let mut tmp_guard = TempFileGuard {
+        path: tmp_path.clone(),
+        committed: false,
+    };
 
     // Reserve generous moov space (~8 KB/s, min 256 KB, max 16 MB) for single-pass faststart.
     // If moov ever exceeds the reservation, fall back seamlessly to two-pass +faststart.
@@ -424,29 +447,142 @@ fn remux_fmp4_to_mp4(
         audio_tracks,
         Some(moov_reserve),
     )?;
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Ok(None);
+    }
     if !output.status.success() {
         let _ = std::fs::remove_file(&tmp_path);
         output = run_remux_pass(ffmpeg_exe, &input, &tmp_path, audio_tracks, None)?;
     }
 
     if !output.status.success() {
-        let _ = std::fs::remove_file(&tmp_path);
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
         return Err(RingBufferError::RemuxFailed(stderr));
     }
 
-    crate::sys::replace_file_atomically(&tmp_path, output_path)?;
+    // Abort cleanly if cancelled or the user deleted the clip while remuxing in the background.
+    if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire))
+        || (cancel_flag.is_some() && !output_path.exists())
+    {
+        return Ok(None);
+    }
+
+    // Background swap uses a longer retry budget (up to ~3s) so transient WebView2/Explorer/AV
+    // readers can release the newly written Stage 1 clip without failing the remux.
+    let swap_res = if cancel_flag.is_some() {
+        crate::sys::replace_file_atomically_cancellable(&tmp_path, output_path, 40, 75, cancel_flag)
+    } else {
+        crate::sys::replace_file_atomically(&tmp_path, output_path)
+    };
+    match swap_res {
+        Ok(()) => {
+            tmp_guard.committed = true;
+        }
+        Err(e) if cancel_flag.is_some() && e.kind() == std::io::ErrorKind::Interrupted => {
+            return Ok(None);
+        }
+        Err(e) => return Err(RingBufferError::Io(e)),
+    }
+
     let bytes_written = std::fs::metadata(output_path)?.len();
     let audio_track_labels = audio_tracks
         .map(|tracks| tracks.iter().map(|t| t.title.clone()).collect())
         .unwrap_or_default();
-    Ok(FlushResult {
+    Ok(Some(FlushResult {
         output_path: output_path.to_path_buf(),
         duration_secs,
         fragment_count,
         bytes_written,
         audio_track_labels,
+    }))
+}
+
+fn remux_fmp4_to_mp4(
+    ffmpeg_exe: &Path,
+    input: RemuxInput<'_>,
+    output_path: &Path,
+    duration_secs: f64,
+    fragment_count: usize,
+    audio_tracks: Option<&[RemuxAudioTrack]>,
+) -> Result<FlushResult, RingBufferError> {
+    remux_fmp4_to_mp4_inner(
+        ffmpeg_exe,
+        input,
+        output_path,
+        duration_secs,
+        fragment_count,
+        audio_tracks,
+        None,
+    )?
+    .ok_or_else(|| RingBufferError::RemuxFailed("Remux cancelled".to_string()))
+}
+
+/// Writes a zero-copy `RingBufferSnapshot` directly to disk as a playable fragmented MP4
+/// without spawning FFmpeg (used for Stage 1 of the two-stage instant save).
+pub fn write_fmp4_fragments_to_file(
+    snapshot: &RingBufferSnapshot,
+    output_path: &Path,
+) -> Result<FlushResult, RingBufferError> {
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = crate::sys::unique_temp_path(output_path, "raw", seq, "mp4");
+
+    let write_res = (|| -> std::io::Result<u64> {
+        let file = std::fs::File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let mut total = snapshot.init_segment.len() as u64;
+        writer.write_all(&snapshot.init_segment)?;
+        for frag in &snapshot.fragments {
+            writer.write_all(frag)?;
+            total += frag.len() as u64;
+        }
+        writer.flush()?;
+        drop(writer);
+        Ok(total)
+    })();
+
+    let bytes_written = match write_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(RingBufferError::Io(e));
+        }
+    };
+
+    if let Err(e) = crate::sys::replace_file_atomically(&tmp_path, output_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(RingBufferError::Io(e));
+    }
+
+    Ok(FlushResult {
+        output_path: output_path.to_path_buf(),
+        duration_secs: snapshot.duration_secs,
+        fragment_count: snapshot.fragments.len(),
+        bytes_written,
+        audio_track_labels: Vec::new(),
     })
+}
+
+/// Background-safe variant of `remux_fmp4_fragments_to_mp4`: reads straight from RAM and
+/// aborts without replacing `output_path` if `cancel` is set or the clip was deleted.
+pub fn remux_fmp4_fragments_to_mp4_cancellable(
+    ffmpeg_exe: &Path,
+    snapshot: &RingBufferSnapshot,
+    output_path: &Path,
+    audio_tracks: Option<&[RemuxAudioTrack]>,
+    cancel: &AtomicBool,
+) -> Result<Option<FlushResult>, RingBufferError> {
+    remux_fmp4_to_mp4_inner(
+        ffmpeg_exe,
+        RemuxInput::Fragments(snapshot),
+        output_path,
+        snapshot.duration_secs,
+        snapshot.fragments.len(),
+        audio_tracks,
+        Some(cancel),
+    )
 }
 
 /// Remuxes a zero-copy `RingBufferSnapshot` directly into a single-pass faststart MP4 atomically.
@@ -622,5 +758,30 @@ mod tests {
 
         assert!(rb.has_init());
         assert_eq!(rb.fragment_count(), 1);
+    }
+
+    #[test]
+    fn test_write_fmp4_fragments_to_file_matches_snapshot_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "quickclipping_raw_flush_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = dir.join("clip.mp4");
+
+        let mut rb = GopRingBuffer::new(10.0, 1024 * 1024, 2.0);
+        rb.push_stream_bytes(&make_box(b"ftyp", b"isom")).unwrap();
+        rb.push_stream_bytes(&make_box(b"moov", b"moovdata")).unwrap();
+        rb.push_stream_bytes(&make_fragment(1, 32)).unwrap();
+        rb.push_stream_bytes(&make_fragment(2, 64)).unwrap();
+
+        let (expected, _, _) = rb.snapshot_bytes().unwrap();
+        let snap = rb.snapshot_fragments().unwrap();
+        let res = write_fmp4_fragments_to_file(&snap, &out).unwrap();
+        let actual = std::fs::read(&out).unwrap();
+
+        assert_eq!(res.bytes_written, expected.len() as u64);
+        assert_eq!(actual, expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -182,6 +182,7 @@ pub fn run() {
                                 let st = app_clone.state::<AppState>();
                                 st.prebake.lock().unwrap().clear();
                                 st.capture.lock().unwrap().stop();
+                                commands::drain_pending_remuxes_on_exit();
                                 app_clone.exit(0);
                             });
                         }
