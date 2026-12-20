@@ -51,6 +51,10 @@ export function useMultiTrackPlayer({
   const latestPreviewVolRef = useRef(previewVolume);
   const latestPreviewMutedRef = useRef(previewMuted);
   const inBlankRef = useRef(false);
+  const playSessionRef = useRef(0);
+  const cancelPendingAudioStartRef = useRef<(() => void) | null>(null);
+  const lastAudioSyncAtRef = useRef<WeakMap<HTMLAudioElement, number>>(new WeakMap());
+  const lastGlobalSeekAtRef = useRef(0);
 
   latestAudioTracksRef.current = audioTracks;
   latestPreviewVolRef.current = previewVolume;
@@ -80,6 +84,7 @@ export function useMultiTrackPlayer({
     const blobUrls: string[] = [];
     const created: HTMLAudioElement[] = [];
     const gains: GainNode[] = [];
+    const pendingListeners: Array<() => void> = [];
 
     audioElsRef.current.forEach((el) => {
       el.pause();
@@ -158,11 +163,29 @@ export function useMultiTrackPlayer({
         if (v) {
           try {
             el.currentTime = v.currentTime;
+            lastAudioSyncAtRef.current.set(el, performance.now());
             if (!v.paused) {
-              if (ctx && ctx.state === "suspended") {
-                ctx.resume().catch(() => {});
+              const startLoadedTrack = () => {
+                if (cancelled || v.paused) return;
+                if (ctx && ctx.state === "suspended") {
+                  ctx.resume().catch(() => {});
+                }
+                if (Math.abs(el.currentTime - v.currentTime) > 0.025) {
+                  el.currentTime = v.currentTime;
+                }
+                lastAudioSyncAtRef.current.set(el, performance.now());
+                el.play().catch(() => {});
+              };
+              if (v.seeking) {
+                const onSeeked = () => {
+                  v.removeEventListener("seeked", onSeeked);
+                  startLoadedTrack();
+                };
+                v.addEventListener("seeked", onSeeked);
+                pendingListeners.push(() => v.removeEventListener("seeked", onSeeked));
+              } else {
+                startLoadedTrack();
               }
-              el.play().catch(() => {});
             }
           } catch {
             // ignore
@@ -178,6 +201,7 @@ export function useMultiTrackPlayer({
 
     return () => {
       cancelled = true;
+      pendingListeners.forEach((fn) => fn());
       created.forEach((el) => {
         el.pause();
         el.src = "";
@@ -223,18 +247,33 @@ export function useMultiTrackPlayer({
     }
   }, [audioTracks, previewVolume, previewMuted, inBlank, audioPreviewPaths.length]);
 
-  const syncAudioTime = useCallback((t: number, play = false) => {
+  const syncAudioTime = useCallback((t: number, play = false, forceSeek = true) => {
+    const now = performance.now();
     audioElsRef.current.forEach((a) => {
       try {
-        a.currentTime = t;
-        if (play) {
+        const needsSeek = forceSeek || Math.abs(a.currentTime - t) > 0.025;
+        if (needsSeek) {
+          a.currentTime = t;
+          lastAudioSyncAtRef.current.set(a, now);
+        }
+        if (play && a.paused) {
           a.play().catch(() => {});
+          lastAudioSyncAtRef.current.set(a, now);
         }
       } catch {
         // Ignore if audio metadata not ready yet
       }
     });
   }, []);
+
+  const cancelPendingAudioStart = useCallback(() => {
+    if (cancelPendingAudioStartRef.current) {
+      cancelPendingAudioStartRef.current();
+      cancelPendingAudioStartRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => cancelPendingAudioStart, [cancelPendingAudioStart]);
 
   const seekTo = useCallback(
     (time: number) => {
@@ -243,7 +282,8 @@ export function useMultiTrackPlayer({
       if (v) {
         v.currentTime = clamped;
       }
-      syncAudioTime(clamped);
+      lastGlobalSeekAtRef.current = performance.now();
+      syncAudioTime(clamped, false, true);
       setCurrentTime(clamped);
       setInBlank(isTimeInRanges(clamped, blanks));
     },
@@ -253,6 +293,8 @@ export function useMultiTrackPlayer({
   const play = useCallback(() => {
     const v = videoRef.current;
     if (!v || !v.paused) return;
+    cancelPendingAudioStart();
+    const session = ++playSessionRef.current;
     const ctx = audioCtxRef.current;
     if (ctx && ctx.state === "suspended") {
       ctx.resume().catch(() => {});
@@ -260,12 +302,41 @@ export function useMultiTrackPlayer({
     if (v.currentTime < playableStart || v.currentTime >= playableEnd - 0.05) {
       seekTo(playableStart);
     }
+    const startAudioSynced = () => {
+      if (playSessionRef.current !== session || v.paused) return;
+      lastGlobalSeekAtRef.current = performance.now();
+      syncAudioTime(v.currentTime, true, false);
+    };
+
     v.play().catch(() => {});
-    syncAudioTime(v.currentTime, true);
     setPlaying(true);
-  }, [seekTo, syncAudioTime, playableStart, playableEnd]);
+
+    // If video is still decoding the seek target (or buffering), wait until it arrives
+    // before starting audio so audio doesn't race ahead and then get rewound (briefly
+    // duplicated) by drift sync.
+    if (v.seeking || v.readyState < 3) {
+      const eventName = v.seeking ? "seeked" : "canplay";
+      let started = false;
+      const cleanup = () => {
+        v.removeEventListener(eventName, onReady);
+      };
+      const onReady = () => {
+        if (started) return;
+        started = true;
+        cleanup();
+        cancelPendingAudioStartRef.current = null;
+        startAudioSynced();
+      };
+      cancelPendingAudioStartRef.current = cleanup;
+      v.addEventListener(eventName, onReady);
+    } else {
+      startAudioSynced();
+    }
+  }, [cancelPendingAudioStart, seekTo, syncAudioTime, playableStart, playableEnd]);
 
   const pause = useCallback(() => {
+    playSessionRef.current += 1;
+    cancelPendingAudioStart();
     const v = videoRef.current;
     if (v && !v.paused) {
       v.pause();
@@ -274,7 +345,7 @@ export function useMultiTrackPlayer({
       if (!a.paused) a.pause();
     });
     setPlaying(false);
-  }, []);
+  }, [cancelPendingAudioStart]);
 
   const togglePlay = useCallback(() => {
     const v = videoRef.current;
@@ -319,12 +390,20 @@ export function useMultiTrackPlayer({
             syncAudioTime(t);
           }
 
-          // Drift correction across independent <audio> tracks
-          audioElsRef.current.forEach((a) => {
-            if (a.readyState >= 2 && Math.abs(a.currentTime - t) > 0.045) {
-              a.currentTime = t;
-            }
-          });
+          // Drift correction across independent <audio> tracks (skip while seeking or within
+          // post-seek grace window so resuming never rewinds audio and briefly duplicates it)
+          const now = performance.now();
+          if (!v.seeking && now - lastGlobalSeekAtRef.current >= 250) {
+            audioElsRef.current.forEach((a) => {
+              if (a.paused || a.seeking || a.ended || a.readyState < 2) return;
+              const lastTrackSync = lastAudioSyncAtRef.current.get(a) ?? 0;
+              if (now - lastTrackSync < 250) return;
+              if (Math.abs(a.currentTime - t) > 0.08) {
+                a.currentTime = t;
+                lastAudioSyncAtRef.current.set(a, now);
+              }
+            });
+          }
         }
         const nowBlank = isTimeInRanges(t, blanks);
         if (nowBlank !== inBlankRef.current) {
