@@ -3,6 +3,7 @@ import {
   buildRippleLayout,
   createInitialEditorState,
   editorReducer,
+  findPlayheadTargetIndex,
   getKeptDuration,
   sourceToVisualTime,
   visualToSourceTime,
@@ -77,5 +78,23 @@ describe("editorReducer", () => {
 
     expect(sourceToVisualTime(25, layout)).toBeCloseTo(15, 2);
     expect(visualToSourceTime(15, layout)).toBeCloseTo(25, 2);
+  });
+
+  it("targets blank spaces with the playhead only when allowBlanks is true", () => {
+    let state = createInitialEditorState(30);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    state = editorReducer(state, { type: "SPLIT_AT", time: 20 });
+    state = editorReducer(state, { type: "DELETE_CLIP", index: 1 });
+
+    // Without explicitly clicking a blank, playhead targets clips and skips blanks
+    expect(findPlayheadTargetIndex(state.clips, 5, false)).toBe(0);
+    expect(findPlayheadTargetIndex(state.clips, 15, false)).toBeNull();
+    expect(findPlayheadTargetIndex(state.clips, 25, false)).toBe(2);
+
+    // After explicitly clicking a blank, playhead can target blank spaces too
+    expect(findPlayheadTargetIndex(state.clips, 5, true)).toBe(0);
+    expect(findPlayheadTargetIndex(state.clips, 15, true)).toBe(1);
+    expect(findPlayheadTargetIndex(state.clips, 25, true)).toBe(2);
+    expect(findPlayheadTargetIndex(state.clips, -1, true)).toBeNull();
   });
 });

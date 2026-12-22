@@ -35,6 +35,7 @@ import {
   buildRippleLayout,
   createInitialEditorState,
   editorReducer,
+  findPlayheadTargetIndex,
   getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
@@ -226,9 +227,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       previewMuted,
     });
 
-  // Auto-select the clip under the playhead when selection is active and the playhead moves
-  // (stays active across clip deletion so moving out of the new blank selects the next clip)
+  // Auto-select the clip under the playhead when selection is active and the playhead moves.
+  // Blank spaces are only targeted after the user explicitly clicks a blank space.
   const autoSelectActiveRef = useRef<boolean>(state.selectedIndex !== null);
+  const allowBlankTargetRef = useRef<boolean>(false);
   const prevPlayheadTimeRef = useRef<number>(currentTime);
   useEffect(() => {
     if (state.selectedIndex !== null) {
@@ -243,10 +245,8 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     if (!autoSelectActiveRef.current) return;
     if (dragState && dragState.kind !== "playhead") return;
 
-    const idx = state.clips.findIndex(
-      (c, i) => currentTime >= c.start && (currentTime < c.end || i === state.clips.length - 1)
-    );
-    if (idx >= 0 && idx !== state.selectedIndex) {
+    const idx = findPlayheadTargetIndex(state.clips, currentTime, allowBlankTargetRef.current);
+    if (idx !== null && idx !== state.selectedIndex) {
       dispatch({ type: "SELECT_CLIP", index: idx });
     }
   }, [currentTime, state.selectedIndex, state.clips, dragState]);
@@ -298,14 +298,19 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         togglePlay();
       } else if (e.key.toLowerCase() === "w" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
+        allowBlankTargetRef.current = false;
         dispatch({ type: "SPLIT_AT", time: currentTime });
       } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
+        allowBlankTargetRef.current = false;
         dispatch({ type: "DELETE_ALL_BLANKS" });
       } else if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         const clipIdx = state.clips.findIndex(
-          (c) => currentTime >= c.start && currentTime <= c.end
+          (c) =>
+            currentTime >= c.start &&
+            currentTime <= c.end &&
+            (c.kind === "clip" || allowBlankTargetRef.current)
         );
         if (clipIdx >= 0) {
           dispatch({ type: "TRIM_CLIP_START", index: clipIdx, value: currentTime });
@@ -313,7 +318,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       } else if (e.key.toLowerCase() === "e" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         const clipIdx = state.clips.findIndex(
-          (c) => currentTime >= c.start && currentTime <= c.end
+          (c) =>
+            currentTime >= c.start &&
+            currentTime <= c.end &&
+            (c.kind === "clip" || allowBlankTargetRef.current)
         );
         if (clipIdx >= 0) {
           dispatch({ type: "TRIM_CLIP_END", index: clipIdx, value: currentTime });
@@ -335,6 +343,9 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         if (canDeleteTarget) {
           e.preventDefault();
           autoSelectActiveRef.current = true;
+          if (target.kind === "clip") {
+            allowBlankTargetRef.current = false;
+          }
           dispatch({ type: "DELETE_CLIP", index: idx });
         }
       }
@@ -955,7 +966,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             </button>
             {hasBlanks && (
               <button
-                onClick={() => dispatch({ type: "DELETE_ALL_BLANKS" })}
+                onClick={() => {
+                  allowBlankTargetRef.current = false;
+                  dispatch({ type: "DELETE_ALL_BLANKS" });
+                }}
                 className={cx(ui.button.secondary, "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium")}
                 title="S"
               >
@@ -981,6 +995,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
           onMouseDown={() => {
             // Clicking outside any clip deselects the active clip frame
             autoSelectActiveRef.current = false;
+            allowBlankTargetRef.current = false;
             dispatch({ type: "SELECT_CLIP", index: null });
           }}
         >
@@ -1044,6 +1059,9 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                 const deleteSegment = () => {
                   if (!canDelete) return;
                   autoSelectActiveRef.current = true;
+                  if (!isBlank) {
+                    allowBlankTargetRef.current = false;
+                  }
                   dispatch({ type: "DELETE_CLIP", index: i });
                 };
                 const startTrim = (kind: "trim-start" | "trim-end", e: React.MouseEvent) => {
@@ -1106,6 +1124,8 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                     key={`${seg.kind}-${seg.range.start.toFixed(3)}-${seg.range.end.toFixed(3)}-${i}`}
                     onMouseDown={(e) => {
                       e.stopPropagation();
+                      autoSelectActiveRef.current = true;
+                      allowBlankTargetRef.current = isBlank;
                       dispatch({ type: "SELECT_CLIP", index: i });
                     }}
                     onDoubleClick={(e) => {

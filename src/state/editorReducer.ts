@@ -210,6 +210,23 @@ export function visualToSourceTime(visualTime: number, layout: RippleLayout): nu
   return last ? last.range.end : 0;
 }
 
+/**
+ * Finds the timeline item index the playhead should target at `time`.
+ * Blank spaces are skipped unless `allowBlanks` is true (after explicitly clicking a blank).
+ */
+export function findPlayheadTargetIndex(
+  clips: TimelineItem[],
+  time: number,
+  allowBlanks: boolean
+): number | null {
+  const idx = clips.findIndex(
+    (c, i) => time >= c.start && (time < c.end || i === clips.length - 1)
+  );
+  if (idx < 0) return null;
+  if (clips[idx].kind === "blank" && !allowBlanks) return null;
+  return idx;
+}
+
 function pushHistory(state: EditorState): EditorSnapshot[] {
   const next = [
     ...state.history,
