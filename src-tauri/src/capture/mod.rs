@@ -252,7 +252,7 @@ impl CaptureEngine {
             ring_buffer: Arc::new(Mutex::new(GopRingBuffer::new(
                 150.0,
                 512 * 1024 * 1024,
-                2.0,
+                0.5,
             ))),
             manual_tee: Arc::new(Mutex::new(None)),
             mic_slot: Arc::new(AudioSlotState::with_label("microphone", "Microphone")),
@@ -470,7 +470,7 @@ impl CaptureEngine {
         std::thread::sleep(Duration::from_millis(100));
 
         let ffmpeg = crate::sys::ffmpeg_exe();
-        let gop_frames = settings.fps * 2;
+        let gop_frames = (settings.fps / 2).max(1);
         let maxrate = settings.bitrate_kbps;
         let bufsize = settings.bitrate_kbps * 2;
 
@@ -534,7 +534,7 @@ impl CaptureEngine {
             "-g",
             &gop_frames.to_string(),
             "-force_key_frames",
-            "expr:gte(t,n_forced*2)",
+            "expr:gte(t,n_forced*0.5)",
             "-pix_fmt",
             "yuv420p",
             "-color_range",
