@@ -28,6 +28,7 @@ export type EditorAction =
   | { type: "DELETE_ALL_BLANKS" }
   | { type: "SPLIT_AT"; time: number }
   | { type: "ADD_CUT"; range: TimeRange }
+  | { type: "SYNC_DURATION"; totalDuration: number }
   | { type: "UNDO" };
 
 const MIN_SPAN = 0.1;
@@ -429,6 +430,27 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         prev.selectedIndex,
         state.history.slice(0, -1)
       );
+    }
+
+    case "SYNC_DURATION": {
+      const nextDur = Math.max(0.1, action.totalDuration);
+      if (Math.abs(nextDur - state.totalDuration) < 0.01) return state;
+      const prevDur = state.totalDuration;
+      const synced = state.clips
+        .map((c, i) => {
+          const isLast = i === state.clips.length - 1;
+          const clampedStart = Math.min(c.start, nextDur);
+          // If the last segment touched the previous end, extend/clamp its end to the exact new end
+          // without pulling its start backward into the previous segment.
+          const nextEnd =
+            isLast && Math.abs(c.end - prevDur) < 0.05 ? nextDur : Math.min(c.end, nextDur);
+          return { ...c, start: clampedStart, end: nextEnd };
+        })
+        .filter((c) => c.end - c.start >= 0.02);
+      const nextClips = synced.length > 0 ? synced : [{ kind: "clip" as const, start: 0, end: nextDur }];
+      const nextSel =
+        state.selectedIndex !== null ? Math.min(state.selectedIndex, nextClips.length - 1) : null;
+      return withDerived(nextDur, nextClips, nextSel, state.history);
     }
 
     default:

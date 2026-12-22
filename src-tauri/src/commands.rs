@@ -23,55 +23,35 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 struct PendingRemux {
+    pending_id: Option<String>,
     cancel: AtomicBool,
     done: (Mutex<bool>, Condvar),
     seeded_clip: Option<ClipInfo>,
 }
 
 static PENDING_REMUXES: OnceLock<Mutex<HashMap<String, Arc<PendingRemux>>>> = OnceLock::new();
-static IN_FLIGHT_SAVES: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+static ACTIVE_SAVE: OnceLock<Mutex<Option<(String, ClipInfo)>>> = OnceLock::new();
 
-fn in_flight_saves() -> &'static (Mutex<usize>, Condvar) {
-    IN_FLIGHT_SAVES.get_or_init(|| (Mutex::new(0), Condvar::new()))
+fn active_save_slot() -> &'static Mutex<Option<(String, ClipInfo)>> {
+    ACTIVE_SAVE.get_or_init(|| Mutex::new(None))
 }
 
-struct InFlightSaveGuard;
+struct ActiveSaveGuard {
+    pending_id: String,
+}
 
-impl InFlightSaveGuard {
-    fn acquire() -> Self {
-        let (lock, _cvar) = in_flight_saves();
-        let mut count = lock.lock().unwrap();
-        *count += 1;
-        Self
+impl ActiveSaveGuard {
+    fn set(pending_id: String, clip: ClipInfo) -> Self {
+        *active_save_slot().lock().unwrap() = Some((pending_id.clone(), clip));
+        Self { pending_id }
     }
 }
 
-impl Drop for InFlightSaveGuard {
+impl Drop for ActiveSaveGuard {
     fn drop(&mut self) {
-        let (lock, cvar) = in_flight_saves();
-        let mut count = lock.lock().unwrap();
-        *count = count.saturating_sub(1);
-        if *count == 0 {
-            cvar.notify_all();
-        }
-    }
-}
-
-/// Waits up to `timeout` for any in-flight instant clip or manual recording save to finish
-/// writing and updating `latest_clip_path`.
-pub fn wait_for_in_flight_saves(timeout: std::time::Duration) {
-    let (lock, cvar) = in_flight_saves();
-    let deadline = std::time::Instant::now() + timeout;
-    let mut count = lock.lock().unwrap();
-    while *count > 0 {
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return;
-        }
-        let (guard, wait_res) = cvar.wait_timeout(count, deadline - now).unwrap();
-        count = guard;
-        if wait_res.timed_out() {
-            return;
+        let mut slot = active_save_slot().lock().unwrap();
+        if slot.as_ref().is_some_and(|(id, _)| id == &self.pending_id) {
+            *slot = None;
         }
     }
 }
@@ -84,8 +64,13 @@ fn normalize_clip_key(path: &Path) -> String {
     crate::sys::strip_verbatim_prefix(path).to_ascii_lowercase()
 }
 
-fn register_pending_remux(path: &Path, seeded_clip: Option<ClipInfo>) -> Arc<PendingRemux> {
+fn register_pending_remux(
+    path: &Path,
+    pending_id: Option<String>,
+    seeded_clip: Option<ClipInfo>,
+) -> Arc<PendingRemux> {
     let entry = Arc::new(PendingRemux {
+        pending_id,
         cancel: AtomicBool::new(false),
         done: (Mutex::new(false), Condvar::new()),
         seeded_clip,
@@ -229,6 +214,23 @@ pub struct ClipThumbnailReadyPayload {
 pub struct ClipSaveFailedPayload {
     pub id: String,
     pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenQuickEditorPayload {
+    pub path: String,
+    pub pending_id: Option<String>,
+    pub is_pending: bool,
+    pub clip: Option<ClipInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipReadyPayload {
+    pub pending_id: Option<String>,
+    pub path: String,
+    pub clip: Option<ClipInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -665,7 +667,6 @@ pub fn toggle_manual_recording_inner(
     let settings = state.settings.lock().unwrap().clone();
     let mut cap = state.capture.lock().unwrap();
     if cap.status().state == crate::capture::CaptureState::Recording {
-        let _save_guard = InFlightSaveGuard::acquire();
         let pending_id = next_pending_clip_id();
         let _ = app.emit(
             "clip-saving",
@@ -731,7 +732,6 @@ pub fn save_instant_clip(app: AppHandle, state: State<'_, AppState>) -> Result<S
 }
 
 pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, String> {
-    let _save_guard = InFlightSaveGuard::acquire();
     let settings = state.settings.lock().unwrap().clone();
     let pending_id = next_pending_clip_id();
 
@@ -770,6 +770,42 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         }
     };
 
+    // Publish the reserved ClipInfo immediately (<1 ms from RAM snapshot, before any HDD write)
+    // so pressing "Open clip to Editor" opens a live reserved editor with exact duration and audio tracks.
+    let pending_path_str = prepared.output_path.to_string_lossy().to_string();
+    let pending_file_name = prepared
+        .output_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Saving clip...".to_string());
+    let pending_audio_labels: Vec<String> = prepared
+        .active_tracks
+        .iter()
+        .map(|t| t.title.clone())
+        .collect();
+    let pending_clip_info = ClipInfo {
+        id: pending_id.clone(),
+        path: pending_path_str.clone(),
+        file_name: pending_file_name,
+        created_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
+        size_bytes: 0,
+        duration_secs: prepared.snapshot.duration_secs.max(0.5),
+        width: settings.width,
+        height: settings.height,
+        fps: settings.fps as f64,
+        thumbnail_path: None,
+        audio_tracks: pending_audio_labels
+            .iter()
+            .enumerate()
+            .map(|(idx, label)| crate::media::library::AudioTrackInfo {
+                track_index: idx,
+                label: label.clone(),
+                preview_path: None,
+            })
+            .collect(),
+    };
+    let active_save_guard = ActiveSaveGuard::set(pending_id.clone(), pending_clip_info);
+
     // Two-stage instant save when editor isn't auto-opening:
     // Stage 1 writes raw encoded fMP4 fragments directly from RAM (no FFmpeg delay).
     // Stage 2 silently remuxes the RAM snapshot into a clean progressive MP4 in the background.
@@ -779,15 +815,13 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
             Ok(r) => r,
             Err(e) => {
                 let err = e.to_string();
-                if is_active {
-                    let _ = app.emit(
-                        "clip-save-failed",
-                        ClipSaveFailedPayload {
-                            id: pending_id,
-                            error: err.clone(),
-                        },
-                    );
-                }
+                let _ = app.emit(
+                    "clip-save-failed",
+                    ClipSaveFailedPayload {
+                        id: pending_id,
+                        error: err.clone(),
+                    },
+                );
                 return Err(err);
             }
         }
@@ -798,15 +832,13 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
             Ok(r) => r,
             Err(e) => {
                 let err = e.to_string();
-                if is_active {
-                    let _ = app.emit(
-                        "clip-save-failed",
-                        ClipSaveFailedPayload {
-                            id: pending_id,
-                            error: err.clone(),
-                        },
-                    );
-                }
+                let _ = app.emit(
+                    "clip-save-failed",
+                    ClipSaveFailedPayload {
+                        id: pending_id,
+                        error: err.clone(),
+                    },
+                );
                 return Err(err);
             }
         };
@@ -821,10 +853,19 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         );
         let path_str = output_path.to_string_lossy().to_string();
         *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
+        drop(active_save_guard);
         let _ = app.emit(
             "clip-saved",
             ClipSavedPayload {
-                id: pending_id,
+                id: pending_id.clone(),
+                path: path_str.clone(),
+                clip: clip_info.clone(),
+            },
+        );
+        let _ = app.emit(
+            "clip-ready",
+            ClipReadyPayload {
+                pending_id: Some(pending_id),
                 path: path_str.clone(),
                 clip: clip_info,
             },
@@ -835,6 +876,11 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
     };
 
     let clip_folder = PathBuf::from(&settings.clip_folder);
+    let audio_track_labels_bg = res.audio_track_labels.clone();
+    let duration_secs_bg = res.duration_secs;
+    let width_bg = settings.width;
+    let height_bg = settings.height;
+    let fps_bg = settings.fps as f64;
     let clip_info = seed_clip_info_fast(
         &res.output_path,
         &clip_folder,
@@ -846,20 +892,24 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
     );
 
     let remux_path = res.output_path.clone();
-    let pending_entry = register_pending_remux(&remux_path, clip_info.clone());
+    let pending_entry =
+        register_pending_remux(&remux_path, Some(pending_id.clone()), clip_info.clone());
 
     let path_str = res.output_path.to_string_lossy().to_string();
     *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
+    // Clear active save only after PENDING_REMUXES is registered so the hotkey never sees a gap.
+    drop(active_save_guard);
     let _ = app.emit(
         "clip-saved",
         ClipSavedPayload {
-            id: pending_id,
+            id: pending_id.clone(),
             path: path_str.clone(),
             clip: clip_info,
         },
     );
 
     let app_bg = app.clone();
+    let pending_id_bg = pending_id.clone();
     std::thread::spawn(move || {
         let guard = PendingRemuxGuard {
             path: remux_path.clone(),
@@ -881,6 +931,23 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
             && matches!(remux_res, Ok(true) | Err(_));
         if should_prewarm {
             let clip_path_str = remux_path.to_string_lossy().to_string();
+            let ready_clip = seed_clip_info_fast(
+                &remux_path,
+                &clip_folder,
+                duration_secs_bg,
+                width_bg,
+                height_bg,
+                fps_bg,
+                audio_track_labels_bg,
+            );
+            let _ = app_bg.emit(
+                "clip-ready",
+                ClipReadyPayload {
+                    pending_id: Some(pending_id_bg),
+                    path: clip_path_str.clone(),
+                    clip: ready_clip,
+                },
+            );
             prewarm_clip_cache_with_thumb_cb(
                 &remux_path,
                 &clip_folder,
@@ -900,6 +967,21 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
             if remux_ok {
                 let _ = app_bg.emit("clips-changed", &clip_path_str);
             }
+        } else {
+            let reason = if cancelled || !remux_path.exists() {
+                "Clip was deleted while saving.".to_string()
+            } else if let Err(ref e) = remux_res {
+                e.to_string()
+            } else {
+                "Clip save was cancelled.".to_string()
+            };
+            let _ = app_bg.emit(
+                "clip-save-failed",
+                ClipSaveFailedPayload {
+                    id: pending_id_bg,
+                    error: reason,
+                },
+            );
         }
     });
 
@@ -926,8 +1008,74 @@ pub fn find_most_recent_clip_path(clip_folder: &Path) -> Option<String> {
 pub fn open_editor_for_clip(app: &AppHandle, clip_path: &str) {
     focus_main_window(app);
     if let Some(main) = app.get_webview_window("main") {
-        let _ = main.emit("open-quick-editor", clip_path);
+        let _ = main.emit(
+            "open-quick-editor",
+            OpenQuickEditorPayload {
+                path: clip_path.to_string(),
+                pending_id: None,
+                is_pending: false,
+                clip: None,
+            },
+        );
     }
+}
+
+/// Immediately opens the editor for the active in-flight save (reserved state with exact
+/// duration and audio tracks from RAM), a clip still finishing Stage 2 remux, or the latest
+/// ready clip on disk — never blocking the hotkey thread waiting for the HDD.
+pub fn open_editor_for_latest_or_pending(app: &AppHandle, state: &AppState) {
+    if let Some((pending_id, pending_clip)) = active_save_slot().lock().unwrap().clone() {
+        focus_main_window(app);
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.emit(
+                "open-quick-editor",
+                OpenQuickEditorPayload {
+                    path: pending_clip.path.clone(),
+                    pending_id: Some(pending_id),
+                    is_pending: true,
+                    clip: Some(pending_clip),
+                },
+            );
+        }
+        return;
+    }
+
+    let latest = state
+        .latest_clip_path
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(|p| Path::new(p).is_file())
+        .or_else(|| {
+            let folder = state.settings.lock().unwrap().clip_folder.clone();
+            find_most_recent_clip_path(Path::new(&folder))
+        });
+    let Some(path) = latest else {
+        return;
+    };
+
+    let pending_entry = pending_remux_map()
+        .lock()
+        .unwrap()
+        .get(&normalize_clip_key(Path::new(&path)))
+        .cloned();
+    if let Some(entry) = pending_entry {
+        focus_main_window(app);
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.emit(
+                "open-quick-editor",
+                OpenQuickEditorPayload {
+                    path,
+                    pending_id: entry.pending_id.clone(),
+                    is_pending: true,
+                    clip: entry.seeded_clip.clone(),
+                },
+            );
+        }
+        return;
+    }
+
+    open_editor_for_clip(app, &path);
 }
 
 #[tauri::command]

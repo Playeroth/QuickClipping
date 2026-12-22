@@ -5,7 +5,9 @@ import {
   type AppSettings,
   type CaptureStatus,
   type ClipInfo,
+  type ClipReadyPayload,
   type ExportResult,
+  type OpenQuickEditorPayload,
 } from "./types/ipc";
 import { ClipLibrary, type PendingClip } from "./components/ClipLibrary";
 import { QuickEditor } from "./components/QuickEditor";
@@ -18,7 +20,11 @@ export const App: React.FC = () => {
   const [pendingClips, setPendingClips] = useState<PendingClip[]>([]);
   const [loading, setLoading] = useState(false);
   const [editingContext, setEditingContext] = useState<{
+    editorKey: string;
     clip: ClipInfo;
+    isPending?: boolean;
+    pendingId?: string | null;
+    pendingError?: string | null;
     poster?: string | null;
     initialTime?: number;
     initialExportResult?: ExportResult | null;
@@ -29,6 +35,8 @@ export const App: React.FC = () => {
   const recycleQueueRef = useRef<Promise<void>>(Promise.resolve());
   const clipsRef = useRef<ClipInfo[]>([]);
   clipsRef.current = clips;
+  const readyByPendingIdRef = useRef<Map<string, ClipInfo>>(new Map());
+  const failedByPendingIdRef = useRef<Map<string, string>>(new Map());
 
   const refreshClips = useCallback(async () => {
     setLoading(true);
@@ -97,19 +105,97 @@ export const App: React.FC = () => {
     const unlistenClipSaveFailed = listen<{ id: string; error: string }>(
       "clip-save-failed",
       (event) => {
-        const { id } = event.payload;
+        const { id, error } = event.payload;
+        const msg = error || "Failed to save clip.";
+        failedByPendingIdRef.current.set(id, msg);
+        if (failedByPendingIdRef.current.size > 20) {
+          const oldest = failedByPendingIdRef.current.keys().next().value;
+          if (oldest) failedByPendingIdRef.current.delete(oldest);
+        }
         setPendingClips((prev) => prev.filter((p) => p.id !== id));
+        setEditingContext((prev) =>
+          prev && prev.isPending && prev.pendingId === id
+            ? { ...prev, pendingError: msg }
+            : prev
+        );
       }
     );
+
+    const unlistenClipReady = listen<ClipReadyPayload>("clip-ready", async (event) => {
+      const { pendingId, path, clip } = event.payload;
+      const normPath = path.toLowerCase();
+      let resolvedClip = clip ?? null;
+      if (resolvedClip) {
+        setClips((prev) => [resolvedClip!, ...prev.filter((c) => c.path.toLowerCase() !== normPath)]);
+      } else {
+        const list = await refreshClips().catch(() => [] as ClipInfo[]);
+        resolvedClip = list.find((c) => c.path.toLowerCase() === normPath) ?? null;
+      }
+      if (resolvedClip) {
+        if (pendingId) {
+          readyByPendingIdRef.current.set(pendingId, resolvedClip);
+          if (readyByPendingIdRef.current.size > 20) {
+            const oldest = readyByPendingIdRef.current.keys().next().value;
+            if (oldest) readyByPendingIdRef.current.delete(oldest);
+          }
+        }
+        setEditingContext((prev) => {
+          if (!prev) return prev;
+          const matchesId = Boolean(pendingId && prev.pendingId === pendingId);
+          const matchesPath = prev.clip.path.toLowerCase() === normPath;
+          if (!matchesId && !matchesPath) return prev;
+          if (!prev.isPending && prev.clip.id === resolvedClip!.id) return prev;
+          return {
+            ...prev,
+            clip: resolvedClip!,
+            isPending: false,
+            pendingError: null,
+          };
+        });
+      }
+    });
 
     const unlistenClips = listen<string>("clips-changed", () => {
       refreshClips().catch(() => {});
     });
 
-    const unlistenOpenEditor = listen<string>("open-quick-editor", async (event) => {
+    const unlistenOpenEditor = listen<OpenQuickEditorPayload>("open-quick-editor", async (event) => {
+      const payload = event.payload;
+      if (payload.isPending && payload.clip) {
+        const pid = payload.pendingId ?? payload.clip.id;
+        const alreadyReady = readyByPendingIdRef.current.get(pid);
+        if (alreadyReady) {
+          setEditingContext({
+            editorKey: pid,
+            clip: alreadyReady,
+            isPending: false,
+            pendingId: pid,
+            pendingError: null,
+          });
+          return;
+        }
+        const alreadyFailed = failedByPendingIdRef.current.get(pid) ?? null;
+        setEditingContext({
+          editorKey: pid,
+          clip: payload.clip,
+          isPending: true,
+          pendingId: pid,
+          pendingError: alreadyFailed,
+        });
+        return;
+      }
       const list = await refreshClips();
-      const target = list.find((c) => c.path === event.payload) ?? list[0];
-      if (target) setEditingContext({ clip: target });
+      const normTarget = payload.path.toLowerCase();
+      const target = list.find((c) => c.path.toLowerCase() === normTarget) ?? list[0];
+      if (target) {
+        setEditingContext({
+          editorKey: target.id,
+          clip: target,
+          isPending: false,
+          pendingId: null,
+          pendingError: null,
+        });
+      }
     });
 
     return () => {
@@ -119,6 +205,7 @@ export const App: React.FC = () => {
       unlistenClipSaved.then((fn) => fn());
       unlistenThumbReady.then((fn) => fn());
       unlistenClipSaveFailed.then((fn) => fn());
+      unlistenClipReady.then((fn) => fn());
       unlistenClips.then((fn) => fn());
       unlistenOpenEditor.then((fn) => fn());
     };
@@ -187,8 +274,10 @@ export const App: React.FC = () => {
   if (editingContext) {
     return (
       <QuickEditor
-        key={editingContext.clip.id}
+        key={editingContext.editorKey}
         clip={editingContext.clip}
+        isPending={Boolean(editingContext.isPending)}
+        pendingError={editingContext.pendingError ?? null}
         backHotkey={settings?.backHotkey ?? "Shift"}
         initialPoster={editingContext.poster ?? null}
         initialTime={editingContext.initialTime ?? 0}
@@ -201,7 +290,11 @@ export const App: React.FC = () => {
             setEditingContext((prev) =>
               prev && prev.clip.path === updated.path
                 ? {
+                    editorKey: prev.editorKey,
                     clip: updated,
+                    isPending: false,
+                    pendingId: null,
+                    pendingError: null,
                     poster: null,
                     initialTime: 0,
                     initialExportResult: res,
@@ -226,7 +319,11 @@ export const App: React.FC = () => {
         onRefresh={() => refreshClips().catch(() => {})}
         onEditClip={(clip, preview) =>
           setEditingContext({
+            editorKey: clip.id,
             clip,
+            isPending: false,
+            pendingId: null,
+            pendingError: null,
             poster: preview?.frameDataUrl ?? null,
             initialTime: preview?.timeSecs ?? 0,
           })

@@ -55,6 +55,8 @@ import { Kbd, SectionCard } from "./ui/primitives";
 
 interface QuickEditorProps {
   clip: ClipInfo;
+  isPending?: boolean;
+  pendingError?: string | null;
   backHotkey?: string;
   initialPoster?: string | null;
   initialTime?: number;
@@ -73,6 +75,8 @@ const MAX_TOOLS_WIDTH = 520;
 
 export const QuickEditor: React.FC<QuickEditorProps> = ({
   clip,
+  isPending = false,
+  pendingError = null,
   backHotkey = "Shift",
   initialPoster = null,
   initialTime = 0,
@@ -174,8 +178,36 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     writeStoredValue(TOOLS_COLLAPSED_KEY, configCollapsed);
   }, [configCollapsed]);
 
+  // Sync exact duration and audio track labels when a reserved editor hydrates with the saved clip,
+  // preserving every split, delete, trim, and audio slider change the user already made.
+  useEffect(() => {
+    if (isPending) return;
+    if (clip.durationSecs > 0.1) {
+      dispatch({ type: "SYNC_DURATION", totalDuration: clip.durationSecs });
+    }
+    if (clip.audioTracks.length > 0) {
+      setAudioTracks((prev) => {
+        if (prev.length === 0) {
+          return clip.audioTracks.map((t) => ({
+            trackIndex: t.trackIndex,
+            label: t.label,
+            muted: false,
+            volume: 1.0,
+          }));
+        }
+        return clip.audioTracks.map((t) => {
+          const existing = prev.find((p) => p.trackIndex === t.trackIndex);
+          return existing
+            ? { ...existing, label: t.label }
+            : { trackIndex: t.trackIndex, label: t.label, muted: false, volume: 1.0 };
+        });
+      });
+    }
+  }, [isPending, clip.id, clip.durationSecs, clip.audioTracks]);
+
   // Demux independent .m4a tracks in <50ms + generate/load cached timeline filmstrip
   useEffect(() => {
+    if (isPending) return;
     let active = true;
     setFilmstripPath(null);
     if (clip.audioTracks.length > 0) {
@@ -199,7 +231,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     return () => {
       active = false;
     };
-  }, [clip.id, clip.path, clip.durationSecs, clip.audioTracks.length]);
+  }, [isPending, clip.id, clip.path, clip.durationSecs, clip.audioTracks.length]);
 
   const blanks = useMemo(
     () =>
@@ -545,6 +577,15 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   // so clicking again copies immediately until the user makes another edit.
   const initialSignatureRef = useRef<string>(currentExportSignature);
   const initialSigSetRef = useRef(false);
+  const needsBaselineSyncRef = useRef(isPending);
+  useEffect(() => {
+    if (!needsBaselineSyncRef.current || isPending) return;
+    if (Math.abs(state.totalDuration - Math.max(0.1, clip.durationSecs)) >= 0.01) return;
+    needsBaselineSyncRef.current = false;
+    if (state.history.length === 0) {
+      initialSignatureRef.current = currentExportSignature;
+    }
+  }, [isPending, state.totalDuration, clip.durationSecs, state.history.length, currentExportSignature]);
   useEffect(() => {
     if (initialExportResult && !initialSigSetRef.current) {
       initialSigSetRef.current = true;
@@ -558,7 +599,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   // Quietly pre-bake edited clip in the background 120ms after the user stops tweaking,
   // so clicking Export & Copy swaps the file atomically and copies to clipboard almost instantly.
   useEffect(() => {
-    if (exporting || exportIsUpToDate || dragState !== null) return;
+    if (isPending || exporting || exportIsUpToDate || dragState !== null) return;
     if (currentExportSignature === initialSignatureRef.current) return;
 
     const timer = window.setTimeout(() => {
@@ -566,7 +607,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     }, 120);
 
     return () => window.clearTimeout(timer);
-  }, [exportRequest, currentExportSignature, exporting, exportIsUpToDate, dragState]);
+  }, [isPending, exportRequest, currentExportSignature, exporting, exportIsUpToDate, dragState]);
 
   // Clean up any staged pre-bake temp file when leaving the editor
   useEffect(() => {
@@ -780,32 +821,48 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                     className="pointer-events-none absolute inset-0 h-full w-full object-contain"
                   />
                 )}
-                <video
-                  ref={videoRef}
-                  src={mediaUrl(clip.path, clip.id)}
-                  poster={posterUrl ?? undefined}
-                  muted={!useEmbeddedAudio || previewMuted}
-                  playsInline
-                  onLoadedMetadata={(e) => {
-                    if (initialTime > 0 && Number.isFinite(e.currentTarget.duration)) {
-                      const clamped = Math.min(initialTime, Math.max(0, e.currentTarget.duration - 0.05));
-                      seekTo(clamped);
-                    }
-                  }}
-                  onCanPlay={() => {
-                    window.requestAnimationFrame(() => setVideoReady(true));
-                    if (!didAutoPlayRef.current) {
-                      didAutoPlayRef.current = true;
-                      play();
-                    }
-                  }}
-                  onClick={() => {
-                    if (!cutoutMode) togglePlay();
-                  }}
-                  className={`relative z-10 h-full w-full rounded-chip object-contain ${
-                    cutoutMode ? "cursor-crosshair" : "cursor-pointer"
-                  } ${videoReady && !inBlank ? "opacity-100" : "opacity-0"}`}
-                />
+                {isPending ? (
+                  <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-chip bg-black text-zinc-300">
+                    {pendingError ? (
+                      <>
+                        <p className="text-xs font-medium text-red-400">Failed to save clip</p>
+                        <p className="max-w-sm text-center text-[11px] text-zinc-500">{pendingError}</p>
+                      </>
+                    ) : (
+                      <>
+                        <div className="h-5 w-5 animate-spin rounded-full border-2 border-zinc-700 border-t-zinc-200" />
+                        <p className="text-xs font-medium text-zinc-300">Saving clip... you can edit now</p>
+                      </>
+                    )}
+                  </div>
+                ) : (
+                  <video
+                    ref={videoRef}
+                    src={mediaUrl(clip.path, clip.id)}
+                    poster={posterUrl ?? undefined}
+                    muted={!useEmbeddedAudio || previewMuted}
+                    playsInline
+                    onLoadedMetadata={(e) => {
+                      if (initialTime > 0 && Number.isFinite(e.currentTarget.duration)) {
+                        const clamped = Math.min(initialTime, Math.max(0, e.currentTarget.duration - 0.05));
+                        seekTo(clamped);
+                      }
+                    }}
+                    onCanPlay={() => {
+                      window.requestAnimationFrame(() => setVideoReady(true));
+                      if (!didAutoPlayRef.current) {
+                        didAutoPlayRef.current = true;
+                        play();
+                      }
+                    }}
+                    onClick={() => {
+                      if (!cutoutMode) togglePlay();
+                    }}
+                    className={`relative z-10 h-full w-full rounded-chip object-contain ${
+                      cutoutMode ? "cursor-crosshair" : "cursor-pointer"
+                    } ${videoReady && !inBlank ? "opacity-100" : "opacity-0"}`}
+                  />
+                )}
                 {inBlank && (
                   <div
                     onClick={() => {
@@ -1622,19 +1679,27 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                   <>
                     <button
                       onClick={handlePrimaryExportOrCopy}
+                      disabled={isPending}
                       className={cx(
-                        "flex w-full items-center justify-center gap-1.5 py-2 text-xs font-semibold",
+                        "flex w-full items-center justify-center gap-1.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60",
                         exportIsUpToDate ? ui.button.success : ui.button.primary
                       )}
                     >
                       <Copy className="h-3.5 w-3.5" />
-                      {exportIsUpToDate ? "Copy Export" : "Export & Copy"}
+                      {isPending
+                        ? pendingError
+                          ? "Save Failed"
+                          : "Saving clip..."
+                        : exportIsUpToDate
+                          ? "Copy Export"
+                          : "Export & Copy"}
                     </button>
                     <button
                       onClick={() => api.revealClipInExplorer(lastExport?.outputPath ?? clip.path)}
+                      disabled={isPending}
                       className={cx(
                         ui.button.secondary,
-                        "flex w-full items-center justify-center gap-1.5 py-1.5 text-xs font-medium"
+                        "flex w-full items-center justify-center gap-1.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
                       )}
                     >
                       <FolderOpen className="h-3.5 w-3.5" />

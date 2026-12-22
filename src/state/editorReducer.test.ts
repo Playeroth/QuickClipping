@@ -97,4 +97,27 @@ describe("editorReducer", () => {
     expect(findPlayheadTargetIndex(state.clips, 25, true)).toBe(2);
     expect(findPlayheadTargetIndex(state.clips, -1, true)).toBeNull();
   });
+
+  it("syncs final duration after a reserved save while preserving prior edits", () => {
+    let state = createInitialEditorState(30.4);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    state = editorReducer(state, { type: "DELETE_CLIP", index: 0 });
+    expect(state.clips).toEqual([
+      { kind: "blank", start: 0, end: 10 },
+      { kind: "clip", start: 10, end: 30.4 },
+    ]);
+
+    state = editorReducer(state, { type: "SYNC_DURATION", totalDuration: 30.0 });
+    expect(state.totalDuration).toBeCloseTo(30.0, 2);
+    expect(state.clips).toEqual([
+      { kind: "blank", start: 0, end: 10 },
+      { kind: "clip", start: 10, end: 30.0 },
+    ]);
+
+    // Shrinking below the last segment's start drops it cleanly without overlap and clamps selection
+    const selectedTail = editorReducer(state, { type: "SELECT_CLIP", index: 1 });
+    const shrunk = editorReducer(selectedTail, { type: "SYNC_DURATION", totalDuration: 9.5 });
+    expect(shrunk.clips).toEqual([{ kind: "blank", start: 0, end: 9.5 }]);
+    expect(shrunk.selectedIndex).toBe(0);
+  });
 });

@@ -118,6 +118,19 @@ export interface AudioDeviceInfo {
   name: string;
 }
 
+export interface OpenQuickEditorPayload {
+  path: string;
+  pendingId?: string | null;
+  isPending: boolean;
+  clip?: ClipInfo | null;
+}
+
+export interface ClipReadyPayload {
+  pendingId?: string | null;
+  path: string;
+  clip?: ClipInfo | null;
+}
+
 /** Builds a Windows WebView2 custom-protocol URL served by `register_asynchronous_uri_scheme_protocol("media")`. */
 export function mediaUrl(filePath: string, cacheKey?: string): string {
   const base = `http://media.localhost/file?path=${encodeURIComponent(filePath)}`;
