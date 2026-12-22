@@ -290,7 +290,7 @@ export const App: React.FC = () => {
             setEditingContext((prev) =>
               prev && prev.clip.path === updated.path
                 ? {
-                    editorKey: prev.editorKey,
+                    editorKey: updated.id,
                     clip: updated,
                     isPending: false,
                     pendingId: null,

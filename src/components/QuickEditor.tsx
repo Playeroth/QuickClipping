@@ -188,10 +188,12 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     writeStoredValue(TOOLS_COLLAPSED_KEY, configCollapsed);
   }, [configCollapsed]);
 
-  // Sync exact duration and audio track labels when a reserved editor hydrates with the saved clip,
-  // preserving every split, delete, trim, and audio slider change the user already made.
+  // Sync exact duration and audio track labels ONLY when a reserved editor hydrates from
+  // isPending -> ready, preserving every split, delete, trim, and audio slider change.
+  const pendingHydrationRef = useRef(isPending);
   useEffect(() => {
-    if (isPending) return;
+    if (isPending || !pendingHydrationRef.current) return;
+    pendingHydrationRef.current = false;
     if (clip.durationSecs > 0.1) {
       dispatch({ type: "SYNC_DURATION", totalDuration: clip.durationSecs });
     }

@@ -447,7 +447,10 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
           return { ...c, start: clampedStart, end: nextEnd };
         })
         .filter((c) => c.end - c.start >= 0.02);
-      const nextClips = synced.length > 0 ? synced : [{ kind: "clip" as const, start: 0, end: nextDur }];
+      const hasClip = synced.some((c) => c.kind === "clip");
+      const nextClips = hasClip
+        ? synced
+        : [{ kind: "clip" as const, start: 0, end: nextDur }];
       const nextSel =
         state.selectedIndex !== null ? Math.min(state.selectedIndex, nextClips.length - 1) : null;
       return withDerived(nextDur, nextClips, nextSel, state.history);

@@ -114,10 +114,10 @@ describe("editorReducer", () => {
       { kind: "clip", start: 10, end: 30.0 },
     ]);
 
-    // Shrinking below the last segment's start drops it cleanly without overlap and clamps selection
+    // Shrinking past the only remaining clip falls back to a full clip instead of a blank-only timeline
     const selectedTail = editorReducer(state, { type: "SELECT_CLIP", index: 1 });
     const shrunk = editorReducer(selectedTail, { type: "SYNC_DURATION", totalDuration: 9.5 });
-    expect(shrunk.clips).toEqual([{ kind: "blank", start: 0, end: 9.5 }]);
+    expect(shrunk.clips).toEqual([{ kind: "clip", start: 0, end: 9.5 }]);
     expect(shrunk.selectedIndex).toBe(0);
   });
 });
