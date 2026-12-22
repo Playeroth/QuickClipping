@@ -597,11 +597,19 @@ impl CaptureEngine {
                     match stdout.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
+                            let (tee_active, need_init) = {
+                                let tee_guard = tee_arc.lock().unwrap();
+                                match *tee_guard {
+                                    Some(ref tee) => (true, !tee.wrote_init),
+                                    None => (false, false),
+                                }
+                            };
                             let (completed, init_opt) = {
                                 let mut rb = rb_arc.lock().unwrap();
-                                match rb.push_stream_bytes(&buf[..n]) {
+                                match rb.push_stream_bytes_with_tee(&buf[..n], tee_active) {
                                     Ok(frags) => {
-                                        let init = rb.has_init().then(|| rb.init_segment().to_vec());
+                                        let init = (need_init && rb.has_init())
+                                            .then(|| rb.init_segment().to_vec());
                                         (frags, init)
                                     }
                                     Err(e) => {

@@ -29,6 +29,7 @@ export type EditorAction =
   | { type: "SPLIT_AT"; time: number }
   | { type: "ADD_CUT"; range: TimeRange }
   | { type: "SYNC_DURATION"; totalDuration: number }
+  | { type: "RESET_CLIP"; totalDuration: number }
   | { type: "UNDO" };
 
 const MIN_SPAN = 0.1;
@@ -263,8 +264,14 @@ function subtractCutFromClips(clips: TimelineItem[], cut: TimeRange): TimelineIt
 
 export function editorReducer(state: EditorState, action: EditorAction): EditorState {
   switch (action.type) {
-    case "SELECT_CLIP":
-      return withDerived(state.totalDuration, state.clips, action.index, state.history);
+    case "SELECT_CLIP": {
+      const clampedSel =
+        action.index !== null && action.index >= 0 && action.index < state.clips.length
+          ? action.index
+          : null;
+      if (clampedSel === state.selectedIndex) return state;
+      return { ...state, selectedIndex: clampedSel };
+    }
 
     case "TRIM_CLIP_START": {
       const idx = action.index;
@@ -454,6 +461,11 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       const nextSel =
         state.selectedIndex !== null ? Math.min(state.selectedIndex, nextClips.length - 1) : null;
       return withDerived(nextDur, nextClips, nextSel, state.history);
+    }
+
+    case "RESET_CLIP": {
+      const dur = Math.max(0.1, action.totalDuration);
+      return withDerived(dur, [{ kind: "clip", start: 0, end: dur }], 0, []);
     }
 
     default:

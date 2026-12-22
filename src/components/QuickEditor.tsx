@@ -99,7 +99,11 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     }))
   );
   const [soloIndices, setSoloIndices] = useState<number[]>([]);
-  const [audioPreviewPaths, setAudioPreviewPaths] = useState<string[]>([]);
+  const [audioPreviewPaths, setAudioPreviewPaths] = useState<string[]>(() => {
+    const pre = clip.audioTracks.map((t) => t.previewPath);
+    return pre.length > 0 && pre.every((p): p is string => Boolean(p)) ? pre : [];
+  });
+  const [audioPreviewFailed, setAudioPreviewFailed] = useState(false);
   const [filmstripPath, setFilmstripPath] = useState<string | null>(null);
   const [videoReady, setVideoReady] = useState(false);
   const didAutoPlayRef = useRef(false);
@@ -191,9 +195,12 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   // Sync exact duration and audio track labels ONLY when a reserved editor hydrates from
   // isPending -> ready, preserving every split, delete, trim, and audio slider change.
   const pendingHydrationRef = useRef(isPending);
+  const lastSyncedClipIdRef = useRef(clip.id);
+  const pendingPostExportSyncRef = useRef(false);
   useEffect(() => {
     if (isPending || !pendingHydrationRef.current) return;
     pendingHydrationRef.current = false;
+    lastSyncedClipIdRef.current = clip.id;
     if (clip.durationSecs > 0.1) {
       dispatch({ type: "SYNC_DURATION", totalDuration: clip.durationSecs });
     }
@@ -217,21 +224,47 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     }
   }, [isPending, clip.id, clip.durationSecs, clip.audioTracks]);
 
-  // Demux independent .m4a tracks in <50ms + generate/load cached timeline filmstrip
+  // Demux independent .m4a tracks (split from filmstrip so duration updates never reload audio blobs)
+  useEffect(() => {
+    if (isPending) return;
+    setAudioPreviewFailed(false);
+    if (clip.audioTracks.length === 0) {
+      setAudioPreviewPaths((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    const pre = clip.audioTracks.map((t) => t.previewPath);
+    if (pre.every((p): p is string => Boolean(p))) {
+      setAudioPreviewPaths((prev) =>
+        prev.length === pre.length && prev.every((p, i) => p === pre[i]) ? prev : pre
+      );
+      return;
+    }
+    let active = true;
+    api
+      .prepareAudioPreviews(clip.path, clip.id, clip.audioTracks.length)
+      .then((paths) => {
+        if (!active) return;
+        setAudioPreviewFailed(false);
+        setAudioPreviewPaths((prev) =>
+          prev.length === paths.length && prev.every((p, i) => p === paths[i]) ? prev : paths
+        );
+      })
+      .catch(() => {
+        if (active) {
+          setAudioPreviewFailed(true);
+          setAudioPreviewPaths((prev) => (prev.length === 0 ? prev : []));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [isPending, clip.id, clip.path, clip.audioTracks.length]);
+
+  // Generate/load cached timeline filmstrip independently from audio track loading
   useEffect(() => {
     if (isPending) return;
     let active = true;
     setFilmstripPath(null);
-    if (clip.audioTracks.length > 0) {
-      api
-        .prepareAudioPreviews(clip.path, clip.id, clip.audioTracks.length)
-        .then((paths) => {
-          if (active) setAudioPreviewPaths(paths);
-        })
-        .catch(() => {
-          if (active) setAudioPreviewPaths([]);
-        });
-    }
     api
       .getTimelineFilmstrip(clip.path, clip.id, clip.durationSecs, 20)
       .then((stripPath) => {
@@ -243,7 +276,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     return () => {
       active = false;
     };
-  }, [isPending, clip.id, clip.path, clip.durationSecs, clip.audioTracks.length]);
+  }, [isPending, clip.id, clip.path, clip.durationSecs]);
 
   const blanks = useMemo(
     () =>
@@ -263,6 +296,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       videoPath: clip.path,
       audioPreviewPaths,
       audioTracks,
+      hasAudioTracks: clip.audioTracks.length > 0 && !audioPreviewFailed,
       timeline: state.timeline,
       blanks,
       playableStart,
@@ -295,29 +329,38 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     }
   }, [currentTime, state.selectedIndex, state.clips, dragState]);
 
-  // Update exact compression plan preview from Rust whenever timeline/audio/target changes
+  // Update exact compression plan preview from Rust whenever timeline/mute/target changes (debounced)
+  const audioMuteSig = useMemo(
+    () => audioTracks.map((t) => `${t.trackIndex}:${t.muted || t.volume <= 0.001 ? 0 : 1}`).join(","),
+    [audioTracks]
+  );
+  const latestAudioTracksForPlanRef = useRef(audioTracks);
+  latestAudioTracksForPlanRef.current = audioTracks;
   useEffect(() => {
     let active = true;
-    api
-      .previewCompressionPlan({
-        timeline: state.timeline,
-        audioTracks,
-        targetMb,
-        allowAutoDownscale,
-        sourceWidth: clip.width,
-        sourceHeight: clip.height,
-        sourceFps: clip.fps,
-      })
-      .then((p) => {
-        if (active) setPlan(p);
-      })
-      .catch(() => {
-        if (active) setPlan(null);
-      });
+    const timer = window.setTimeout(() => {
+      api
+        .previewCompressionPlan({
+          timeline: state.timeline,
+          audioTracks: latestAudioTracksForPlanRef.current,
+          targetMb,
+          allowAutoDownscale,
+          sourceWidth: clip.width,
+          sourceHeight: clip.height,
+          sourceFps: clip.fps,
+        })
+        .then((p) => {
+          if (active) setPlan(p);
+        })
+        .catch(() => {
+          if (active) setPlan(null);
+        });
+    }, 60);
     return () => {
       active = false;
+      window.clearTimeout(timer);
     };
-  }, [state.timeline, audioTracks, targetMb, allowAutoDownscale, clip.width, clip.height, clip.fps]);
+  }, [state.timeline, audioMuteSig, targetMb, allowAutoDownscale, clip.width, clip.height, clip.fps]);
 
   // Listen for live FFmpeg export progress events
   useEffect(() => {
@@ -333,9 +376,20 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   useBackHotkey({ hotkey: backHotkey, onTrigger: onBack });
 
   // Editor keyboard shortcuts: Space (Play/Pause), W (Split), S (Delete all blanks), Q/E (Trim), D/Del (Delete), Ctrl+Z (Undo)
+  const latestKeyStateRef = useRef({
+    currentTime,
+    clips: state.clips,
+    selectedIndex: state.selectedIndex,
+  });
+  latestKeyStateRef.current = {
+    currentTime,
+    clips: state.clips,
+    selectedIndex: state.selectedIndex,
+  };
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+      const { currentTime: curTime, clips: curClips, selectedIndex: curSel } = latestKeyStateRef.current;
 
       if (e.code === "Space") {
         e.preventDefault();
@@ -343,32 +397,32 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       } else if (e.key.toLowerCase() === "w" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         allowBlankTargetRef.current = false;
-        dispatch({ type: "SPLIT_AT", time: currentTime });
+        dispatch({ type: "SPLIT_AT", time: curTime });
       } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         allowBlankTargetRef.current = false;
         dispatch({ type: "DELETE_ALL_BLANKS" });
       } else if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        const clipIdx = state.clips.findIndex(
+        const clipIdx = curClips.findIndex(
           (c) =>
-            currentTime >= c.start &&
-            currentTime <= c.end &&
+            curTime >= c.start &&
+            curTime <= c.end &&
             (c.kind === "clip" || allowBlankTargetRef.current)
         );
         if (clipIdx >= 0) {
-          dispatch({ type: "TRIM_CLIP_START", index: clipIdx, value: currentTime });
+          dispatch({ type: "TRIM_CLIP_START", index: clipIdx, value: curTime });
         }
       } else if (e.key.toLowerCase() === "e" && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        const clipIdx = state.clips.findIndex(
+        const clipIdx = curClips.findIndex(
           (c) =>
-            currentTime >= c.start &&
-            currentTime <= c.end &&
+            curTime >= c.start &&
+            curTime <= c.end &&
             (c.kind === "clip" || allowBlankTargetRef.current)
         );
         if (clipIdx >= 0) {
-          dispatch({ type: "TRIM_CLIP_END", index: clipIdx, value: currentTime });
+          dispatch({ type: "TRIM_CLIP_END", index: clipIdx, value: curTime });
         }
       } else if (e.key.toLowerCase() === "z" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
@@ -377,13 +431,13 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         (e.key === "Delete" ||
           e.key === "Backspace" ||
           (e.key.toLowerCase() === "d" && !e.ctrlKey && !e.metaKey && !e.altKey)) &&
-        state.selectedIndex !== null
+        curSel !== null
       ) {
-        const idx = state.selectedIndex;
-        const target = state.clips[idx];
+        const idx = curSel;
+        const target = curClips[idx];
         const canDeleteTarget =
           target &&
-          (target.kind === "blank" || state.clips.filter((c) => c.kind === "clip").length > 1);
+          (target.kind === "blank" || curClips.filter((c) => c.kind === "clip").length > 1);
         if (canDeleteTarget) {
           e.preventDefault();
           autoSelectActiveRef.current = true;
@@ -397,7 +451,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [togglePlay, currentTime, state.selectedIndex, state.clips]);
+  }, [togglePlay]);
 
   const ripple = useMemo(() => buildRippleLayout(state.clips), [state.clips]);
   const totalDur = Math.max(0.1, state.totalDuration);
@@ -605,21 +659,87 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     }
   }, [initialExportResult, currentExportSignature]);
 
+  // Keep audio track list synced when an in-place export finishes and refreshClips() delivers the
+  // new clip.id — only resetting signatures/mix if the user hasn't already started editing again.
+  const latestPostExportRef = useRef({
+    currentExportSignature,
+    timeline: state.timeline,
+    targetMb,
+    allowAutoDownscale,
+    useCpuTwoPass,
+  });
+  latestPostExportRef.current = {
+    currentExportSignature,
+    timeline: state.timeline,
+    targetMb,
+    allowAutoDownscale,
+    useCpuTwoPass,
+  };
+  useEffect(() => {
+    if (isPending || clip.id === lastSyncedClipIdRef.current) return;
+    lastSyncedClipIdRef.current = clip.id;
+    if (!pendingPostExportSyncRef.current) return;
+    pendingPostExportSyncRef.current = false;
+
+    const snap = latestPostExportRef.current;
+    const isStillPristine = snap.currentExportSignature === initialSignatureRef.current;
+    if (!isStillPristine) {
+      // User already made a new edit while refreshClips() was running — keep their edits intact
+      // and only reconcile track count/labels if the export mixed tracks down.
+      setAudioTracks((prev) =>
+        clip.audioTracks.map((t) => {
+          const existing = prev.find((p) => p.trackIndex === t.trackIndex);
+          return existing
+            ? { ...existing, label: t.label }
+            : { trackIndex: t.trackIndex, label: t.label, muted: false, volume: 1.0 };
+        })
+      );
+      return;
+    }
+
+    const freshTracks = clip.audioTracks.map((t) => ({
+      trackIndex: t.trackIndex,
+      label: t.label,
+      muted: false,
+      volume: 1.0,
+    }));
+    setAudioTracks(freshTracks);
+    setSoloIndices([]);
+    const freshSig = JSON.stringify({
+      timeline: snap.timeline,
+      audioTracks: freshTracks,
+      targetMb: snap.targetMb,
+      allowAutoDownscale: snap.allowAutoDownscale,
+      useCpuTwoPass: snap.useCpuTwoPass,
+      cutouts: [],
+    });
+    initialSignatureRef.current = freshSig;
+    setLastExportSignature(freshSig);
+  }, [isPending, clip.id, clip.audioTracks]);
+
   const exportIsUpToDate =
     lastExport !== null && lastExportSignature === currentExportSignature;
 
-  // Quietly pre-bake edited clip in the background 120ms after the user stops tweaking,
+  // Quietly pre-bake edited clip in the background after the user stops tweaking,
   // so clicking Export & Copy swaps the file atomically and copies to clipboard almost instantly.
   useEffect(() => {
-    if (isPending || exporting || exportIsUpToDate || dragState !== null) return;
+    if (isPending || exporting || exportIsUpToDate || dragState !== null || cutoutDrag !== null) return;
     if (currentExportSignature === initialSignatureRef.current) return;
 
     const timer = window.setTimeout(() => {
       api.prebakeExport(exportRequest, currentExportSignature).catch(() => {});
-    }, 120);
+    }, 150);
 
     return () => window.clearTimeout(timer);
-  }, [isPending, exportRequest, currentExportSignature, exporting, exportIsUpToDate, dragState]);
+  }, [
+    isPending,
+    exportRequest,
+    currentExportSignature,
+    exporting,
+    exportIsUpToDate,
+    dragState,
+    cutoutDrag,
+  ]);
 
   // Clean up any staged pre-bake temp file when leaving the editor
   useEffect(() => {
@@ -658,6 +778,32 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       };
       setLastExport(res);
       setLastExportSignature(sigAtStart);
+      // Cleanly reset the editor timeline and cutouts to match the newly saved in-place clip
+      // without remounting QuickEditor (keeps UI instant and avoids blank-only timeline clamping).
+      if (res.outputPath === clip.path) {
+        const freshDur = Math.max(0.1, res.keptDurationSecs);
+        const freshTimeline = { totalDuration: freshDur, trimStart: 0, trimEnd: freshDur, cuts: [] };
+        const freshTracks = audioTracks.map((t) => ({ ...t, muted: false, volume: 1.0 }));
+        dispatch({ type: "RESET_CLIP", totalDuration: freshDur });
+        setAudioTracks(freshTracks);
+        setSoloIndices([]);
+        setCutouts([]);
+        setDraftCutout(null);
+        setCutoutDrag(null);
+        setCutoutMode(false);
+        pendingPostExportSyncRef.current = true;
+        const resetSig = JSON.stringify({
+          timeline: freshTimeline,
+          audioTracks: freshTracks,
+          targetMb,
+          allowAutoDownscale,
+          useCpuTwoPass,
+          cutouts: [],
+        });
+        initialSignatureRef.current = resetSig;
+        setLastExportSignature(resetSig);
+        seekTo(0);
+      }
       onExportComplete(res);
     } catch (err) {
       setExportError(String(err));
@@ -886,7 +1032,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                   <video
                     ref={videoRef}
                     src={mediaUrl(clip.path, clip.id)}
-                    poster={posterUrl ?? undefined}
                     muted={!useEmbeddedAudio || previewMuted}
                     playsInline
                     onLoadedMetadata={(e) => {

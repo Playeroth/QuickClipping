@@ -124,7 +124,7 @@ pub fn run() {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
 
-            std::thread::spawn(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 let clip_folder = {
                     let state = app.state::<AppState>();
                     let folder = state.settings.lock().unwrap().clip_folder.clone();

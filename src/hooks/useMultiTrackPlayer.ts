@@ -5,6 +5,7 @@ interface UseMultiTrackPlayerArgs {
   videoPath: string;
   audioPreviewPaths: string[];
   audioTracks: AudioTrackMix[];
+  hasAudioTracks?: boolean;
   timeline: EditTimeline;
   blanks: TimeRange[];
   playableStart: number;
@@ -32,6 +33,7 @@ export function useMultiTrackPlayer({
   videoPath,
   audioPreviewPaths,
   audioTracks,
+  hasAudioTracks,
   timeline,
   blanks,
   playableStart,
@@ -223,7 +225,7 @@ export function useMultiTrackPlayer({
   // (also silences preview audio while playhead is inside a blank space)
   useEffect(() => {
     const masterVol = computeBoostGain(previewVolume);
-    const embedded = audioPreviewPaths.length === 0;
+    const embedded = !(hasAudioTracks ?? audioPreviewPaths.length > 0);
     const effectiveMuted = previewMuted || inBlank;
 
     audioElsRef.current.forEach((el, idx) => {
@@ -313,28 +315,35 @@ export function useMultiTrackPlayer({
       syncAudioTime(v.currentTime, true, false);
     };
 
-    v.play().catch(() => {});
     playingRef.current = true;
     setPlaying(true);
+    v.play().catch(() => {
+      if (playSessionRef.current === session) {
+        cancelPendingAudioStart();
+        playingRef.current = false;
+        setPlaying(false);
+      }
+    });
 
     // If video is still decoding the seek target (or buffering), wait until it arrives
     // before starting audio so audio doesn't race ahead and then get rewound (briefly
     // duplicated) by drift sync.
     if (v.seeking || v.readyState < 3) {
-      const eventName = v.seeking ? "seeked" : "canplay";
       let started = false;
       const cleanup = () => {
-        v.removeEventListener(eventName, onReady);
+        v.removeEventListener("seeked", onReady);
+        v.removeEventListener("canplay", onReady);
       };
       const onReady = () => {
-        if (started) return;
+        if (started || v.seeking || v.readyState < 3) return;
         started = true;
         cleanup();
         cancelPendingAudioStartRef.current = null;
         startAudioSynced();
       };
       cancelPendingAudioStartRef.current = cleanup;
-      v.addEventListener(eventName, onReady);
+      v.addEventListener("seeked", onReady);
+      v.addEventListener("canplay", onReady);
     } else {
       startAudioSynced();
     }
@@ -377,7 +386,7 @@ export function useMultiTrackPlayer({
           const insideBlank = isTimeInRanges(t, blanks);
           if (!insideBlank) {
             const activeCut = timeline.cuts.find(
-              (c) => t >= c.start && t < c.end - 0.03 && !isTimeInRanges(t, blanks)
+              (c) => t >= c.start && t < c.end - 0.03
             );
             if (activeCut) {
               // Jump to the next non-cut boundary (which may be a blank or a clip)
@@ -439,6 +448,6 @@ export function useMultiTrackPlayer({
     play,
     pause,
     togglePlay,
-    useEmbeddedAudio: audioPreviewPaths.length === 0,
+    useEmbeddedAudio: !(hasAudioTracks ?? audioPreviewPaths.length > 0),
   };
 }

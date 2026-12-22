@@ -128,6 +128,15 @@ impl GopRingBuffer {
     /// Feeds raw bytes from FFmpeg's fragmented MP4 stdout stream.
     /// Returns the list of newly completed `moof+mdat` fragments (useful for teeing to manual recording).
     pub fn push_stream_bytes(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>, RingBufferError> {
+        self.push_stream_bytes_with_tee(data, true)
+    }
+
+    /// Like `push_stream_bytes`, but skips cloning completed fragments when `tee_active` is false.
+    pub fn push_stream_bytes_with_tee(
+        &mut self,
+        data: &[u8],
+        tee_active: bool,
+    ) -> Result<Vec<Vec<u8>>, RingBufferError> {
         self.pending_stream.extend_from_slice(data);
         let mut completed_for_tee = Vec::new();
 
@@ -191,7 +200,9 @@ impl GopRingBuffer {
                 b"moof" => {
                     if self.in_fragment && !self.pending_fragment.is_empty() {
                         let finished = std::mem::take(&mut self.pending_fragment);
-                        completed_for_tee.push(finished.clone());
+                        if tee_active {
+                            completed_for_tee.push(finished.clone());
+                        }
                         self.push_completed_fragment(finished, self.default_fragment_secs);
                     }
                     self.pending_fragment.extend_from_slice(&mp4_box);
@@ -202,7 +213,9 @@ impl GopRingBuffer {
                     if self.in_fragment {
                         let finished = std::mem::take(&mut self.pending_fragment);
                         self.in_fragment = false;
-                        completed_for_tee.push(finished.clone());
+                        if tee_active {
+                            completed_for_tee.push(finished.clone());
+                        }
                         self.push_completed_fragment(finished, self.default_fragment_secs);
                     }
                 }

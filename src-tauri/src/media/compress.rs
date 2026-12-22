@@ -888,7 +888,7 @@ where
                     exit_status = Some(st);
                     break;
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(_) => break,
             }
         }

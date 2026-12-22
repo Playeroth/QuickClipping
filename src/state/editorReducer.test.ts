@@ -120,4 +120,27 @@ describe("editorReducer", () => {
     expect(shrunk.clips).toEqual([{ kind: "clip", start: 0, end: 9.5 }]);
     expect(shrunk.selectedIndex).toBe(0);
   });
+
+  it("keeps timeline reference stable on SELECT_CLIP and cleanly resets on RESET_CLIP", () => {
+    let state = createInitialEditorState(20);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    const prevTimeline = state.timeline;
+    const prevClips = state.clips;
+
+    // Selecting the same index returns the exact state reference
+    expect(editorReducer(state, { type: "SELECT_CLIP", index: state.selectedIndex })).toBe(state);
+
+    // Selecting another segment preserves clips & timeline references
+    const selected = editorReducer(state, { type: "SELECT_CLIP", index: 0 });
+    expect(selected.selectedIndex).toBe(0);
+    expect(selected.timeline).toBe(prevTimeline);
+    expect(selected.clips).toBe(prevClips);
+
+    // RESET_CLIP produces a single clean clip with empty history
+    const reset = editorReducer(selected, { type: "RESET_CLIP", totalDuration: 12.5 });
+    expect(reset.totalDuration).toBeCloseTo(12.5, 2);
+    expect(reset.clips).toEqual([{ kind: "clip", start: 0, end: 12.5 }]);
+    expect(reset.selectedIndex).toBe(0);
+    expect(reset.history).toEqual([]);
+  });
 });

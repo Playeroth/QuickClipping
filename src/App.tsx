@@ -35,6 +35,9 @@ export const App: React.FC = () => {
   const recycleQueueRef = useRef<Promise<void>>(Promise.resolve());
   const clipsRef = useRef<ClipInfo[]>([]);
   clipsRef.current = clips;
+  const editingOpenRef = useRef(false);
+  editingOpenRef.current = editingContext !== null;
+  const openEditorSeqRef = useRef(0);
   const readyByPendingIdRef = useRef<Map<string, ClipInfo>>(new Map());
   const failedByPendingIdRef = useRef<Map<string, string>>(new Map());
 
@@ -56,12 +59,12 @@ export const App: React.FC = () => {
     refreshClips().catch(() => {});
 
     const poll = setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || editingOpenRef.current) return;
       api.getCaptureStatus().then(setStatus).catch(() => {});
     }, 1000);
 
     const onVisibilityChange = () => {
-      if (!document.hidden) {
+      if (!document.hidden && !editingOpenRef.current) {
         api.getCaptureStatus().then(setStatus).catch(() => {});
       }
     };
@@ -160,6 +163,7 @@ export const App: React.FC = () => {
     });
 
     const unlistenOpenEditor = listen<OpenQuickEditorPayload>("open-quick-editor", async (event) => {
+      const seq = ++openEditorSeqRef.current;
       const payload = event.payload;
       if (payload.isPending && payload.clip) {
         const pid = payload.pendingId ?? payload.clip.id;
@@ -184,8 +188,21 @@ export const App: React.FC = () => {
         });
         return;
       }
-      const list = await refreshClips();
       const normTarget = payload.path.toLowerCase();
+      const cached =
+        clipsRef.current.find((c) => c.path.toLowerCase() === normTarget) ?? null;
+      if (cached) {
+        setEditingContext({
+          editorKey: cached.id,
+          clip: cached,
+          isPending: false,
+          pendingId: null,
+          pendingError: null,
+        });
+        return;
+      }
+      const list = await refreshClips();
+      if (openEditorSeqRef.current !== seq) return;
       const target = list.find((c) => c.path.toLowerCase() === normTarget) ?? list[0];
       if (target) {
         setEditingContext({
@@ -290,7 +307,7 @@ export const App: React.FC = () => {
             setEditingContext((prev) =>
               prev && prev.clip.path === updated.path
                 ? {
-                    editorKey: updated.id,
+                    editorKey: prev.editorKey,
                     clip: updated,
                     isPending: false,
                     pendingId: null,

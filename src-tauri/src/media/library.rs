@@ -383,11 +383,13 @@ pub fn ensure_timeline_filmstrip(
 
     let mut cmd = hidden_command(ffmpeg_exe);
     cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-    // Keyframe-only decode is only safe when there are enough 2s GOP keyframes (>=22) to fill all tiles
-    if dur >= 45.0 {
+    // With 0.5s GOP keyframes, clips >= 10s already have ~20+ keyframes for fast nokey filmstrip decode.
+    // Fall back to full decode if a sparse-GOP legacy clip fails to produce the strip.
+    let use_nokey = dur >= 10.0;
+    if use_nokey {
         cmd.args(["-skip_frame", "nokey"]);
     }
-    let output = cmd
+    let mut output = cmd
         .arg("-i")
         .arg(clip_path)
         .args(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", &vf, "-q:v", "5"])
@@ -395,7 +397,18 @@ pub fn ensure_timeline_filmstrip(
         .stderr(Stdio::piped())
         .output()?;
 
-    if !output.status.success() || !tmp_path.exists() {
+    if use_nokey && (!output.status.success() || !is_non_empty_file(&tmp_path)) {
+        let _ = fs::remove_file(&tmp_path);
+        output = hidden_command(ffmpeg_exe)
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(clip_path)
+            .args(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", &vf, "-q:v", "5"])
+            .arg(&tmp_path)
+            .stderr(Stdio::piped())
+            .output()?;
+    }
+
+    if !output.status.success() || !is_non_empty_file(&tmp_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(LibraryError::ProbeFailed(
             String::from_utf8_lossy(&output.stderr).to_string(),
@@ -614,13 +627,8 @@ pub fn prewarm_clip_cache_with_thumb_cb<F>(
     let key = clip_cache_key(clip_path, size_bytes, modified_ms);
 
     let probe = load_or_probe(clip_path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
-    if let Some(thumb) =
-        ensure_thumbnail(clip_path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs)
-    {
-        on_thumb(&key, &thumb);
-    }
 
-    // Filmstrip and audio demux are independent read-only passes — run them concurrently.
+    // Thumbnail, filmstrip, and audio demux are independent read-only passes — run all 3 concurrently.
     let audio_count = probe.audio_track_labels.len();
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -643,6 +651,11 @@ pub fn prewarm_clip_cache_with_thumb_cb<F>(
                     audio_count,
                 );
             });
+        }
+        if let Some(thumb) =
+            ensure_thumbnail(clip_path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs)
+        {
+            on_thumb(&key, &thumb);
         }
     });
 }
@@ -687,8 +700,6 @@ pub fn ensure_preview_audio_tracks(
             "-vn",
             "-c:a",
             "copy",
-            "-movflags",
-            "+faststart",
         ])
         .arg(tmp);
     }

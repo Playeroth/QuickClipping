@@ -926,9 +926,7 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         drop(guard);
 
         let remux_ok = matches!(remux_res, Ok(true));
-        let should_prewarm = !cancelled
-            && remux_path.exists()
-            && matches!(remux_res, Ok(true) | Err(_));
+        let should_prewarm = !cancelled && remux_path.exists() && remux_ok;
         if should_prewarm {
             let clip_path_str = remux_path.to_string_lossy().to_string();
             let ready_clip = seed_clip_info_fast(
@@ -948,6 +946,7 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
                     clip: ready_clip,
                 },
             );
+            let _ = app_bg.emit("clips-changed", &clip_path_str);
             prewarm_clip_cache_with_thumb_cb(
                 &remux_path,
                 &clip_folder,
@@ -964,9 +963,6 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
                     );
                 },
             );
-            if remux_ok {
-                let _ = app_bg.emit("clips-changed", &clip_path_str);
-            }
         } else {
             let reason = if cancelled || !remux_path.exists() {
                 "Clip was deleted while saving.".to_string()
@@ -1362,6 +1358,10 @@ pub async fn export_clip(
                             }
                         } else if state.export_cancel.load(Ordering::SeqCst) {
                             return Err("Export cancelled.".to_string());
+                        } else if let Err(ref e) = outcome {
+                            if e != "superseded" {
+                                return Err(e.clone());
+                            }
                         }
                         break;
                     }
@@ -1373,15 +1373,22 @@ pub async fn export_clip(
 
             if let Some(hit) = ready_hit {
                 if is_non_empty_file(&hit.temp_path) {
-                    replace_file_atomically(&hit.temp_path, &orig_output)
-                        .map_err(|e| e.to_string())?;
+                    let temp_path = hit.temp_path;
+                    let orig_out_clone = orig_output.clone();
+                    let do_copy = copy_to_clipboard;
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        replace_file_atomically(&temp_path, &orig_out_clone)
+                            .map_err(|e| e.to_string())?;
+                        if do_copy {
+                            copy_file_to_clipboard(&orig_out_clone).map_err(|e| e.to_string())?;
+                        }
+                        Ok(())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??;
                     let mut result = hit.result;
                     result.output_path = orig_output.to_string_lossy().to_string();
                     spawn_prewarm_clip_cache(orig_output.clone(), clip_folder);
-                    if copy_to_clipboard {
-                        copy_file_to_clipboard(Path::new(&result.output_path))
-                            .map_err(|e| e.to_string())?;
-                    }
                     let _ = app.emit("export-progress", 1.0_f32);
                     let _ = app.emit("clips-changed", &result.output_path);
                     return Ok(result);
@@ -1425,13 +1432,25 @@ pub async fn export_clip(
     };
 
     if let Some(tmp) = temp_output {
-        replace_file_atomically(&tmp, &orig_output).map_err(|e| e.to_string())?;
+        let orig_out_clone = orig_output.clone();
+        let do_copy = copy_to_clipboard;
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            replace_file_atomically(&tmp, &orig_out_clone).map_err(|e| e.to_string())?;
+            if do_copy {
+                copy_file_to_clipboard(&orig_out_clone).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         result.output_path = orig_output.to_string_lossy().to_string();
         spawn_prewarm_clip_cache(orig_output.clone(), clip_folder);
-    }
-
-    if copy_to_clipboard {
-        copy_file_to_clipboard(Path::new(&result.output_path)).map_err(|e| e.to_string())?;
+    } else if copy_to_clipboard {
+        let out_copy = PathBuf::from(&result.output_path);
+        tokio::task::spawn_blocking(move || copy_file_to_clipboard(&out_copy))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
     }
     let _ = app.emit("clips-changed", &result.output_path);
     Ok(result)

@@ -105,7 +105,8 @@ pub fn replace_file_atomically_cancellable(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<()> {
     let mut last_err = None;
-    for _ in 0..max_attempts.max(1) {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
         if let Some(flag) = cancel {
             if flag.load(std::sync::atomic::Ordering::Acquire) || !dst.exists() {
                 return Err(std::io::Error::new(
@@ -118,7 +119,9 @@ pub fn replace_file_atomically_cancellable(
             Ok(()) => return Ok(()),
             Err(e) => {
                 last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if attempt + 1 < attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
             }
         }
     }
