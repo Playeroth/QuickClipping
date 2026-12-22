@@ -126,7 +126,17 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   const [cutoutMode, setCutoutMode] = useState(false);
   const [cutouts, setCutouts] = useState<CutoutRect[]>([]);
   const [draftCutout, setDraftCutout] = useState<CutoutRect | null>(null);
-  const [cutoutDragOrigin, setCutoutDragOrigin] = useState<{ startX: number; startY: number } | null>(null);
+  const [cutoutDrag, setCutoutDrag] = useState<
+    | { kind: "draw"; startX: number; startY: number }
+    | { kind: "move"; index: number; startX: number; startY: number; orig: CutoutRect }
+    | {
+        kind: "resize";
+        index: number;
+        edge: "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
+        orig: CutoutRect;
+      }
+    | null
+  >(null);
 
   const [dragState, setDragState] = useState<
     | { kind: "playhead"; wasPlaying: boolean }
@@ -690,30 +700,61 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
   const snapEdge = (v: number) => (v <= 0.025 ? 0 : v >= 0.975 ? 1 : v);
 
-  // Window-level drag tracking for cutout drawing so releasing outside the video box never gets stuck
+  // Window-level drag tracking for cutout drawing, moving, and resizing (never gets stuck outside video box)
   useEffect(() => {
-    if (!cutoutDragOrigin) return;
+    if (!cutoutDrag) return;
     let latest: CutoutRect | null = null;
+    const MIN_SIZE = 0.015;
     const onMove = (e: MouseEvent) => {
       const vr = getVideoContentRect();
       if (!vr) return;
       const nx = snapEdge(Math.max(0, Math.min(1, (e.clientX - vr.left) / vr.width)));
       const ny = snapEdge(Math.max(0, Math.min(1, (e.clientY - vr.top) / vr.height)));
-      latest = {
-        x: Math.min(cutoutDragOrigin.startX, nx),
-        y: Math.min(cutoutDragOrigin.startY, ny),
-        w: Math.abs(nx - cutoutDragOrigin.startX),
-        h: Math.abs(ny - cutoutDragOrigin.startY),
-      };
-      setDraftCutout(latest);
+
+      if (cutoutDrag.kind === "draw") {
+        latest = {
+          x: Math.min(cutoutDrag.startX, nx),
+          y: Math.min(cutoutDrag.startY, ny),
+          w: Math.abs(nx - cutoutDrag.startX),
+          h: Math.abs(ny - cutoutDrag.startY),
+        };
+        setDraftCutout(latest);
+      } else if (cutoutDrag.kind === "move") {
+        const rawX = (e.clientX - vr.left) / vr.width;
+        const rawY = (e.clientY - vr.top) / vr.height;
+        const dx = rawX - cutoutDrag.startX;
+        const dy = rawY - cutoutDrag.startY;
+        const maxX = Math.max(0, 1 - cutoutDrag.orig.w);
+        const maxY = Math.max(0, 1 - cutoutDrag.orig.h);
+        let x = Math.max(0, Math.min(maxX, cutoutDrag.orig.x + dx));
+        let y = Math.max(0, Math.min(maxY, cutoutDrag.orig.y + dy));
+        if (x <= 0.025) x = 0;
+        else if (x + cutoutDrag.orig.w >= 0.975) x = maxX;
+        if (y <= 0.025) y = 0;
+        else if (y + cutoutDrag.orig.h >= 0.975) y = maxY;
+        const moved: CutoutRect = { x, y, w: cutoutDrag.orig.w, h: cutoutDrag.orig.h };
+        setCutouts((prev) => prev.map((c, i) => (i === cutoutDrag.index ? moved : c)));
+      } else {
+        const { orig, edge } = cutoutDrag;
+        let left = orig.x;
+        let top = orig.y;
+        let right = orig.x + orig.w;
+        let bottom = orig.y + orig.h;
+        if (edge.includes("w")) left = Math.min(right - MIN_SIZE, nx);
+        if (edge.includes("e")) right = Math.max(left + MIN_SIZE, nx);
+        if (edge.includes("n")) top = Math.min(bottom - MIN_SIZE, ny);
+        if (edge.includes("s")) bottom = Math.max(top + MIN_SIZE, ny);
+        const resized: CutoutRect = { x: left, y: top, w: right - left, h: bottom - top };
+        setCutouts((prev) => prev.map((c, i) => (i === cutoutDrag.index ? resized : c)));
+      }
     };
     const onUp = () => {
-      if (latest && latest.w >= 0.015 && latest.h >= 0.015) {
+      if (cutoutDrag.kind === "draw" && latest && latest.w >= MIN_SIZE && latest.h >= MIN_SIZE) {
         const finalized = latest;
         setCutouts((prev) => [...prev, finalized]);
       }
       setDraftCutout(null);
-      setCutoutDragOrigin(null);
+      setCutoutDrag(null);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
@@ -723,7 +764,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       window.removeEventListener("mouseup", onUp);
       window.removeEventListener("blur", onUp);
     };
-  }, [cutoutDragOrigin, clip.width, clip.height]);
+  }, [cutoutDrag, clip.width, clip.height]);
 
   const isFullSideCutout = (c: CutoutRect) => {
     const x1 = c.x + c.w;
@@ -743,7 +784,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         if (cutoutMode) {
           setCutoutMode(false);
           setDraftCutout(null);
-          setCutoutDragOrigin(null);
+          setCutoutDrag(null);
         } else if (zoomedPreview) {
           setZoomedPreview(false);
         }
@@ -791,20 +832,24 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         {/* Left: Video Preview + Compact Filmstrip Timeline Dock */}
         <div className="flex min-w-0 flex-1 flex-col">
           {/* Video Preview Canvas (Poster stays solidly underneath until decoded video paints to eliminate 1-frame black flicker) */}
-          <div className={`relative flex min-h-0 flex-1 items-center justify-center bg-black ${zoomedPreview ? "p-0" : "p-3"}`}>
+          <div
+            onMouseDown={(e) => {
+              if (!cutoutMode || e.button !== 0) return;
+              const vr = getVideoContentRect();
+              if (!vr) return;
+              e.preventDefault();
+              const nx = snapEdge(Math.max(0, Math.min(1, (e.clientX - vr.left) / vr.width)));
+              const ny = snapEdge(Math.max(0, Math.min(1, (e.clientY - vr.top) / vr.height)));
+              setCutoutDrag({ kind: "draw", startX: nx, startY: ny });
+              setDraftCutout({ x: nx, y: ny, w: 0, h: 0 });
+            }}
+            className={`relative flex min-h-0 flex-1 items-center justify-center bg-black ${
+              zoomedPreview ? "p-0" : "p-3"
+            } ${cutoutMode ? "cursor-crosshair" : ""}`}
+          >
             <div
               ref={videoBoxRef}
-              onMouseDown={(e) => {
-                if (!cutoutMode || e.button !== 0) return;
-                const vr = getVideoContentRect();
-                if (!vr) return;
-                e.preventDefault();
-                const nx = snapEdge(Math.max(0, Math.min(1, (e.clientX - vr.left) / vr.width)));
-                const ny = snapEdge(Math.max(0, Math.min(1, (e.clientY - vr.top) / vr.height)));
-                setCutoutDragOrigin({ startX: nx, startY: ny });
-                setDraftCutout({ x: nx, y: ny, w: 0, h: 0 });
-              }}
-              className={`relative flex h-full w-full items-center justify-center ${cutoutMode ? "cursor-crosshair" : ""}`}
+              className="relative flex h-full w-full items-center justify-center"
             >
               <div
                 className="relative"
@@ -872,12 +917,34 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                   />
                 )}
 
-                {/* Live Cutout Overlays (black boxes + auto-crop indicators) */}
+                {/* Live Cutout Overlays (black boxes + move/resize handles + auto-crop indicators) */}
                 {cutouts.map((c, idx) => {
                   const autoCrop = isFullSideCutout(c);
+                  const startResize = (
+                    edge: "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se"
+                  ) => (e: React.MouseEvent) => {
+                    if (e.button !== 0) return;
+                    e.stopPropagation();
+                    e.preventDefault();
+                    setCutoutDrag({ kind: "resize", index: idx, edge, orig: { ...c } });
+                  };
                   return (
                     <div
                       key={idx}
+                      onMouseDown={(e) => {
+                        if (!cutoutMode || e.button !== 0) return;
+                        const vr = getVideoContentRect();
+                        if (!vr) return;
+                        e.stopPropagation();
+                        e.preventDefault();
+                        setCutoutDrag({
+                          kind: "move",
+                          index: idx,
+                          startX: (e.clientX - vr.left) / vr.width,
+                          startY: (e.clientY - vr.top) / vr.height,
+                          orig: { ...c },
+                        });
+                      }}
                       style={{
                         left: `${c.x * 100}%`,
                         top: `${c.y * 100}%`,
@@ -886,12 +953,21 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                       }}
                       className={`group/cutout absolute z-20 bg-black ${
                         cutoutMode
-                          ? "border border-dashed border-zinc-400/80"
+                          ? "cursor-move border border-dashed border-zinc-400/80 hover:border-white"
                           : "pointer-events-none"
                       }`}
                     >
                       {cutoutMode && (
                         <>
+                          {/* Edge & corner resize handles */}
+                          <div onMouseDown={startResize("n")} className="absolute -top-1.5 left-1.5 right-1.5 h-3 cursor-ns-resize" />
+                          <div onMouseDown={startResize("s")} className="absolute -bottom-1.5 left-1.5 right-1.5 h-3 cursor-ns-resize" />
+                          <div onMouseDown={startResize("w")} className="absolute -left-1.5 bottom-1.5 top-1.5 w-3 cursor-ew-resize" />
+                          <div onMouseDown={startResize("e")} className="absolute -right-1.5 bottom-1.5 top-1.5 w-3 cursor-ew-resize" />
+                          <div onMouseDown={startResize("nw")} className="absolute -left-2 -top-2 h-4 w-4 cursor-nwse-resize" />
+                          <div onMouseDown={startResize("ne")} className="absolute -right-2 -top-2 h-4 w-4 cursor-nesw-resize" />
+                          <div onMouseDown={startResize("sw")} className="absolute -bottom-2 -left-2 h-4 w-4 cursor-nesw-resize" />
+                          <div onMouseDown={startResize("se")} className="absolute -bottom-2 -right-2 h-4 w-4 cursor-nwse-resize" />
                           {autoCrop && (
                             <span className="pointer-events-none absolute left-1 top-1 rounded-[2px] bg-zinc-800/90 px-1 py-0.5 text-[9px] font-medium text-zinc-200">
                               Auto-Crop
@@ -904,7 +980,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                               setCutouts((prev) => prev.filter((_, i) => i !== idx));
                             }}
                             title="Remove cutout"
-                            className="absolute right-1 top-1 flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
+                            className="absolute right-1 top-1 z-10 flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
                           >
                             <X className="h-3 w-3" />
                           </button>
@@ -929,6 +1005,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
             {/* Bottom-right Zoom / Fill-Window toggle button */}
             <button
+              onMouseDown={(e) => e.stopPropagation()}
               onClick={() => setZoomedPreview((z) => !z)}
               title={zoomedPreview ? "Exit Zoom (Esc)" : "Zoom Preview"}
               className="absolute bottom-2 right-2 z-30 flex h-7 w-7 items-center justify-center rounded-control bg-zinc-900/85 text-zinc-300 shadow transition hover:bg-zinc-800 hover:text-white"
