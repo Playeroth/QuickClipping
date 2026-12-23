@@ -866,6 +866,129 @@ pub fn run_wasapi_pipe_writer(
     }
 }
 
+/// Optional framed binary PCM sink used during manual recording in zero-copy NVENC mode.
+#[cfg(windows)]
+pub struct ManualAudioSink {
+    pub file: std::io::BufWriter<std::fs::File>,
+    pub has_audio: bool,
+}
+
+/// Zero-copy-mode WASAPI capture loop: writes non-silent 48 kHz stereo s16 PCM directly into
+/// `PcmRingBuffer` (keyed by exact `chunk_index`, 0 bytes stored for silence) and optionally into
+/// a framed manual-recording log. Runs at `THREAD_PRIORITY_BELOW_NORMAL` with zero named pipes.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_wasapi_ring_writer(
+    mode: WasapiMode,
+    mic_enabled: bool,
+    mic_device_id: Option<String>,
+    slot: Arc<AudioSlotState>,
+    ring: Arc<Mutex<super::pcm_ring::PcmRingBuffer>>,
+    manual_sink: Arc<Mutex<Option<ManualAudioSink>>>,
+    stop_flag: Arc<AtomicBool>,
+    start_instant: Instant,
+) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    let _com = ComGuard::init_mta();
+
+    let mut out_bytes = [0u8; CHUNK_BYTES];
+    let mut pcm_buf = PcmChunkBuffer::new();
+    let mut active_pid = slot.pid.load(Ordering::Relaxed);
+    let mut active_exe = slot
+        .app
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|a| a.exe_lower.clone());
+    let mut client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
+    let mut last_retry = Instant::now();
+
+    let mut chunk_index: u64 = 0;
+    while !stop_flag.load(Ordering::Relaxed) {
+        if matches!(
+            mode,
+            WasapiMode::SystemLoopbackExclude | WasapiMode::IsolatedAppInclude
+        ) {
+            let latest_pid = slot.pid.load(Ordering::Relaxed);
+            if latest_pid != active_pid {
+                active_pid = latest_pid;
+                let latest_exe = slot
+                    .app
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|a| a.exe_lower.clone());
+                // Clear stale PCM if this slot was reassigned to a different application
+                if latest_exe != active_exe {
+                    active_exe = latest_exe;
+                    ring.lock().unwrap().clear();
+                }
+                pcm_buf = PcmChunkBuffer::new();
+                client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
+                last_retry = Instant::now();
+            }
+        }
+
+        if client.is_none() && last_retry.elapsed() >= Duration::from_secs(2) {
+            let should_retry = match mode {
+                WasapiMode::Microphone => mic_enabled,
+                WasapiMode::IsolatedAppInclude => active_pid != 0,
+                WasapiMode::SystemLoopbackExclude => true,
+            };
+            if should_retry {
+                client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
+            }
+            last_retry = Instant::now();
+        }
+
+        let target_time = start_instant + Duration::from_millis((chunk_index + 1) * CHUNK_MS);
+        let now = Instant::now();
+        if target_time > now {
+            std::thread::sleep((target_time - now).min(Duration::from_millis(CHUNK_MS)));
+        }
+
+        if let Some(ref mut cap) = client {
+            if cap.drain_into(pcm_buf.queue_mut()).is_err() {
+                client = None;
+            }
+        }
+
+        if let Some(peak) = pcm_buf.pop_chunk(&mut out_bytes) {
+            if peak > AUDIBLE_PEAK_THRESHOLD {
+                let elapsed_ms = (start_instant.elapsed().as_millis() as u64).max(1);
+                slot.last_active_ms.store(elapsed_ms, Ordering::Relaxed);
+                slot.active_in_manual.store(true, Ordering::Relaxed);
+                ring.lock().unwrap().push_chunk(chunk_index, &out_bytes);
+                let mut sink_guard = manual_sink.lock().unwrap();
+                if let Some(ref mut sink) = *sink_guard {
+                    if super::pcm_ring::append_framed_pcm_chunk(
+                        &mut sink.file,
+                        chunk_index,
+                        &out_bytes,
+                    )
+                    .is_ok()
+                    {
+                        sink.has_audio = true;
+                    }
+                }
+            } else {
+                ring.lock().unwrap().advance_clock(chunk_index);
+            }
+        } else {
+            ring.lock().unwrap().advance_clock(chunk_index);
+        }
+
+        chunk_index += 1;
+    }
+}
+
 #[cfg(windows)]
 struct ActiveWasapiCapture {
     _client: windows::Win32::Media::Audio::IAudioClient,

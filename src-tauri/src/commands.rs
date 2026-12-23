@@ -300,6 +300,7 @@ pub fn save_settings(
         || guard.bitrate_kbps != clean.bitrate_kbps
         || guard.mic_enabled != clean.mic_enabled
         || guard.mic_device_id != clean.mic_device_id
+        || guard.capture_cursor != clean.capture_cursor
         || guard.replay_buffer_secs != clean.replay_buffer_secs;
     *guard = clean.clone();
     drop(guard);
@@ -778,18 +779,14 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Saving clip...".to_string());
-    let pending_audio_labels: Vec<String> = prepared
-        .active_tracks
-        .iter()
-        .map(|t| t.title.clone())
-        .collect();
+    let pending_audio_labels: Vec<String> = prepared.audio_track_labels.clone();
     let pending_clip_info = ClipInfo {
         id: pending_id.clone(),
         path: pending_path_str.clone(),
         file_name: pending_file_name,
         created_ms: chrono::Utc::now().timestamp_millis().max(0) as u64,
         size_bytes: 0,
-        duration_secs: prepared.snapshot.duration_secs.max(0.5),
+        duration_secs: prepared.duration_secs.max(0.5),
         width: settings.width,
         height: settings.height,
         fps: settings.fps as f64,
@@ -806,10 +803,9 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
     };
     let active_save_guard = ActiveSaveGuard::set(pending_id.clone(), pending_clip_info);
 
-    // Two-stage instant save when editor isn't auto-opening:
-    // Stage 1 writes raw encoded fMP4 fragments directly from RAM (no FFmpeg delay).
-    // Stage 2 silently remuxes the RAM snapshot into a clean progressive MP4 in the background.
-    let use_two_stage = !settings.auto_open_editor;
+    // Zero-copy NVENC mode always uses a single fast FFmpeg mux (-c:v copy + AAC on audible tracks).
+    // Legacy FFmpeg fallback keeps two-stage instant flush when editor isn't auto-opening.
+    let use_two_stage = !settings.auto_open_editor && prepared.supports_two_stage();
     let res = if use_two_stage {
         match prepared.flush_raw_instant() {
             Ok(r) => r,
@@ -870,8 +866,11 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
                 clip: clip_info,
             },
         );
+        let _ = app.emit("clips-changed", &path_str);
         spawn_prewarm_clip_cache_with_event(app.clone(), output_path, clip_folder);
-        open_editor_for_clip(app, &path_str);
+        if settings.auto_open_editor {
+            open_editor_for_clip(app, &path_str);
+        }
         return Ok(path_str);
     };
 

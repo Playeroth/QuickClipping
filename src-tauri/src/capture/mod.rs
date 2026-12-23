@@ -1,4 +1,7 @@
 pub mod audio;
+#[cfg(windows)]
+pub mod nvenc;
+pub mod pcm_ring;
 pub mod ring_buffer;
 pub mod video;
 
@@ -9,9 +12,12 @@ use audio::{
     resolve_root_ancestor_pid, AudioSlotState, DiscoveredAudioApp, ProcessEntry, WasapiMode,
     MAX_APP_AUDIO_SLOTS,
 };
+use pcm_ring::{frame_index_to_chunk_index, framed_pcm_log_to_wav, PcmRingBuffer, PcmSnapshot};
 use ring_buffer::{
-    remux_fmp4_file_to_mp4, remux_fmp4_fragments_to_mp4, remux_fmp4_fragments_to_mp4_cancellable,
-    write_fmp4_fragments_to_file, FlushResult, GopRingBuffer, RemuxAudioTrack, RingBufferSnapshot,
+    mux_h264_and_pcm_to_mp4, mux_h264_file_and_wavs_to_mp4, remux_fmp4_file_to_mp4,
+    remux_fmp4_fragments_to_mp4, remux_fmp4_fragments_to_mp4_cancellable,
+    write_fmp4_fragments_to_file, FlushResult, GopRingBuffer, H264GopRingBuffer, H264GopSnapshot,
+    RemuxAudioTrack, RingBufferSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -25,47 +31,91 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Zero-copy snapshot prepared under the capture lock so FFmpeg remux runs completely lock-free.
+enum PreparedPayload {
+    Fmp4 {
+        snapshot: RingBufferSnapshot,
+        active_tracks: Vec<RemuxAudioTrack>,
+    },
+    NvencZeroCopy {
+        video: H264GopSnapshot,
+        audio_tracks: Vec<(String, PcmSnapshot)>,
+    },
+}
+
+/// Zero-copy snapshot prepared under the capture lock so FFmpeg remux/mux runs completely lock-free.
 pub struct PreparedInstantClip {
     pub output_path: PathBuf,
-    pub snapshot: RingBufferSnapshot,
-    pub active_tracks: Vec<RemuxAudioTrack>,
+    pub duration_secs: f64,
+    pub audio_track_labels: Vec<String>,
+    payload: PreparedPayload,
 }
 
 impl PreparedInstantClip {
+    /// Returns `true` only for the legacy FFmpeg fMP4 fallback path (zero-copy mode uses a single fast mux).
+    pub fn supports_two_stage(&self) -> bool {
+        matches!(self.payload, PreparedPayload::Fmp4 { .. })
+    }
+
     pub fn finish(self) -> Result<FlushResult, CaptureError> {
-        let res = remux_fmp4_fragments_to_mp4(
-            crate::sys::ffmpeg_exe(),
-            &self.snapshot,
-            &self.output_path,
-            Some(&self.active_tracks),
-        )?;
-        Ok(res)
+        match self.payload {
+            PreparedPayload::Fmp4 {
+                snapshot,
+                active_tracks,
+            } => Ok(remux_fmp4_fragments_to_mp4(
+                crate::sys::ffmpeg_exe(),
+                &snapshot,
+                &self.output_path,
+                Some(&active_tracks),
+            )?),
+            PreparedPayload::NvencZeroCopy {
+                video,
+                audio_tracks,
+            } => Ok(mux_h264_and_pcm_to_mp4(
+                crate::sys::ffmpeg_exe(),
+                &video,
+                &audio_tracks,
+                &self.output_path,
+            )?),
+        }
     }
 
-    /// Stage 1 instant save: writes the encoded fMP4 fragments straight from RAM to disk
-    /// with zero FFmpeg spawn or pipe overhead.
+    /// Stage 1 instant save (legacy FFmpeg fallback only): writes encoded fMP4 fragments straight from RAM.
     pub fn flush_raw_instant(&self) -> Result<FlushResult, CaptureError> {
-        let mut res = write_fmp4_fragments_to_file(&self.snapshot, &self.output_path)?;
-        res.audio_track_labels = self
-            .active_tracks
-            .iter()
-            .map(|t| t.title.clone())
-            .collect();
-        Ok(res)
+        match &self.payload {
+            PreparedPayload::Fmp4 {
+                snapshot,
+                active_tracks,
+            } => {
+                let mut res = write_fmp4_fragments_to_file(snapshot, &self.output_path)?;
+                res.audio_track_labels = active_tracks.iter().map(|t| t.title.clone()).collect();
+                Ok(res)
+            }
+            PreparedPayload::NvencZeroCopy { .. } => Err(CaptureError::RingBuffer(
+                ring_buffer::RingBufferError::RemuxFailed(
+                    "Two-stage raw flush is only supported in FFmpeg fallback mode".to_string(),
+                ),
+            )),
+        }
     }
 
-    /// Stage 2 background remux: converts the RAM snapshot into a clean progressive MP4
-    /// and atomically swaps it into place unless cancelled or deleted.
+    /// Stage 2 background remux (legacy FFmpeg fallback only).
     pub fn remux_in_background_from_ram(self, cancel: &AtomicBool) -> Result<bool, CaptureError> {
-        let res = remux_fmp4_fragments_to_mp4_cancellable(
-            crate::sys::ffmpeg_exe(),
-            &self.snapshot,
-            &self.output_path,
-            Some(&self.active_tracks),
-            cancel,
-        )?;
-        Ok(res.is_some())
+        match self.payload {
+            PreparedPayload::Fmp4 {
+                snapshot,
+                active_tracks,
+            } => {
+                let res = remux_fmp4_fragments_to_mp4_cancellable(
+                    crate::sys::ffmpeg_exe(),
+                    &snapshot,
+                    &self.output_path,
+                    Some(&active_tracks),
+                    cancel,
+                )?;
+                Ok(res.is_some())
+            }
+            PreparedPayload::NvencZeroCopy { .. } => Ok(false),
+        }
     }
 }
 
@@ -219,16 +269,77 @@ struct ManualTeeState {
     fragment_count: usize,
 }
 
+#[cfg(windows)]
+struct ManualNvencMeta {
+    h264_path: PathBuf,
+    final_path: PathBuf,
+    mic_log_path: PathBuf,
+    app_log_paths: Vec<PathBuf>,
+    fps: u32,
+    started_at: Instant,
+}
+
+#[cfg(windows)]
+struct FileCleanupGuard {
+    paths: Vec<PathBuf>,
+    disarmed: bool,
+}
+
+#[cfg(windows)]
+impl FileCleanupGuard {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            disarmed: false,
+        }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FileCleanupGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            for p in &self.paths {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
 struct RunningSession {
     stop_flag: Arc<AtomicBool>,
-    child: Child,
+    child: Option<Child>,
+    video_alive: Option<Arc<AtomicBool>>,
+    is_zero_copy: bool,
+    fps: u32,
     threads: Vec<JoinHandle<()>>,
 }
 
 pub struct CaptureEngine {
     state: CaptureState,
     ring_buffer: Arc<Mutex<GopRingBuffer>>,
+    h264_ring: Arc<Mutex<H264GopRingBuffer>>,
+    mic_pcm_ring: Arc<Mutex<PcmRingBuffer>>,
+    app_pcm_rings: Vec<Arc<Mutex<PcmRingBuffer>>>,
     manual_tee: Arc<Mutex<Option<ManualTeeState>>>,
+    #[cfg(windows)]
+    manual_video_sink: Arc<Mutex<Option<video::ManualVideoSink>>>,
+    #[cfg(windows)]
+    manual_mic_sink: Arc<Mutex<Option<audio::ManualAudioSink>>>,
+    #[cfg(windows)]
+    manual_app_sinks: Vec<Arc<Mutex<Option<audio::ManualAudioSink>>>>,
+    #[cfg(windows)]
+    force_manual_idr: Arc<AtomicBool>,
+    #[cfg(windows)]
+    manual_nvenc_meta: Option<ManualNvencMeta>,
     mic_slot: Arc<AudioSlotState>,
     app_slots: Vec<Arc<AudioSlotState>>,
     session_start: Option<Instant>,
@@ -247,6 +358,13 @@ impl CaptureEngine {
         let app_slots = (0..MAX_APP_AUDIO_SLOTS)
             .map(|_| Arc::new(AudioSlotState::new()))
             .collect();
+        let app_pcm_rings = (0..MAX_APP_AUDIO_SLOTS)
+            .map(|_| Arc::new(Mutex::new(PcmRingBuffer::new(150.0))))
+            .collect();
+        #[cfg(windows)]
+        let manual_app_sinks = (0..MAX_APP_AUDIO_SLOTS)
+            .map(|_| Arc::new(Mutex::new(None)))
+            .collect();
         Self {
             state: CaptureState::Idle,
             ring_buffer: Arc::new(Mutex::new(GopRingBuffer::new(
@@ -254,7 +372,24 @@ impl CaptureEngine {
                 512 * 1024 * 1024,
                 0.5,
             ))),
+            h264_ring: Arc::new(Mutex::new(H264GopRingBuffer::new(
+                60,
+                150.0,
+                512 * 1024 * 1024,
+            ))),
+            mic_pcm_ring: Arc::new(Mutex::new(PcmRingBuffer::new(150.0))),
+            app_pcm_rings,
             manual_tee: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            manual_video_sink: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            manual_mic_sink: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            manual_app_sinks,
+            #[cfg(windows)]
+            force_manual_idr: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            manual_nvenc_meta: None,
             mic_slot: Arc::new(AudioSlotState::with_label("microphone", "Microphone")),
             app_slots,
             session_start: None,
@@ -276,16 +411,45 @@ impl CaptureEngine {
     }
 
     pub fn status(&self) -> CaptureStatus {
-        let rb = self.ring_buffer.lock().unwrap();
-        let tee = self.manual_tee.lock().unwrap();
-        let manual_secs = tee
+        let is_zero_copy = self
+            .session
+            .as_ref()
+            .map(|s| s.is_zero_copy)
+            .unwrap_or(false);
+
+        let (buffered_secs, buffered_bytes) = if is_zero_copy {
+            let h264 = self.h264_ring.lock().unwrap();
+            let mut total_b = h264.buffered_bytes();
+            let dur = h264.buffered_duration_secs();
+            drop(h264);
+            total_b += self.mic_pcm_ring.lock().unwrap().buffered_bytes();
+            for r in &self.app_pcm_rings {
+                total_b += r.lock().unwrap().buffered_bytes();
+            }
+            (dur, total_b)
+        } else {
+            let rb = self.ring_buffer.lock().unwrap();
+            (rb.buffered_duration_secs(), rb.buffered_bytes())
+        };
+
+        let mut manual_secs = self
+            .manual_tee
+            .lock()
+            .unwrap()
             .as_ref()
             .map(|t| t.started_at.elapsed().as_secs_f64())
             .unwrap_or(0.0);
+        #[cfg(windows)]
+        if manual_secs == 0.0 {
+            if let Some(ref meta) = self.manual_nvenc_meta {
+                manual_secs = meta.started_at.elapsed().as_secs_f64();
+            }
+        }
+
         CaptureStatus {
             state: self.state,
-            buffered_secs: rb.buffered_duration_secs(),
-            buffered_mb: (rb.buffered_bytes() as f64) / 1_000_000.0,
+            buffered_secs,
+            buffered_mb: (buffered_bytes as f64) / 1_000_000.0,
             manual_recording_secs: manual_secs,
             last_error: self.last_error.lock().unwrap().clone(),
         }
@@ -355,6 +519,21 @@ impl CaptureEngine {
             rb.clear();
             rb.update_limits(settings.replay_buffer_secs as f64, max_bytes);
         }
+        {
+            let mut h264 = self.h264_ring.lock().unwrap();
+            h264.clear();
+            h264.update_limits(settings.fps, settings.replay_buffer_secs as f64, max_bytes);
+        }
+        {
+            let mut mic_r = self.mic_pcm_ring.lock().unwrap();
+            mic_r.clear();
+            mic_r.update_max_duration(settings.replay_buffer_secs as f64);
+        }
+        for r in &self.app_pcm_rings {
+            let mut guard = r.lock().unwrap();
+            guard.clear();
+            guard.update_max_duration(settings.replay_buffer_secs as f64);
+        }
 
         // Reset slot state for fresh session
         self.mic_slot.last_active_ms.store(0, Ordering::Relaxed);
@@ -371,6 +550,152 @@ impl CaptureEngine {
         // Initial discovery of all active audio apps (auto-prioritizing foreground game + Discord)
         let (procs, discovered) = discover_audio_apps();
         assign_audio_slots(&self.app_slots, &discovered, &procs, 0, evict_silence_ms, false);
+
+        // Primary path on NVIDIA GPUs: true zero-copy D3D11 -> NVENC + sparse PCM rings (0 FFmpeg processes while gaming)
+        #[cfg(windows)]
+        if nvenc::is_available() {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let video_alive = Arc::new(AtomicBool::new(false));
+            let start_instant = Instant::now();
+            self.session_start = Some(start_instant);
+            let mut threads = Vec::new();
+
+            // Zero-copy GPU video thread
+            {
+                let sf = Arc::clone(&stop_flag);
+                let h264_ring = Arc::clone(&self.h264_ring);
+                let manual_sink = Arc::clone(&self.manual_video_sink);
+                let force_idr = Arc::clone(&self.force_manual_idr);
+                let alive = Arc::clone(&video_alive);
+                let err_arc = Arc::clone(&self.last_error);
+                let (w, h, fps, bitrate, capture_cursor) = (
+                    settings.width,
+                    settings.height,
+                    settings.fps,
+                    settings.bitrate_kbps,
+                    settings.capture_cursor,
+                );
+                threads.push(std::thread::spawn(move || {
+                    video::run_video_nvenc_loop(
+                        w,
+                        h,
+                        fps,
+                        bitrate,
+                        capture_cursor,
+                        h264_ring,
+                        manual_sink,
+                        force_idr,
+                        alive,
+                        err_arc,
+                        sf,
+                        start_instant,
+                    );
+                }));
+            }
+
+            // Track 0: Microphone sparse PCM ring writer
+            {
+                let sf = Arc::clone(&stop_flag);
+                let mic_en = settings.mic_enabled;
+                let mic_id = settings.mic_device_id.clone();
+                let slot = Arc::clone(&self.mic_slot);
+                let ring = Arc::clone(&self.mic_pcm_ring);
+                let manual_sink = Arc::clone(&self.manual_mic_sink);
+                threads.push(std::thread::spawn(move || {
+                    audio::run_wasapi_ring_writer(
+                        WasapiMode::Microphone,
+                        mic_en,
+                        mic_id,
+                        slot,
+                        ring,
+                        manual_sink,
+                        sf,
+                        start_instant,
+                    );
+                }));
+            }
+
+            // Tracks 1..=8: Auto-isolated per-app Process Loopback sparse PCM ring writers
+            for i in 0..MAX_APP_AUDIO_SLOTS {
+                let sf = Arc::clone(&stop_flag);
+                let slot = Arc::clone(&self.app_slots[i]);
+                let ring = Arc::clone(&self.app_pcm_rings[i]);
+                let manual_sink = Arc::clone(&self.manual_app_sinks[i]);
+                threads.push(std::thread::spawn(move || {
+                    audio::run_wasapi_ring_writer(
+                        WasapiMode::IsolatedAppInclude,
+                        false,
+                        None,
+                        slot,
+                        ring,
+                        manual_sink,
+                        sf,
+                        start_instant,
+                    );
+                }));
+            }
+
+            // Audio session watcher thread (same discovery rules)
+            {
+                let sf = Arc::clone(&stop_flag);
+                let slots = self.app_slots.clone();
+                let manual_sink_ref = Arc::clone(&self.manual_video_sink);
+                threads.push(std::thread::spawn(move || {
+                    while !sf.load(Ordering::Relaxed) {
+                        for _ in 0..12 {
+                            if sf.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                        let (procs, discovered) = discover_audio_apps();
+                        let now_ms = start_instant.elapsed().as_millis() as u64;
+                        let is_manual = manual_sink_ref.lock().unwrap().is_some();
+                        assign_audio_slots(
+                            &slots,
+                            &discovered,
+                            &procs,
+                            now_ms,
+                            evict_silence_ms,
+                            is_manual,
+                        );
+                    }
+                }));
+            }
+
+            // Wait briefly for D3D11 + NVENC init; if it fails cleanly, fall through to FFmpeg fallback
+            let mut nvenc_ready = false;
+            for _ in 0..60 {
+                if video_alive.load(Ordering::Acquire) {
+                    nvenc_ready = true;
+                    break;
+                }
+                if self.last_error.lock().unwrap().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            if nvenc_ready {
+                self.session = Some(RunningSession {
+                    stop_flag,
+                    child: None,
+                    video_alive: Some(video_alive),
+                    is_zero_copy: true,
+                    fps: settings.fps,
+                    threads,
+                });
+                self.state = CaptureState::Buffering;
+                return Ok(());
+            }
+
+            // NVENC failed to initialize (e.g. non-NVIDIA primary display) -> cleanly tear down and fall back
+            stop_flag.store(true, Ordering::Relaxed);
+            for h in threads {
+                let _ = h.join();
+            }
+            *self.last_error.lock().unwrap() = None;
+        }
 
         let id = Uuid::new_v4().simple().to_string();
         let vid_pipe = format!(r"\\.\pipe\quickclipping_vid_{id}");
@@ -515,6 +840,10 @@ impl CaptureEngine {
             cmd.args(["-map", &format!("{}:a", i + 2)]);
         }
         cmd.args([
+            "-threads",
+            "2",
+            "-filter_threads",
+            "1",
             "-c:v",
             "h264_nvenc",
             "-preset",
@@ -533,10 +862,10 @@ impl CaptureEngine {
             &format!("{bufsize}k"),
             "-g",
             &gop_frames.to_string(),
-            "-force_key_frames",
-            "expr:gte(t,n_forced*0.5)",
+            "-forced-idr",
+            "1",
             "-pix_fmt",
-            "yuv420p",
+            "nv12",
             "-color_range",
             "tv",
             "-colorspace",
@@ -646,25 +975,40 @@ impl CaptureEngine {
 
         self.session = Some(RunningSession {
             stop_flag,
-            child,
+            child: Some(child),
+            video_alive: None,
+            is_zero_copy: false,
+            fps: settings.fps,
             threads,
         });
         self.state = CaptureState::Buffering;
         Ok(())
     }
 
-    /// Checks whether the background FFmpeg child process exited unexpectedly.
-    /// If it died, cleans up the dead session and clears stale ring-buffer fragments
-    /// so subsequent clips never silently save stale duplicates.
+    /// Checks whether the background capture session (zero-copy NVENC thread or FFmpeg child)
+    /// exited unexpectedly. If dead, cleans up and clears stale ring buffers.
     pub fn check_session_alive(&mut self) -> bool {
-        let exited = self
-            .session
-            .as_mut()
-            .and_then(|s| s.child.try_wait().ok().flatten())
-            .is_some();
+        let exited = match self.session.as_mut() {
+            Some(s) if s.is_zero_copy => s
+                .video_alive
+                .as_ref()
+                .map(|a| !a.load(Ordering::Acquire))
+                .unwrap_or(true),
+            Some(s) => s
+                .child
+                .as_mut()
+                .and_then(|c| c.try_wait().ok().flatten())
+                .is_some(),
+            None => false,
+        };
         if exited {
             self.stop();
             self.ring_buffer.lock().unwrap().clear();
+            self.h264_ring.lock().unwrap().clear();
+            self.mic_pcm_ring.lock().unwrap().clear();
+            for r in &self.app_pcm_rings {
+                r.lock().unwrap().clear();
+            }
             return false;
         }
         self.session.is_some()
@@ -673,13 +1017,30 @@ impl CaptureEngine {
     pub fn stop(&mut self) {
         if let Some(mut sess) = self.session.take() {
             sess.stop_flag.store(true, Ordering::Relaxed);
-            let _ = sess.child.kill();
-            let _ = sess.child.wait();
+            if let Some(mut child) = sess.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
             for handle in sess.threads {
                 let _ = handle.join();
             }
         }
         *self.manual_tee.lock().unwrap() = None;
+        #[cfg(windows)]
+        {
+            *self.manual_video_sink.lock().unwrap() = None;
+            *self.manual_mic_sink.lock().unwrap() = None;
+            for s in &self.manual_app_sinks {
+                *s.lock().unwrap() = None;
+            }
+            if let Some(meta) = self.manual_nvenc_meta.take() {
+                let _ = std::fs::remove_file(&meta.h264_path);
+                let _ = std::fs::remove_file(&meta.mic_log_path);
+                for p in &meta.app_log_paths {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
         self.state = CaptureState::Idle;
     }
 
@@ -721,16 +1082,78 @@ impl CaptureEngine {
             }
         };
 
+        let is_zero_copy = self
+            .session
+            .as_ref()
+            .map(|s| s.is_zero_copy)
+            .unwrap_or(false);
+
+        if is_zero_copy {
+            let video = {
+                let h264 = self.h264_ring.lock().unwrap();
+                h264.snapshot()?
+            };
+            let start_chunk = frame_index_to_chunk_index(video.start_frame_index, video.fps);
+            let end_chunk = frame_index_to_chunk_index(
+                video.start_frame_index.saturating_add(video.total_frames),
+                video.fps,
+            );
+
+            let mut audio_tracks: Vec<(String, PcmSnapshot)> = Vec::new();
+            for (i, slot) in self.app_slots.iter().enumerate() {
+                let snap = self.app_pcm_rings[i]
+                    .lock()
+                    .unwrap()
+                    .snapshot(start_chunk, end_chunk);
+                if snap.is_audible() {
+                    let title = slot
+                        .app
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|a| a.display_name.clone())
+                        .unwrap_or_else(|| format!("App {}", i + 1));
+                    audio_tracks.push((title, snap));
+                }
+            }
+            let mic_snap = self
+                .mic_pcm_ring
+                .lock()
+                .unwrap()
+                .snapshot(start_chunk, end_chunk);
+            if mic_snap.is_audible() {
+                audio_tracks.push(("Microphone".to_string(), mic_snap));
+            }
+
+            let duration_secs = video.duration_secs;
+            let audio_track_labels = audio_tracks.iter().map(|(t, _)| t.clone()).collect();
+            return Ok(PreparedInstantClip {
+                output_path,
+                duration_secs,
+                audio_track_labels,
+                payload: PreparedPayload::NvencZeroCopy {
+                    video,
+                    audio_tracks,
+                },
+            });
+        }
+
         let snapshot = {
             let rb = self.ring_buffer.lock().unwrap();
             rb.snapshot_fragments()?
         };
         let active_tracks =
             self.collect_active_audio_tracks(Some(((snapshot.duration_secs + 5.0) * 1000.0) as u64));
+        let duration_secs = snapshot.duration_secs;
+        let audio_track_labels = active_tracks.iter().map(|t| t.title.clone()).collect();
         Ok(PreparedInstantClip {
             output_path,
-            snapshot,
-            active_tracks,
+            duration_secs,
+            audio_track_labels,
+            payload: PreparedPayload::Fmp4 {
+                snapshot,
+                active_tracks,
+            },
         })
     }
 
@@ -739,7 +1162,7 @@ impl CaptureEngine {
         self.prepare_instant_clip(settings)?.finish()
     }
 
-    /// Starts manual recording by teeing the already-encoded fMP4 fragments from the single NVENC session.
+    /// Starts manual recording (zero-copy streams Annex-B + framed PCM logs; fallback tees fMP4).
     pub fn start_manual_recording(&mut self, settings: &AppSettings) -> Result<(), CaptureError> {
         if self.session.is_none() {
             self.start_buffering(settings)?;
@@ -757,6 +1180,64 @@ impl CaptureEngine {
             .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
         let stamp = chrono::Local::now().format("Rec_%d-%m-%y_%H-%M-%S");
         let final_path = clip_dir.join(format!("{stamp}.mp4"));
+
+        #[cfg(windows)]
+        if self.session.as_ref().map(|s| s.is_zero_copy).unwrap_or(false) {
+            let fps = self
+                .session
+                .as_ref()
+                .map(|s| s.fps)
+                .unwrap_or(settings.fps);
+            let h264_path = clip_dir.join(format!(".{stamp}.h264.tmp"));
+            let mic_log_path = clip_dir.join(format!(".{stamp}.mic.fpcm.tmp"));
+            let mut app_log_paths = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
+            let mut app_files = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
+            let mut cleanup = FileCleanupGuard::new(Vec::new());
+
+            // Create all temp files before arming any sinks so partial I/O errors leave no orphans
+            let vid_file = File::create(&h264_path)?;
+            cleanup.track(h264_path.clone());
+            let mic_file = File::create(&mic_log_path)?;
+            cleanup.track(mic_log_path.clone());
+            for i in 0..MAX_APP_AUDIO_SLOTS {
+                let p = clip_dir.join(format!(".{stamp}.app{i}.fpcm.tmp"));
+                let f = File::create(&p)?;
+                cleanup.track(p.clone());
+                app_log_paths.push(p);
+                app_files.push(f);
+            }
+
+            *self.manual_video_sink.lock().unwrap() = Some(video::ManualVideoSink {
+                file: std::io::BufWriter::with_capacity(512 * 1024, vid_file),
+                started_idr: false,
+                start_frame_index: 0,
+                frame_count: 0,
+                gop_count: 0,
+            });
+            *self.manual_mic_sink.lock().unwrap() = Some(audio::ManualAudioSink {
+                file: std::io::BufWriter::with_capacity(64 * 1024, mic_file),
+                has_audio: false,
+            });
+            for (i, f) in app_files.into_iter().enumerate() {
+                *self.manual_app_sinks[i].lock().unwrap() = Some(audio::ManualAudioSink {
+                    file: std::io::BufWriter::with_capacity(64 * 1024, f),
+                    has_audio: false,
+                });
+            }
+            cleanup.disarm();
+            self.force_manual_idr.store(true, Ordering::Release);
+            self.manual_nvenc_meta = Some(ManualNvencMeta {
+                h264_path,
+                final_path,
+                mic_log_path,
+                app_log_paths,
+                fps,
+                started_at: Instant::now(),
+            });
+            self.state = CaptureState::Recording;
+            return Ok(());
+        }
+
         let temp_path = clip_dir.join(format!(".{stamp}.fmp4.tmp"));
 
         let init_opt = {
@@ -783,9 +1264,100 @@ impl CaptureEngine {
         Ok(())
     }
 
-    /// Stops manual recording and remuxes the teed fMP4 file directly from disk (no multi-GB RAM load).
+    /// Stops manual recording and muxes directly from disk (no multi-GB RAM load).
     pub fn stop_manual_recording(&mut self) -> Result<FlushResult, CaptureError> {
         Self::validate_transition(self.state, CaptureState::Buffering)?;
+
+        #[cfg(windows)]
+        if let Some(meta) = self.manual_nvenc_meta.take() {
+            self.state = CaptureState::Buffering;
+
+            let vid_sink = self.manual_video_sink.lock().unwrap().take();
+            let mic_sink = self.manual_mic_sink.lock().unwrap().take();
+            let mut app_sinks = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
+            for s in &self.manual_app_sinks {
+                app_sinks.push(s.lock().unwrap().take());
+            }
+
+            let mut cleanup_paths = vec![meta.h264_path.clone(), meta.mic_log_path.clone()];
+            cleanup_paths.extend(meta.app_log_paths.iter().cloned());
+            let mut cleanup = FileCleanupGuard::new(cleanup_paths);
+
+            let (start_frame, frame_count, gop_count) = match vid_sink {
+                Some(mut s) => {
+                    let _ = s.file.flush();
+                    let out = (s.start_frame_index, s.frame_count, s.gop_count);
+                    drop(s);
+                    out
+                }
+                None => (0, 0, 0),
+            };
+            let mic_has_audio = match mic_sink {
+                Some(mut s) => {
+                    let _ = s.file.flush();
+                    let a = s.has_audio;
+                    drop(s);
+                    a
+                }
+                None => false,
+            };
+            let mut app_has_audio = vec![false; MAX_APP_AUDIO_SLOTS];
+            for (i, sink_opt) in app_sinks.into_iter().enumerate() {
+                if let Some(mut s) = sink_opt {
+                    let _ = s.file.flush();
+                    app_has_audio[i] = s.has_audio;
+                    drop(s);
+                }
+            }
+
+            if frame_count == 0 {
+                return Err(CaptureError::RingBuffer(
+                    ring_buffer::RingBufferError::EmptyBuffer,
+                ));
+            }
+
+            let start_chunk = frame_index_to_chunk_index(start_frame, meta.fps);
+            let end_chunk = frame_index_to_chunk_index(start_frame + frame_count, meta.fps);
+
+            let mut wav_tracks: Vec<(String, PathBuf)> = Vec::new();
+            for i in 0..MAX_APP_AUDIO_SLOTS {
+                if !app_has_audio[i] {
+                    continue;
+                }
+                let wav_path = meta.app_log_paths[i].with_extension("wav.tmp");
+                cleanup.track(wav_path.clone());
+                if framed_pcm_log_to_wav(&meta.app_log_paths[i], start_chunk, end_chunk, &wav_path)?
+                {
+                    let title = self.app_slots[i]
+                        .app
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|a| a.display_name.clone())
+                        .unwrap_or_else(|| format!("App {}", i + 1));
+                    wav_tracks.push((title, wav_path));
+                }
+            }
+            if mic_has_audio {
+                let wav_path = meta.mic_log_path.with_extension("wav.tmp");
+                cleanup.track(wav_path.clone());
+                if framed_pcm_log_to_wav(&meta.mic_log_path, start_chunk, end_chunk, &wav_path)? {
+                    wav_tracks.push(("Microphone".to_string(), wav_path));
+                }
+            }
+
+            let res = mux_h264_file_and_wavs_to_mp4(
+                crate::sys::ffmpeg_exe(),
+                &meta.h264_path,
+                meta.fps,
+                frame_count,
+                gop_count,
+                &wav_tracks,
+                &meta.final_path,
+            );
+            return Ok(res?);
+        }
+
         let mut tee = self
             .manual_tee
             .lock()

@@ -1,6 +1,207 @@
+use std::fs::File;
+use std::io::Write as IoWrite;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Optional file sink used during manual recording in zero-copy NVENC mode.
+#[cfg(windows)]
+pub struct ManualVideoSink {
+    pub file: std::io::BufWriter<File>,
+    pub started_idr: bool,
+    pub start_frame_index: u64,
+    pub frame_count: u64,
+    pub gop_count: usize,
+}
+
+#[cfg(windows)]
+struct AliveGuard(Arc<AtomicBool>);
+#[cfg(windows)]
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Zero-copy GPU capture loop: DXGI Desktop Duplication -> VRAM `desktop_bgra_tex` ->
+/// `ID3D11VideoProcessor` (BT.709 Studio NV12 + GPU substream cursor) -> direct `NvencSession`
+/// (`nvEncodeAPI64.dll`) -> `H264GopRingBuffer`. Zero raw-frame RAM copies and zero FFmpeg processes.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+pub fn run_video_nvenc_loop(
+    target_width: u32,
+    target_height: u32,
+    target_fps: u32,
+    bitrate_kbps: u32,
+    capture_cursor: bool,
+    h264_ring: Arc<Mutex<super::ring_buffer::H264GopRingBuffer>>,
+    manual_sink: Arc<Mutex<Option<ManualVideoSink>>>,
+    force_manual_idr: Arc<AtomicBool>,
+    video_alive: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+    stop_flag: Arc<AtomicBool>,
+    start_instant: Instant,
+) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+
+    let _alive_guard = AliveGuard(Arc::clone(&video_alive));
+
+    let fps = target_fps.max(15);
+    let gop_frames = (fps / 2).max(1) as u64;
+    let frame_period_ns = 1_000_000_000u64 / (fps as u64);
+
+    let mut capturer: Option<D3d11DuplicationCapturer> = None;
+    let mut encoder: Option<super::nvenc::NvencSession> = None;
+    let mut frame_index: u64 = 0;
+    let mut force_idr_next = true;
+    let mut dirty_render = true;
+    let mut consecutive_init_failures: u32 = 0;
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        // Initialize or recover D3D11 capturer + zero-copy NVENC session together
+        if capturer.is_none() || encoder.is_none() {
+            encoder = None;
+            capturer = None;
+            match D3d11DuplicationCapturer::new_with_options(target_width, target_height, false) {
+                Ok(cap) => {
+                    match super::nvenc::NvencSession::new(
+                        &cap.device,
+                        &cap.nv12_gpu_tex,
+                        target_width,
+                        target_height,
+                        fps,
+                        bitrate_kbps,
+                        gop_frames as u32,
+                    ) {
+                        Ok(enc) => {
+                            capturer = Some(cap);
+                            encoder = Some(enc);
+                            force_idr_next = true;
+                            dirty_render = true;
+                            consecutive_init_failures = 0;
+                            video_alive.store(true, Ordering::Release);
+                        }
+                        Err(e) => {
+                            consecutive_init_failures += 1;
+                            *last_error.lock().unwrap() = Some(format!("NVENC init failed: {e}"));
+                            if consecutive_init_failures >= 5 {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Transient DXGI desktop duplication unavailability (e.g. UAC / mode switch)
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+
+        if let Some(ref mut cap) = capturer {
+            match cap.acquire_to_vram(capture_cursor) {
+                Ok(changed) => {
+                    if changed {
+                        dirty_render = true;
+                    }
+                }
+                Err(DuplicationError::AccessLost) => {
+                    // Cleanly unregister NVENC texture before dropping D3D11 capturer
+                    encoder = None;
+                    capturer = None;
+                    force_idr_next = true;
+                    dirty_render = true;
+                }
+                Err(DuplicationError::Timeout) => {}
+            }
+
+            if dirty_render {
+                if let Some(ref mut cap) = capturer {
+                    cap.render_vram_to_nv12(capture_cursor);
+                    dirty_render = false;
+                }
+            }
+        }
+
+        // Strict CFR pacing against the shared session QPC clock
+        let target_time = start_instant + Duration::from_nanos((frame_index + 1) * frame_period_ns);
+        let now = Instant::now();
+        if target_time > now {
+            std::thread::sleep(target_time - now);
+        }
+
+        // Determine how many CFR ticks elapsed (fills missed ticks after Alt-Tab/ACCESS_LOST
+        // so raw H.264 frame count stays locked to QPC audio chunk_index).
+        let elapsed_ns = start_instant.elapsed().as_nanos() as u64;
+        let expected_index = elapsed_ns / frame_period_ns;
+
+        if let Some(ref mut enc) = encoder {
+            let behind = expected_index.saturating_sub(frame_index);
+            // After a very long stall (e.g. Windows lock screen >5s) when not manually recording,
+            // reset the replay ring instead of burst-encoding minutes of black frames.
+            if behind > (fps as u64) * 5 && manual_sink.lock().unwrap().is_none() {
+                h264_ring.lock().unwrap().clear();
+                frame_index = expected_index;
+                force_idr_next = true;
+            }
+            let ticks_to_emit = expected_index
+                .saturating_sub(frame_index)
+                .clamp(1, fps as u64);
+
+            for _ in 0..ticks_to_emit {
+                if stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                let manual_idr = force_manual_idr.swap(false, Ordering::AcqRel);
+                let force_idr = force_idr_next || manual_idr || (frame_index % gop_frames == 0);
+                let ts_us = (frame_index * 1_000_000) / (fps as u64);
+
+                match enc.encode_frame(force_idr, frame_index as u32, ts_us) {
+                    Ok(encoded) => {
+                        force_idr_next = false;
+                        {
+                            let mut rb = h264_ring.lock().unwrap();
+                            rb.push_frame(frame_index, &encoded.bytes, encoded.is_idr);
+                        }
+                        {
+                            let mut sink_guard = manual_sink.lock().unwrap();
+                            if let Some(ref mut sink) = *sink_guard {
+                                if !sink.started_idr && encoded.is_idr {
+                                    sink.started_idr = true;
+                                    sink.start_frame_index = frame_index;
+                                }
+                                if sink.started_idr && sink.file.write_all(&encoded.bytes).is_ok() {
+                                    sink.frame_count += 1;
+                                    if encoded.is_idr {
+                                        sink.gop_count += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        *last_error.lock().unwrap() = Some(format!("NVENC encode error: {e}"));
+                        // Force clean session recreation on next tick
+                        encoder = None;
+                        capturer = None;
+                        force_idr_next = true;
+                        break;
+                    }
+                }
+                frame_index += 1;
+            }
+        }
+        // When encoder is None (transient DXGI_ERROR_ACCESS_LOST recovery), do NOT advance
+        // frame_index so recovery bridges the exact gap with duplicate CFR frames.
+    }
+}
 
 /// Captures the primary display via DXGI Desktop Duplication + D3D11 `ID3D11VideoProcessor`
 /// (GPU BGRA→NV12 + fixed target scaling) and paces fixed-rate CFR frames using the shared QPC clock
@@ -112,7 +313,13 @@ struct D3d11DuplicationCapturer {
     processor: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
     processor_enum: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorEnumerator,
     nv12_gpu_tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
-    nv12_staging_tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    nv12_staging_tex: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    desktop_bgra_tex: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    desktop_in_view: Option<windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorInputView>,
+    cursor_bgra_tex: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+    cursor_in_view: Option<windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorInputView>,
+    cursor_tex_dims: (u32, u32),
+    max_input_streams: u32,
     out_view: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
     src_width: u32,
     src_height: u32,
@@ -124,10 +331,16 @@ struct D3d11DuplicationCapturer {
 #[cfg(windows)]
 impl D3d11DuplicationCapturer {
     fn new(target_width: u32, target_height: u32) -> Result<Self, ()> {
+        Self::new_with_options(target_width, target_height, true)
+    }
+
+    fn new_with_options(target_width: u32, target_height: u32, with_staging: bool) -> Result<Self, ()> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
         use windows::Win32::Graphics::Direct3D11::*;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        };
         use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIOutput1};
 
         unsafe {
@@ -148,6 +361,9 @@ impl D3d11DuplicationCapturer {
 
             let device = device.ok_or(())?;
             let context = context.ok_or(())?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
             let dxgi_device: IDXGIDevice = device.cast().map_err(|_| ())?;
             let adapter = dxgi_device.GetAdapter().map_err(|_| ())?;
             let output = adapter.EnumOutputs(0).map_err(|_| ())?;
@@ -173,10 +389,19 @@ impl D3d11DuplicationCapturer {
             let processor_enum = video_device
                 .CreateVideoProcessorEnumerator(&content_desc)
                 .map_err(|_| ())?;
+            let mut vp_caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+            let max_input_streams = if processor_enum.GetVideoProcessorCaps(&mut vp_caps).is_ok() {
+                vp_caps.MaxInputStreams
+            } else {
+                1
+            };
             let processor = video_device
                 .CreateVideoProcessor(&processor_enum, 0)
                 .map_err(|_| ())?;
             configure_video_processor_color_space(&video_context, &processor);
+            if max_input_streams >= 2 {
+                configure_video_processor_substream_color_space(&video_context, &processor, 1);
+            }
 
             // GPU NV12 output texture (fixed target resolution)
             let gpu_desc = D3D11_TEXTURE2D_DESC {
@@ -197,18 +422,67 @@ impl D3d11DuplicationCapturer {
                 .map_err(|_| ())?;
             let nv12_gpu_tex = nv12_gpu_tex.ok_or(())?;
 
-            // CPU-readable NV12 staging texture (~187 MB/s at 1080p60 vs ~498 MB/s BGRA)
-            let staging_desc = D3D11_TEXTURE2D_DESC {
-                Usage: D3D11_USAGE_STAGING,
-                BindFlags: 0,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..gpu_desc
+            // Optional CPU-readable NV12 staging texture (legacy FFmpeg pipe fallback only)
+            let nv12_staging_tex = if with_staging {
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..gpu_desc
+                };
+                let mut tex = None;
+                device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut tex))
+                    .map_err(|_| ())?;
+                Some(tex.ok_or(())?)
+            } else {
+                None
             };
-            let mut nv12_staging_tex = None;
-            device
-                .CreateTexture2D(&staging_desc, None, Some(&mut nv12_staging_tex))
-                .map_err(|_| ())?;
-            let nv12_staging_tex = nv12_staging_tex.ok_or(())?;
+
+            // Clean VRAM copy of the desktop BGRA frame for zero-copy GPU cursor re-compositing
+            // (prevents cursor ghost trails when the cursor moves over a static desktop).
+            let (desktop_bgra_tex, desktop_in_view) = if !with_staging {
+                let bgra_desc = D3D11_TEXTURE2D_DESC {
+                    Width: src_w,
+                    Height: src_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: 0,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                device
+                    .CreateTexture2D(&bgra_desc, None, Some(&mut tex))
+                    .map_err(|_| ())?;
+                let tex = tex.ok_or(())?;
+
+                let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                let mut view = None;
+                video_device
+                    .CreateVideoProcessorInputView(
+                        &tex,
+                        &processor_enum,
+                        &in_view_desc,
+                        Some(&mut view),
+                    )
+                    .map_err(|_| ())?;
+                (Some(tex), Some(view.ok_or(())?))
+            } else {
+                (None, None)
+            };
 
             let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -237,6 +511,12 @@ impl D3d11DuplicationCapturer {
                 processor_enum,
                 nv12_gpu_tex,
                 nv12_staging_tex,
+                desktop_bgra_tex,
+                desktop_in_view,
+                cursor_bgra_tex: None,
+                cursor_in_view: None,
+                cursor_tex_dims: (0, 0),
+                max_input_streams,
                 out_view,
                 src_width: src_w,
                 src_height: src_h,
@@ -485,39 +765,40 @@ impl D3d11DuplicationCapturer {
                     // Release COM reference held inside ManuallyDrop so input view + DXGI texture never leak
                     std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
 
-                    self.context
-                        .CopyResource(&self.nv12_staging_tex, &self.nv12_gpu_tex);
+                    if let Some(ref staging) = self.nv12_staging_tex {
+                        self.context.CopyResource(staging, &self.nv12_gpu_tex);
 
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    if self
-                        .context
-                        .Map(&self.nv12_staging_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                        .is_ok()
-                    {
-                        let w = self.target_width as usize;
-                        let h = self.target_height as usize;
-                        let pitch = mapped.RowPitch as usize;
-                        let src = mapped.pData as *const u8;
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        if self
+                            .context
+                            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                            .is_ok()
+                        {
+                            let w = self.target_width as usize;
+                            let h = self.target_height as usize;
+                            let pitch = mapped.RowPitch as usize;
+                            let src = mapped.pData as *const u8;
 
-                        // Copy Y plane (h rows) + interleaved UV plane (h/2 rows)
-                        let total_nv12 = w * h * 3 / 2;
-                        if pitch == w {
-                            let s = std::slice::from_raw_parts(src, total_nv12);
-                            out_nv12[..total_nv12].copy_from_slice(s);
-                        } else {
-                            for row in 0..h {
-                                let s = std::slice::from_raw_parts(src.add(row * pitch), w);
-                                out_nv12[row * w..(row + 1) * w].copy_from_slice(s);
+                            // Copy Y plane (h rows) + interleaved UV plane (h/2 rows)
+                            let total_nv12 = w * h * 3 / 2;
+                            if pitch == w {
+                                let s = std::slice::from_raw_parts(src, total_nv12);
+                                out_nv12[..total_nv12].copy_from_slice(s);
+                            } else {
+                                for row in 0..h {
+                                    let s = std::slice::from_raw_parts(src.add(row * pitch), w);
+                                    out_nv12[row * w..(row + 1) * w].copy_from_slice(s);
+                                }
+                                let y_bytes = w * h;
+                                let uv_src = src.add(h * pitch);
+                                for row in 0..(h / 2) {
+                                    let s = std::slice::from_raw_parts(uv_src.add(row * pitch), w);
+                                    out_nv12[y_bytes + row * w..y_bytes + (row + 1) * w]
+                                        .copy_from_slice(s);
+                                }
                             }
-                            let y_bytes = w * h;
-                            let uv_src = src.add(h * pitch);
-                            for row in 0..(h / 2) {
-                                let s = std::slice::from_raw_parts(uv_src.add(row * pitch), w);
-                                out_nv12[y_bytes + row * w..y_bytes + (row + 1) * w]
-                                    .copy_from_slice(s);
-                            }
+                            self.context.Unmap(staging, 0);
                         }
-                        self.context.Unmap(&self.nv12_staging_tex, 0);
                     }
                 }
             }
@@ -526,6 +807,349 @@ impl D3d11DuplicationCapturer {
             let _ = &self.device;
             Ok(())
         }
+    }
+
+    /// Uploads the cached cursor bitmap once per shape change into a small BGRA GPU texture
+    /// (converting monochrome/masked XOR cursors into crisp high-contrast BGRA for GPU substream blending).
+    fn upload_cursor_texture(&mut self) {
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+        };
+
+        let c = &self.cursor;
+        if c.width == 0 || c.height == 0 || c.data.is_empty() {
+            return;
+        }
+        let is_mono = c.shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
+        let cw = c.width;
+        let ch = if is_mono { c.height / 2 } else { c.height };
+        if cw == 0 || ch == 0 {
+            return;
+        }
+
+        let mut bgra = vec![0u8; (cw as usize) * (ch as usize) * 4];
+        let pitch = c.pitch as usize;
+
+        for row in 0..(ch as usize) {
+            for col in 0..(cw as usize) {
+                let dst = (row * (cw as usize) + col) * 4;
+                if is_mono {
+                    let and_off = row * pitch + col / 8;
+                    let xor_off = (row + (ch as usize)) * pitch + col / 8;
+                    if xor_off >= c.data.len() {
+                        continue;
+                    }
+                    let mask = 0x80u8 >> (col & 7);
+                    let and_bit = (c.data[and_off] & mask) != 0;
+                    let xor_bit = (c.data[xor_off] & mask) != 0;
+                    match (and_bit, xor_bit) {
+                        (false, false) => {
+                            bgra[dst..dst + 4].copy_from_slice(&[0, 0, 0, 255]);
+                        }
+                        (false, true) | (true, true) => {
+                            bgra[dst..dst + 4].copy_from_slice(&[255, 255, 255, 255]);
+                        }
+                        (true, false) => {}
+                    }
+                } else {
+                    let off = row * pitch + col * 4;
+                    if off + 3 >= c.data.len() {
+                        continue;
+                    }
+                    let b = c.data[off];
+                    let g = c.data[off + 1];
+                    let r = c.data[off + 2];
+                    let a = c.data[off + 3];
+                    if c.shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+                        bgra[dst..dst + 4].copy_from_slice(&[b, g, r, a]);
+                    } else if c.shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+                        if a == 0 {
+                            bgra[dst..dst + 4].copy_from_slice(&[b, g, r, 255]);
+                        } else if (r | g | b) != 0 {
+                            bgra[dst..dst + 4].copy_from_slice(&[255 - b, 255 - g, 255 - r, 255]);
+                        }
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            if self.cursor_tex_dims != (cw, ch) || self.cursor_bgra_tex.is_none() {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: cw,
+                    Height: ch,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: 0,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                if self.device.CreateTexture2D(&desc, None, Some(&mut tex)).is_err() {
+                    return;
+                }
+                let Some(tex) = tex else { return };
+                let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                let mut view = None;
+                if self
+                    .video_device
+                    .CreateVideoProcessorInputView(
+                        &tex,
+                        &self.processor_enum,
+                        &in_view_desc,
+                        Some(&mut view),
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                self.cursor_bgra_tex = Some(tex);
+                self.cursor_in_view = view;
+                self.cursor_tex_dims = (cw, ch);
+            }
+
+            if let Some(ref tex) = self.cursor_bgra_tex {
+                self.context.UpdateSubresource(
+                    tex,
+                    0,
+                    None,
+                    bgra.as_ptr() as *const _,
+                    cw * 4,
+                    0,
+                );
+            }
+        }
+    }
+
+    /// Zero-copy VRAM acquisition: copies any updated DXGI desktop texture into `desktop_bgra_tex`
+    /// and updates the cached GPU cursor texture on shape changes. Returns `Ok(true)` if either
+    /// the desktop or cursor changed and `nv12_gpu_tex` should be re-blitted.
+    fn acquire_to_vram(&mut self, capture_cursor: bool) -> Result<bool, DuplicationError> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+            DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        };
+
+        unsafe {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            match self
+                .duplication
+                .AcquireNextFrame(1, &mut frame_info, &mut resource)
+            {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    return Err(DuplicationError::Timeout);
+                }
+                Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                    return Err(DuplicationError::AccessLost);
+                }
+                Err(_) => return Err(DuplicationError::AccessLost),
+            }
+
+            let mut changed = false;
+
+            if capture_cursor && frame_info.LastMouseUpdateTime != 0 {
+                let new_vis = frame_info.PointerPosition.Visible.as_bool();
+                let new_x = frame_info.PointerPosition.Position.x;
+                let new_y = frame_info.PointerPosition.Position.y;
+                if new_vis != self.cursor.visible || new_x != self.cursor.x || new_y != self.cursor.y
+                {
+                    self.cursor.visible = new_vis;
+                    self.cursor.x = new_x;
+                    self.cursor.y = new_y;
+                    changed = true;
+                }
+                if frame_info.PointerShapeBufferSize > 0 {
+                    let needed = frame_info.PointerShapeBufferSize as usize;
+                    if self.cursor.data.len() < needed {
+                        self.cursor.data.resize(needed, 0);
+                    }
+                    let mut req_size = 0u32;
+                    let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                    if self
+                        .duplication
+                        .GetFramePointerShape(
+                            frame_info.PointerShapeBufferSize,
+                            self.cursor.data.as_mut_ptr() as *mut _,
+                            &mut req_size,
+                            &mut shape_info,
+                        )
+                        .is_ok()
+                    {
+                        self.cursor.shape_type = shape_info.Type;
+                        self.cursor.width = shape_info.Width;
+                        self.cursor.height = shape_info.Height;
+                        self.cursor.pitch = shape_info.Pitch;
+                        self.cursor.hot_x = shape_info.HotSpot.x;
+                        self.cursor.hot_y = shape_info.HotSpot.y;
+                        self.cursor.data.truncate(req_size as usize);
+                        self.upload_cursor_texture();
+                        changed = true;
+                    }
+                }
+            }
+
+            if frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames != 0 {
+                if let Some(res) = resource {
+                    if let Ok(bgra_tex) = res.cast::<ID3D11Texture2D>() {
+                        if let Some(ref dst) = self.desktop_bgra_tex {
+                            self.context.CopyResource(dst, &bgra_tex);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            let _ = self.duplication.ReleaseFrame();
+            Ok(changed)
+        }
+    }
+
+    /// Blits `desktop_bgra_tex` (+ optional GPU substream 1 cursor) into `nv12_gpu_tex` in VRAM.
+    fn render_vram_to_nv12(&mut self, capture_cursor: bool) {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D11::D3D11_VIDEO_PROCESSOR_STREAM;
+
+        let Some(ref desktop_view) = self.desktop_in_view else {
+            return;
+        };
+
+        unsafe {
+            let mut cursor_stream: Option<D3D11_VIDEO_PROCESSOR_STREAM> = None;
+
+            if capture_cursor
+                && self.has_visible_cursor()
+                && self.max_input_streams >= 2
+                && self.cursor_in_view.is_some()
+            {
+                let (cw, ch) = self.cursor_tex_dims;
+                if cw > 0 && ch > 0 {
+                    let sx = (self.target_width as f64) / (self.src_width.max(1) as f64);
+                    let sy = (self.target_height as f64) / (self.src_height.max(1) as f64);
+                    let dst_l = (self.cursor.x as f64 * sx).round() as i32;
+                    let dst_t = (self.cursor.y as f64 * sy).round() as i32;
+                    let dst_w = ((cw as f64 * sx).round() as i32).max(1);
+                    let dst_h = ((ch as f64 * sy).round() as i32).max(1);
+                    let dst_r = dst_l + dst_w;
+                    let dst_b = dst_t + dst_h;
+
+                    let tw = self.target_width as i32;
+                    let th = self.target_height as i32;
+                    let clip_l = dst_l.clamp(0, tw);
+                    let clip_t = dst_t.clamp(0, th);
+                    let clip_r = dst_r.clamp(0, tw);
+                    let clip_b = dst_b.clamp(0, th);
+
+                    if clip_r > clip_l && clip_b > clip_t {
+                        let src_l = (((clip_l - dst_l) as f64) / sx).floor().clamp(0.0, (cw - 1) as f64) as i32;
+                        let src_t = (((clip_t - dst_t) as f64) / sy).floor().clamp(0.0, (ch - 1) as f64) as i32;
+                        let src_r = (((clip_r - dst_l) as f64) / sx).ceil().clamp((src_l + 1) as f64, cw as f64) as i32;
+                        let src_b = (((clip_b - dst_t) as f64) / sy).ceil().clamp((src_t + 1) as f64, ch as f64) as i32;
+
+                        let src_rect = RECT {
+                            left: src_l,
+                            top: src_t,
+                            right: src_r,
+                            bottom: src_b,
+                        };
+                        let dst_rect = RECT {
+                            left: clip_l,
+                            top: clip_t,
+                            right: clip_r,
+                            bottom: clip_b,
+                        };
+                        self.video_context.VideoProcessorSetStreamSourceRect(
+                            &self.processor,
+                            1,
+                            true,
+                            Some(&src_rect),
+                        );
+                        self.video_context.VideoProcessorSetStreamDestRect(
+                            &self.processor,
+                            1,
+                            true,
+                            Some(&dst_rect),
+                        );
+                        self.video_context.VideoProcessorSetStreamAlpha(
+                            &self.processor,
+                            1,
+                            true,
+                            1.0,
+                        );
+                        cursor_stream = Some(D3D11_VIDEO_PROCESSOR_STREAM {
+                            Enable: true.into(),
+                            pInputSurface: std::mem::ManuallyDrop::new(self.cursor_in_view.clone()),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+
+            let stream0 = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(desktop_view.clone())),
+                ..Default::default()
+            };
+
+            if let Some(stream1) = cursor_stream {
+                let mut streams = [stream0, stream1];
+                let _ = self.video_context.VideoProcessorBlt(
+                    &self.processor,
+                    &self.out_view,
+                    0,
+                    &streams,
+                );
+                std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+                std::mem::ManuallyDrop::drop(&mut streams[1].pInputSurface);
+            } else {
+                let mut streams = [stream0];
+                let _ = self.video_context.VideoProcessorBlt(
+                    &self.processor,
+                    &self.out_view,
+                    0,
+                    &streams,
+                );
+                std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn configure_video_processor_substream_color_space(
+    video_context: &windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
+    processor: &windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
+    stream_index: u32,
+) {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::ID3D11VideoContext1;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+
+    video_context.VideoProcessorSetStreamAutoProcessingMode(processor, stream_index, false);
+    if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+        vc1.VideoProcessorSetStreamColorSpace1(
+            processor,
+            stream_index,
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        );
     }
 }
 

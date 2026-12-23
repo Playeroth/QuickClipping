@@ -654,6 +654,335 @@ pub fn remux_fmp4_file_to_mp4(
     )
 }
 
+// ── Zero-Copy NVENC H.264 Annex-B GOP Ring Buffer & Save-Time Muxer ─────────
+
+#[derive(Debug, Clone)]
+pub struct H264Gop {
+    pub bytes: Arc<[u8]>,
+    pub start_frame_index: u64,
+    pub frame_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct H264GopSnapshot {
+    pub gops: Vec<H264Gop>,
+    pub start_frame_index: u64,
+    pub total_frames: u64,
+    pub fps: u32,
+    pub duration_secs: f64,
+}
+
+/// Pure-Rust H.264 Annex-B GOP ring buffer for zero-copy NVENC capture.
+///
+/// Every GOP begins with an IDR frame (with SPS/PPS prepended via `repeatSPSPPS = 1`)
+/// and tracks its exact CFR `start_frame_index` and `frame_count` so audio tracks
+/// align with zero drift.
+pub struct H264GopRingBuffer {
+    gops: VecDeque<H264Gop>,
+    total_gop_bytes: usize,
+    total_gop_frames: u64,
+    current_bytes: Vec<u8>,
+    current_start_frame: u64,
+    current_frame_count: u32,
+    has_current: bool,
+    fps: u32,
+    max_duration_secs: f64,
+    max_bytes: usize,
+}
+
+impl H264GopRingBuffer {
+    pub fn new(fps: u32, max_duration_secs: f64, max_bytes: usize) -> Self {
+        Self {
+            gops: VecDeque::new(),
+            total_gop_bytes: 0,
+            total_gop_frames: 0,
+            current_bytes: Vec::with_capacity(256 * 1024),
+            current_start_frame: 0,
+            current_frame_count: 0,
+            has_current: false,
+            fps: fps.max(15),
+            max_duration_secs: max_duration_secs.max(2.0),
+            max_bytes: max_bytes.max(64 * 1024),
+        }
+    }
+
+    pub fn update_limits(&mut self, fps: u32, max_duration_secs: f64, max_bytes: usize) {
+        self.fps = fps.max(15);
+        self.max_duration_secs = max_duration_secs.max(2.0);
+        self.max_bytes = max_bytes.max(64 * 1024);
+        self.evict_old();
+    }
+
+    pub fn clear(&mut self) {
+        self.gops.clear();
+        self.total_gop_bytes = 0;
+        self.total_gop_frames = 0;
+        self.current_bytes.clear();
+        self.current_start_frame = 0;
+        self.current_frame_count = 0;
+        self.has_current = false;
+    }
+
+    pub fn buffered_bytes(&self) -> usize {
+        self.total_gop_bytes + self.current_bytes.len()
+    }
+
+    pub fn buffered_duration_secs(&self) -> f64 {
+        let frames = self.total_gop_frames + (self.current_frame_count as u64);
+        (frames as f64) / (self.fps as f64)
+    }
+
+    pub fn gop_count(&self) -> usize {
+        self.gops.len() + usize::from(self.has_current && self.current_frame_count > 0)
+    }
+
+    /// Pushes one encoded Annex-B H.264 frame at exact CFR `frame_index`.
+    pub fn push_frame(&mut self, frame_index: u64, bytes: &[u8], is_idr: bool) {
+        if bytes.is_empty() {
+            return;
+        }
+        if is_idr {
+            if self.has_current && self.current_frame_count > 0 && !self.current_bytes.is_empty() {
+                let gop_bytes: Arc<[u8]> = Arc::from(self.current_bytes.as_slice());
+                self.total_gop_bytes += gop_bytes.len();
+                self.total_gop_frames += self.current_frame_count as u64;
+                self.gops.push_back(H264Gop {
+                    bytes: gop_bytes,
+                    start_frame_index: self.current_start_frame,
+                    frame_count: self.current_frame_count,
+                });
+            }
+            self.current_bytes.clear();
+            self.current_bytes.extend_from_slice(bytes);
+            self.current_start_frame = frame_index;
+            self.current_frame_count = 1;
+            self.has_current = true;
+            self.evict_old();
+        } else if self.has_current {
+            self.current_bytes.extend_from_slice(bytes);
+            self.current_frame_count = self.current_frame_count.saturating_add(1);
+            self.evict_old();
+        }
+    }
+
+    fn evict_old(&mut self) {
+        let max_frames = (self.max_duration_secs * (self.fps as f64)).ceil() as u64;
+        while let Some(front) = self.gops.front() {
+            let cur_frames = self.total_gop_frames + (self.current_frame_count as u64);
+            let cur_bytes = self.total_gop_bytes + self.current_bytes.len();
+            let over_dur = cur_frames > max_frames
+                && cur_frames.saturating_sub(front.frame_count as u64) >= (self.fps as u64);
+            let over_bytes = cur_bytes > self.max_bytes;
+            if over_dur || over_bytes {
+                if let Some(popped) = self.gops.pop_front() {
+                    self.total_gop_bytes = self.total_gop_bytes.saturating_sub(popped.bytes.len());
+                    self.total_gop_frames =
+                        self.total_gop_frames.saturating_sub(popped.frame_count as u64);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Captures a cheap `Arc`-cloned snapshot starting on an IDR boundary up to the latest frame.
+    pub fn snapshot(&self) -> Result<H264GopSnapshot, RingBufferError> {
+        let mut gops: Vec<H264Gop> = self.gops.iter().cloned().collect();
+        if self.has_current && self.current_frame_count > 0 && !self.current_bytes.is_empty() {
+            gops.push(H264Gop {
+                bytes: Arc::from(self.current_bytes.as_slice()),
+                start_frame_index: self.current_start_frame,
+                frame_count: self.current_frame_count,
+            });
+        }
+        let Some(first) = gops.first() else {
+            return Err(RingBufferError::EmptyBuffer);
+        };
+        let start_frame_index = first.start_frame_index;
+        let total_frames: u64 = gops.iter().map(|g| g.frame_count as u64).sum();
+        let duration_secs = (total_frames as f64) / (self.fps as f64);
+        Ok(H264GopSnapshot {
+            gops,
+            start_frame_index,
+            total_frames,
+            fps: self.fps,
+            duration_secs,
+        })
+    }
+}
+
+struct TempCleanupGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempCleanupGuard {
+    fn new() -> Self {
+        Self { paths: Vec::new() }
+    }
+
+    fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+}
+
+impl Drop for TempCleanupGuard {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Muxes a raw H.264 Annex-B file and optional WAV audio tracks into a clean progressive
+/// `+faststart` BT.709 MP4 atomically, encoding AAC only for the supplied audible tracks.
+pub fn mux_h264_file_and_wavs_to_mp4(
+    ffmpeg_exe: &Path,
+    h264_path: &Path,
+    fps: u32,
+    total_frames: u64,
+    fragment_count: usize,
+    wav_tracks: &[(String, PathBuf)],
+    output_path: &Path,
+) -> Result<FlushResult, RingBufferError> {
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_mp4 = crate::sys::unique_temp_path(output_path, "mux", seq, "mp4");
+    let mut guard = TempCleanupGuard::new();
+    guard.track(tmp_mp4.clone());
+
+    let mut cmd = crate::sys::hidden_command(ffmpeg_exe);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-r",
+        &fps.max(15).to_string(),
+        "-f",
+        "h264",
+        "-i",
+    ])
+    .arg(h264_path);
+
+    for (_, wav_path) in wav_tracks {
+        cmd.arg("-i").arg(wav_path);
+    }
+
+    cmd.args(["-map", "0:v:0"]);
+    for (idx, (title, _)) in wav_tracks.iter().enumerate() {
+        cmd.args([
+            "-map",
+            &format!("{}:a:0", idx + 1),
+            &format!("-metadata:s:a:{idx}"),
+            &format!("title={title}"),
+        ]);
+    }
+
+    cmd.args(["-c:v", "copy"]);
+    if !wav_tracks.is_empty() {
+        cmd.args(["-c:a", "aac", "-b:a", "128k"]);
+    }
+    cmd.args([
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+    ])
+    .arg(&tmp_mp4);
+
+    let out = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(RingBufferError::RemuxFailed(if stderr.is_empty() {
+            format!("ffmpeg exited with {}", out.status)
+        } else {
+            stderr
+        }));
+    }
+
+    crate::sys::replace_file_atomically(&tmp_mp4, output_path)?;
+
+    let bytes_written = std::fs::metadata(output_path)?.len();
+    let duration_secs = (total_frames as f64) / (fps.max(15) as f64);
+    Ok(FlushResult {
+        output_path: output_path.to_path_buf(),
+        duration_secs,
+        fragment_count: fragment_count.max(1),
+        bytes_written,
+        audio_track_labels: wav_tracks.iter().map(|(t, _)| t.clone()).collect(),
+    })
+}
+
+/// Writes an `H264GopSnapshot` + audible `PcmSnapshot` tracks to RAII-cleaned temp files
+/// and runs a single fast FFmpeg mux (`-c:v copy` + AAC on audible tracks only).
+pub fn mux_h264_and_pcm_to_mp4(
+    ffmpeg_exe: &Path,
+    snapshot: &H264GopSnapshot,
+    audio_tracks: &[(String, super::pcm_ring::PcmSnapshot)],
+    output_path: &Path,
+) -> Result<FlushResult, RingBufferError> {
+    if snapshot.gops.is_empty() || snapshot.total_frames == 0 {
+        return Err(RingBufferError::EmptyBuffer);
+    }
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_dir = output_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut guard = TempCleanupGuard::new();
+
+    let h264_path = base_dir.join(format!(".qc_vid_{pid}_{seq}.h264.tmp"));
+    guard.track(h264_path.clone());
+    {
+        let mut w = BufWriter::with_capacity(512 * 1024, std::fs::File::create(&h264_path)?);
+        for gop in &snapshot.gops {
+            w.write_all(&gop.bytes)?;
+        }
+        w.flush()?;
+    }
+
+    let mut wav_tracks: Vec<(String, PathBuf)> = Vec::new();
+    for (idx, (title, pcm_snap)) in audio_tracks.iter().enumerate() {
+        if !pcm_snap.is_audible() {
+            continue;
+        }
+        let wav_path = base_dir.join(format!(".qc_aud_{pid}_{seq}_{idx}.wav.tmp"));
+        guard.track(wav_path.clone());
+        super::pcm_ring::write_pcm_snapshot_to_wav(pcm_snap, &wav_path)?;
+        wav_tracks.push((title.clone(), wav_path));
+    }
+
+    mux_h264_file_and_wavs_to_mp4(
+        ffmpeg_exe,
+        &h264_path,
+        snapshot.fps,
+        snapshot.total_frames,
+        snapshot.gops.len(),
+        &wav_tracks,
+        output_path,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -796,5 +1125,141 @@ mod tests {
         assert_eq!(res.bytes_written, expected.len() as u64);
         assert_eq!(actual, expected);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_h264_gop_ring_evicts_oldest_and_starts_at_idr() {
+        let mut rb = H264GopRingBuffer::new(60, 2.0, 10 * 1024 * 1024);
+        // Leading P-frame before any IDR must be ignored
+        rb.push_frame(0, b"\x00\x00\x00\x01\x41pframe", false);
+        assert!(matches!(rb.snapshot(), Err(RingBufferError::EmptyBuffer)));
+
+        // Push 6 GOPs of 30 frames (0.5s each = 3.0s total)
+        for g in 0..6u64 {
+            let base = g * 30;
+            rb.push_frame(base, &[0, 0, 0, 1, 0x65, g as u8], true);
+            for p in 1..30u64 {
+                rb.push_frame(base + p, &[0, 0, 0, 1, 0x41, p as u8], false);
+            }
+        }
+
+        let snap = rb.snapshot().unwrap();
+        assert!(snap.total_frames <= 120);
+        assert!(snap.start_frame_index >= 60);
+        // First byte sequence of surviving GOP must be IDR NAL (0x65)
+        assert_eq!(snap.gops[0].bytes[4], 0x65);
+    }
+
+    #[test]
+    fn test_h264_gop_ring_enforces_max_bytes() {
+        let mut rb = H264GopRingBuffer::new(60, 300.0, 64 * 1024);
+        let big = vec![0xAAu8; 20 * 1024];
+        for g in 0..10u64 {
+            rb.push_frame(g * 30, &big, true);
+        }
+        assert!(rb.buffered_bytes() <= 64 * 1024);
+        assert!(rb.gop_count() <= 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_mux_h264_and_pcm_to_mp4_produces_playable_clip() {
+        use super::super::audio::CHUNK_BYTES;
+        use super::super::nvenc::NvencSession;
+        use super::super::pcm_ring::{frame_index_to_chunk_index, PcmRingBuffer};
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+
+        let ffmpeg = crate::sys::ffmpeg_exe();
+        let ffprobe = crate::sys::ffprobe_exe();
+        if !ffmpeg.exists() || !ffprobe.exists() || !super::super::nvenc::is_available() {
+            return;
+        }
+
+        let (device, tex) = unsafe {
+            let mut dev = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .unwrap();
+            let dev = dev.unwrap();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 640,
+                Height: 360,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            dev.CreateTexture2D(&desc, None, Some(&mut t)).unwrap();
+            (dev, t.unwrap())
+        };
+
+        let mut enc = NvencSession::new(&device, &tex, 640, 360, 60, 4_000, 30).unwrap();
+        let mut h264_rb = H264GopRingBuffer::new(60, 10.0, 10 * 1024 * 1024);
+        for f in 0..60u64 {
+            let encoded = enc.encode_frame(f % 30 == 0, f as u32, f * 16_667).unwrap();
+            h264_rb.push_frame(f, &encoded.bytes, encoded.is_idr);
+        }
+
+        let mut pcm = PcmRingBuffer::new(10.0);
+        let tone = [0x10u8; CHUNK_BYTES];
+        for c in 0..50u64 {
+            pcm.push_chunk(c, &tone);
+        }
+
+        let snap = h264_rb.snapshot().unwrap();
+        let start_c = frame_index_to_chunk_index(snap.start_frame_index, snap.fps);
+        let end_c = frame_index_to_chunk_index(snap.start_frame_index + snap.total_frames, snap.fps);
+        let pcm_snap = pcm.snapshot(start_c, end_c);
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_mp4 = dir.path().join("nvenc_mux_test.mp4");
+        let res = mux_h264_and_pcm_to_mp4(
+            ffmpeg,
+            &snap,
+            &[("Deadlock".to_string(), pcm_snap)],
+            &out_mp4,
+        )
+        .unwrap();
+
+        assert!(out_mp4.exists());
+        assert!(res.bytes_written > 1000);
+        assert_eq!(res.audio_track_labels, vec!["Deadlock".to_string()]);
+
+        let probe = crate::sys::hidden_command(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_streams",
+            ])
+            .arg(&out_mp4)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&probe.stdout);
+        let stderr = String::from_utf8_lossy(&probe.stderr);
+        assert!(probe.status.success(), "ffprobe failed: {stderr}");
+        assert!(stdout.contains("\"codec_name\": \"h264\""), "stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("\"codec_name\": \"aac\""), "stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("\"title\": \"Deadlock\""), "stdout={stdout}\nstderr={stderr}");
+        assert!(stdout.contains("\"color_space\": \"bt709\""), "stdout={stdout}\nstderr={stderr}");
     }
 }
