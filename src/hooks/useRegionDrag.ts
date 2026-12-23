@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  computeCroppedZoom,
   computeMovedRect,
   computeResizedRect,
   MIN_REGION_SIZE,
@@ -8,7 +9,7 @@ import {
   type ResizeEdge,
 } from "../utils/regionGeometry";
 
-export type RegionKind = "cutout" | "zoom" | "zoom-src";
+export type RegionKind = "cutout" | "zoom" | "zoom-crop";
 
 export type RegionDragState =
   | { kind: RegionKind; op: "draw"; startX: number; startY: number }
@@ -26,6 +27,8 @@ export type RegionDragState =
       index: number;
       edge: ResizeEdge;
       orig: RegionRect;
+      origSrc?: RegionRect;
+      targetAspect?: number;
     }
   | null;
 
@@ -40,22 +43,34 @@ interface UseRegionDragOptions {
   getContentRect: () => ContentRect | null;
   onCommitDraw: (kind: RegionKind, rect: RegionRect) => void;
   onUpdateRect: (kind: RegionKind, index: number, rect: RegionRect) => void;
+  onUpdateZoomCrop?: (index: number, src: RegionRect, dst: RegionRect) => void;
 }
 
 /**
- * Shared window-level pointer drag controller for drawing, moving, and resizing
- * normalized (0..1) overlay regions (Cutout and Zoom).
+ * Shared window-level pointer drag controller for drawing, moving, resizing,
+ * and in-place cropping of normalized (0..1) overlay regions (Cutout and Zoom).
  */
 export function useRegionDrag({
   getContentRect,
   onCommitDraw,
   onUpdateRect,
+  onUpdateZoomCrop,
 }: UseRegionDragOptions) {
   const [drag, setDrag] = useState<RegionDragState>(null);
   const [draftRect, setDraftRect] = useState<RegionRect | null>(null);
 
-  const callbacksRef = useRef({ getContentRect, onCommitDraw, onUpdateRect });
-  callbacksRef.current = { getContentRect, onCommitDraw, onUpdateRect };
+  const callbacksRef = useRef({
+    getContentRect,
+    onCommitDraw,
+    onUpdateRect,
+    onUpdateZoomCrop,
+  });
+  callbacksRef.current = {
+    getContentRect,
+    onCommitDraw,
+    onUpdateRect,
+    onUpdateZoomCrop,
+  };
 
   const startDraw = useCallback((kind: RegionKind, clientX: number, clientY: number) => {
     const vr = callbacksRef.current.getContentRect();
@@ -83,13 +98,22 @@ export function useRegionDrag({
   );
 
   const startResize = useCallback(
-    (kind: RegionKind, index: number, edge: ResizeEdge, orig: RegionRect) => {
+    (
+      kind: RegionKind,
+      index: number,
+      edge: ResizeEdge,
+      orig: RegionRect,
+      origSrc?: RegionRect,
+      targetAspect?: number
+    ) => {
       setDrag({
         kind,
         op: "resize",
         index,
         edge,
         orig: { ...orig },
+        origSrc: origSrc ? { ...origSrc } : undefined,
+        targetAspect,
       });
     },
     []
@@ -123,10 +147,21 @@ export function useRegionDrag({
         const rawY = (e.clientY - vr.top) / vr.height;
         const moved = computeMovedRect(drag.orig, rawX - drag.startX, rawY - drag.startY);
         callbacksRef.current.onUpdateRect(drag.kind, drag.index, moved);
+      } else if (drag.kind === "zoom-crop" && drag.origSrc) {
+        const cropped = computeCroppedZoom(
+          drag.origSrc,
+          drag.orig,
+          drag.edge,
+          nx,
+          ny,
+          MIN_REGION_SIZE
+        );
+        callbacksRef.current.onUpdateZoomCrop?.(drag.index, cropped.src, cropped.dst);
       } else {
         const resized = computeResizedRect(drag.orig, drag.edge, nx, ny, MIN_REGION_SIZE, {
           keepAspect: e.shiftKey,
           fromCenter: e.ctrlKey,
+          targetAspect: e.altKey ? drag.targetAspect : undefined,
         });
         callbacksRef.current.onUpdateRect(drag.kind, drag.index, resized);
       }

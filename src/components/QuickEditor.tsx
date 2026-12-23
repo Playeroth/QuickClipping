@@ -759,9 +759,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         setCutouts((prev) => prev.map((c, i) => (i === index ? rect : c)));
       } else if (kind === "zoom") {
         setZoomOverlays((prev) => prev.map((z, i) => (i === index ? { ...z, dst: rect } : z)));
-      } else {
-        setZoomOverlays((prev) => prev.map((z, i) => (i === index ? { ...z, src: rect } : z)));
       }
+    },
+    onUpdateZoomCrop: (index, src, dst) => {
+      setZoomOverlays((prev) => prev.map((z, i) => (i === index ? { src, dst } : z)));
     },
   });
 
@@ -1024,8 +1025,8 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                   onStartMove={(kind, index, orig, e) =>
                     startOverlayMove(kind, index, orig, e.clientX, e.clientY)
                   }
-                  onStartResize={(kind, index, edge, orig) =>
-                    startOverlayResize(kind, index, edge, orig)
+                  onStartResize={(kind, index, edge, orig, origSrc, targetAspect) =>
+                    startOverlayResize(kind, index, edge, orig, origSrc, targetAspect)
                   }
                   onToggleCropZoom={(idx) =>
                     setCroppingZoomIndex((curr) => (curr === idx ? null : idx))

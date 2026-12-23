@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  computeCroppedZoom,
   computeMovedRect,
   computeResizedRect,
   MIN_REGION_SIZE,
@@ -92,5 +93,30 @@ describe("regionGeometry", () => {
     expect(clamped.w / clamped.h).toBeCloseTo(2.0, 6);
     expect(clamped.x + clamped.w).toBeLessThanOrEqual(1 + 1e-9);
     expect(clamped.y + clamped.h).toBeLessThanOrEqual(1 + 1e-9);
+  });
+
+  it("resets prior stretching to true targetAspect when Alt is held", () => {
+    // Stretched 4:1 box (0.4 x 0.1) whose true source ratio is 1:1
+    const stretched = { x: 0.3, y: 0.4, w: 0.4, h: 0.1 };
+    const reset = computeResizedRect(stretched, "se", 0.7, 0.7, MIN_REGION_SIZE, {
+      targetAspect: 1.0,
+    });
+    expect(reset.w / reset.h).toBeCloseTo(1.0, 6);
+    expect(reset.x + reset.w / 2).toBeCloseTo(0.5, 6);
+    expect(reset.y + reset.h / 2).toBeCloseTo(0.45, 6);
+  });
+
+  it("crops zoom src and dst proportionally without stretching", () => {
+    const src = { x: 0.2, y: 0.2, w: 0.2, h: 0.2 };
+    const dst = { x: 0.2, y: 0.2, w: 0.4, h: 0.4 }; // 2x zoomed
+    // Pulling right edge inward to halfway trims the right half of src and dst
+    const cropped = computeCroppedZoom(src, dst, "e", 0.4, 0.4);
+    expect(cropped.dst.x).toBeCloseTo(0.2, 6);
+    expect(cropped.dst.w).toBeCloseTo(0.2, 6);
+    expect(cropped.src.x).toBeCloseTo(0.2, 6);
+    expect(cropped.src.w).toBeCloseTo(0.1, 6);
+    // Zoom scale stays 2.0x (no stretching)
+    expect(cropped.dst.w / cropped.src.w).toBeCloseTo(2.0, 6);
+    expect(cropped.dst.h / cropped.src.h).toBeCloseTo(2.0, 6);
   });
 });

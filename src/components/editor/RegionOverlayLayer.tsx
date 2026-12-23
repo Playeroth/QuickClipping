@@ -19,7 +19,14 @@ interface RegionOverlayLayerProps {
   playing: boolean;
   contentSize: { width: number; height: number } | null;
   onStartMove: (kind: RegionKind, index: number, orig: RegionRect, e: React.MouseEvent) => void;
-  onStartResize: (kind: RegionKind, index: number, edge: ResizeEdge, orig: RegionRect) => void;
+  onStartResize: (
+    kind: RegionKind,
+    index: number,
+    edge: ResizeEdge,
+    orig: RegionRect,
+    origSrc?: RegionRect,
+    targetAspect?: number
+  ) => void;
   onToggleCropZoom: (index: number) => void;
   onRemoveCutout: (index: number) => void;
   onRemoveZoom: (index: number) => void;
@@ -205,97 +212,83 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
       {mode === "zoom" &&
         zoomOverlays.map((z, idx) => {
           const isCropping = croppingZoomIndex === idx;
+          const srcAspect = z.src.w / Math.max(0.001, z.src.h);
           return (
-            <React.Fragment key={`zoom-${idx}`}>
-              <div
-                onMouseDown={(e) => {
+            <div
+              key={`zoom-${idx}`}
+              onMouseDown={(e) => {
+                if (e.button !== 0) return;
+                e.stopPropagation();
+                e.preventDefault();
+                onStartMove("zoom", idx, z.dst, e);
+              }}
+              style={{
+                left: `${z.dst.x * 100}%`,
+                top: `${z.dst.y * 100}%`,
+                width: `${z.dst.w * 100}%`,
+                height: `${z.dst.h * 100}%`,
+              }}
+              title={
+                isCropping
+                  ? "Crop mode: drag edges/corners inward to trim (click Crop or Esc to finish)"
+                  : "Drag to move • Pull edge/corner to resize (Ctrl: uniform, Shift: ratio, Alt: reset stretch)"
+              }
+              className={`absolute z-20 cursor-move border-dashed hover:border-white ${
+                isCropping
+                  ? "border-2 border-amber-300"
+                  : "border border-violet-300/90"
+              }`}
+            >
+              <ResizeHandles
+                onStart={(edge) => (e) => {
                   if (e.button !== 0) return;
                   e.stopPropagation();
                   e.preventDefault();
-                  onStartMove("zoom", idx, z.dst, e);
+                  if (isCropping) {
+                    onStartResize("zoom-crop", idx, edge, z.dst, z.src);
+                  } else {
+                    onStartResize("zoom", idx, edge, z.dst, undefined, srcAspect);
+                  }
                 }}
-                style={{
-                  left: `${z.dst.x * 100}%`,
-                  top: `${z.dst.y * 100}%`,
-                  width: `${z.dst.w * 100}%`,
-                  height: `${z.dst.h * 100}%`,
-                }}
-                title="Drag to move • Pull edge/corner to resize (Shift: keep ratio, Ctrl: uniform center)"
-                className="absolute z-20 cursor-move border border-dashed border-violet-300/90 hover:border-white"
+              />
+              <span
+                className={`pointer-events-none absolute left-1 top-1 rounded-[2px] px-1 py-0.5 text-[9px] font-medium ${
+                  isCropping
+                    ? "bg-amber-500/95 font-semibold text-zinc-950"
+                    : "bg-zinc-900/90 text-violet-200"
+                }`}
               >
-                <ResizeHandles
-                  onStart={(edge) => (e) => {
-                    if (e.button !== 0) return;
+                {isCropping ? "Crop" : formatZoomBadge(z)}
+              </span>
+              <div className="absolute right-1 top-1 z-10 flex items-center gap-1">
+                <button
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
                     e.stopPropagation();
-                    e.preventDefault();
-                    onStartResize("zoom", idx, edge, z.dst);
+                    onToggleCropZoom(idx);
                   }}
-                />
-                <span className="pointer-events-none absolute left-1 top-1 rounded-[2px] bg-zinc-900/90 px-1 py-0.5 text-[9px] font-medium text-violet-200">
-                  {formatZoomBadge(z)}
-                </span>
-                <div className="absolute right-1 top-1 z-10 flex items-center gap-1">
-                  <button
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onToggleCropZoom(idx);
-                    }}
-                    title={isCropping ? "Done re-cropping source" : "Re-crop zoom source"}
-                    className={`flex h-5 w-5 items-center justify-center rounded-[2px] transition ${
-                      isCropping
-                        ? "bg-amber-500 text-zinc-950 hover:bg-amber-400"
-                        : "bg-zinc-800/90 text-zinc-200 hover:bg-violet-600 hover:text-white"
-                    }`}
-                  >
-                    <Crop className="h-3 w-3" />
-                  </button>
-                  <button
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onRemoveZoom(idx);
-                    }}
-                    title="Remove zoom"
-                    className="flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Editable Source Crop Frame (re-crop which region feeds this zoom box) */}
-              {isCropping && (
-                <div
-                  onMouseDown={(e) => {
-                    if (e.button !== 0) return;
-                    e.stopPropagation();
-                    e.preventDefault();
-                    onStartMove("zoom-src", idx, z.src, e);
-                  }}
-                  style={{
-                    left: `${z.src.x * 100}%`,
-                    top: `${z.src.y * 100}%`,
-                    width: `${z.src.w * 100}%`,
-                    height: `${z.src.h * 100}%`,
-                  }}
-                  title="Drag to move source area • Pull edge/corner to re-crop (Shift: keep ratio, Ctrl: uniform center)"
-                  className="absolute z-[25] cursor-move border-2 border-dashed border-amber-300 bg-amber-400/10 hover:border-amber-200"
+                  title={isCropping ? "Done cropping" : "Crop this zoom box"}
+                  className={`flex h-5 w-5 items-center justify-center rounded-[2px] transition ${
+                    isCropping
+                      ? "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+                      : "bg-zinc-800/90 text-zinc-200 hover:bg-violet-600 hover:text-white"
+                  }`}
                 >
-                  <ResizeHandles
-                    onStart={(edge) => (e) => {
-                      if (e.button !== 0) return;
-                      e.stopPropagation();
-                      e.preventDefault();
-                      onStartResize("zoom-src", idx, edge, z.src);
-                    }}
-                  />
-                  <span className="pointer-events-none absolute left-1 top-1 rounded-[2px] bg-amber-500/95 px-1 py-0.5 text-[9px] font-semibold text-zinc-950">
-                    Source
-                  </span>
-                </div>
-              )}
-            </React.Fragment>
+                  <Crop className="h-3 w-3" />
+                </button>
+                <button
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onRemoveZoom(idx);
+                  }}
+                  title="Remove zoom"
+                  className="flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
           );
         })}
 

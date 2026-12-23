@@ -34,6 +34,8 @@ export interface ResizeModifiers {
   keepAspect?: boolean;
   /** Hold Ctrl: scale uniformly from center on all 4 sides (keeps aspect ratio) */
   fromCenter?: boolean;
+  /** Hold Alt: reset stretch to this exact width/height ratio and scale uniformly from center */
+  targetAspect?: number;
 }
 
 export function computeResizedRect(
@@ -44,12 +46,34 @@ export function computeResizedRect(
   minSize: number = MIN_REGION_SIZE,
   modifiers: ResizeModifiers = {}
 ): RegionRect {
-  const { keepAspect = false, fromCenter = false } = modifiers;
+  const { keepAspect = false, fromCenter = false, targetAspect } = modifiers;
   const origW = Math.max(minSize, orig.w);
   const origH = Math.max(minSize, orig.h);
   const origR = orig.x + origW;
   const origB = orig.y + origH;
   const minS = Math.max(minSize / origW, minSize / origH);
+
+  // Alt: reset any prior stretching back to true source aspect ratio, centered uniformly
+  if (targetAspect !== undefined && targetAspect > 0) {
+    const cx = orig.x + origW / 2;
+    const cy = orig.y + origH / 2;
+    const hasH = edge.includes("w") || edge.includes("e");
+    const hasV = edge.includes("n") || edge.includes("s");
+    // Base un-stretched box keeping the same geometric area or width reference
+    const baseH = Math.sqrt((origW * origH) / targetAspect);
+    const baseW = baseH * targetAspect;
+    const hw = Math.max(minSize / 2, baseW / 2);
+    const hh = Math.max(minSize / 2, baseH / 2);
+    const sx = Math.abs(nx - cx) / hw;
+    const sy = Math.abs(ny - cy) / hh;
+    const rawS = hasH && hasV ? Math.max(sx, sy) : hasH ? sx : sy;
+    const minTs = Math.max(minSize / (hw * 2), minSize / (hh * 2));
+    const maxS = Math.min(cx / hw, (1 - cx) / hw, cy / hh, (1 - cy) / hh);
+    const s = Math.max(minTs, Math.min(Math.max(minTs, maxS), rawS));
+    const w = hw * 2 * s;
+    const h = hh * 2 * s;
+    return { x: cx - w / 2, y: cy - h / 2, w, h };
+  }
 
   // Ctrl: uniform scale on all 4 sides from center
   if (fromCenter) {
@@ -113,4 +137,48 @@ export function computeResizedRect(
   if (edge.includes("n")) top = Math.min(bottom - minSize, Math.max(0, ny));
   if (edge.includes("s")) bottom = Math.max(top + minSize, Math.min(1, ny));
   return { x: left, y: top, w: right - left, h: bottom - top };
+}
+
+/**
+ * In-place crop for a Zoom box: moving an edge/corner trims or reveals the exact
+ * matching portion of `src` while keeping the zoomed pixels locked in place.
+ */
+export function computeCroppedZoom(
+  origSrc: RegionRect,
+  origDst: RegionRect,
+  edge: ResizeEdge,
+  nx: number,
+  ny: number,
+  minSize: number = MIN_REGION_SIZE
+): { src: RegionRect; dst: RegionRect } {
+  const minDstL = Math.max(0, origDst.x - (origSrc.x / Math.max(1e-6, origSrc.w)) * origDst.w);
+  const maxDstR = Math.min(1, origDst.x + ((1 - origSrc.x) / Math.max(1e-6, origSrc.w)) * origDst.w);
+  const minDstT = Math.max(0, origDst.y - (origSrc.y / Math.max(1e-6, origSrc.h)) * origDst.h);
+  const maxDstB = Math.min(1, origDst.y + ((1 - origSrc.y) / Math.max(1e-6, origSrc.h)) * origDst.h);
+
+  let left = origDst.x;
+  let top = origDst.y;
+  let right = origDst.x + origDst.w;
+  let bottom = origDst.y + origDst.h;
+
+  if (edge.includes("w")) left = Math.min(right - minSize, Math.max(minDstL, nx));
+  if (edge.includes("e")) right = Math.max(left + minSize, Math.min(maxDstR, nx));
+  if (edge.includes("n")) top = Math.min(bottom - minSize, Math.max(minDstT, ny));
+  if (edge.includes("s")) bottom = Math.max(top + minSize, Math.min(maxDstB, ny));
+
+  const dst: RegionRect = { x: left, y: top, w: right - left, h: bottom - top };
+  const u0 = (dst.x - origDst.x) / Math.max(1e-6, origDst.w);
+  const v0 = (dst.y - origDst.y) / Math.max(1e-6, origDst.h);
+  const u1 = (dst.x + dst.w - origDst.x) / Math.max(1e-6, origDst.w);
+  const v1 = (dst.y + dst.h - origDst.y) / Math.max(1e-6, origDst.h);
+
+  const sx0 = Math.max(0, Math.min(1, origSrc.x + u0 * origSrc.w));
+  const sy0 = Math.max(0, Math.min(1, origSrc.y + v0 * origSrc.h));
+  const sx1 = Math.max(sx0 + 0.005, Math.min(1, origSrc.x + u1 * origSrc.w));
+  const sy1 = Math.max(sy0 + 0.005, Math.min(1, origSrc.y + v1 * origSrc.h));
+
+  return {
+    src: { x: sx0, y: sy0, w: sx1 - sx0, h: sy1 - sy0 },
+    dst,
+  };
 }
