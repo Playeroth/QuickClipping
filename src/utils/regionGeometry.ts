@@ -29,13 +29,81 @@ export function computeMovedRect(orig: RegionRect, dx: number, dy: number): Regi
   return { x, y, w: orig.w, h: orig.h };
 }
 
+export interface ResizeModifiers {
+  /** Hold Shift: lock aspect ratio anchored at opposite edge/corner */
+  keepAspect?: boolean;
+  /** Hold Ctrl: scale uniformly from center on all 4 sides (keeps aspect ratio) */
+  fromCenter?: boolean;
+}
+
 export function computeResizedRect(
   orig: RegionRect,
   edge: ResizeEdge,
   nx: number,
   ny: number,
-  minSize: number = MIN_REGION_SIZE
+  minSize: number = MIN_REGION_SIZE,
+  modifiers: ResizeModifiers = {}
 ): RegionRect {
+  const { keepAspect = false, fromCenter = false } = modifiers;
+  const origW = Math.max(minSize, orig.w);
+  const origH = Math.max(minSize, orig.h);
+  const origR = orig.x + origW;
+  const origB = orig.y + origH;
+  const minS = Math.max(minSize / origW, minSize / origH);
+
+  // Ctrl: uniform scale on all 4 sides from center
+  if (fromCenter) {
+    const cx = orig.x + origW / 2;
+    const cy = orig.y + origH / 2;
+    const hw = origW / 2;
+    const hh = origH / 2;
+    const hasH = edge.includes("w") || edge.includes("e");
+    const hasV = edge.includes("n") || edge.includes("s");
+    const sx = Math.abs(nx - cx) / hw;
+    const sy = Math.abs(ny - cy) / hh;
+    const rawS = hasH && hasV ? Math.max(sx, sy) : hasH ? sx : sy;
+    const maxS = Math.min(cx / hw, (1 - cx) / hw, cy / hh, (1 - cy) / hh);
+    const s = Math.max(minS, Math.min(Math.max(minS, maxS), rawS));
+    const w = origW * s;
+    const h = origH * s;
+    return { x: cx - w / 2, y: cy - h / 2, w, h };
+  }
+
+  // Shift: aspect-ratio-locked scale anchored at opposite edge/corner
+  if (keepAspect) {
+    const hasW = edge.includes("w");
+    const hasE = edge.includes("e");
+    const hasN = edge.includes("n");
+    const hasS = edge.includes("s");
+    const hasH = hasW || hasE;
+    const hasV = hasN || hasS;
+
+    let rawS = 1;
+    if (hasH && hasV) {
+      const dx = hasW ? Math.max(0, origR - nx) : Math.max(0, nx - orig.x);
+      const dy = hasN ? Math.max(0, origB - ny) : Math.max(0, ny - orig.y);
+      rawS = Math.max(dx / origW, dy / origH);
+    } else if (hasH) {
+      const dx = hasW ? Math.max(0, origR - nx) : Math.max(0, nx - orig.x);
+      rawS = dx / origW;
+    } else {
+      const dy = hasN ? Math.max(0, origB - ny) : Math.max(0, ny - orig.y);
+      rawS = dy / origH;
+    }
+
+    const cx = orig.x + origW / 2;
+    const cy = orig.y + origH / 2;
+    const maxSx = hasW ? origR / origW : hasE ? (1 - orig.x) / origW : Math.min(cx / (origW / 2), (1 - cx) / (origW / 2));
+    const maxSy = hasN ? origB / origH : hasS ? (1 - orig.y) / origH : Math.min(cy / (origH / 2), (1 - cy) / (origH / 2));
+    const maxS = Math.max(minS, Math.min(maxSx, maxSy));
+    const s = Math.max(minS, Math.min(maxS, rawS));
+    const w = origW * s;
+    const h = origH * s;
+    const x = hasW ? origR - w : hasE ? orig.x : cx - w / 2;
+    const y = hasN ? origB - h : hasS ? orig.y : cy - h / 2;
+    return { x, y, w, h };
+  }
+
   let left = orig.x;
   let top = orig.y;
   let right = orig.x + orig.w;

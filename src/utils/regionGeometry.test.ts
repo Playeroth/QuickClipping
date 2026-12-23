@@ -50,4 +50,47 @@ describe("regionGeometry", () => {
     expect(clamped.w).toBeCloseTo(0.5, 6);
     expect(clamped.h).toBeCloseTo(0.4, 6);
   });
+
+  it("scales uniformly from center when fromCenter (Ctrl) is held", () => {
+    const orig = { x: 0.4, y: 0.4, w: 0.2, h: 0.1 }; // center (0.5, 0.45)
+    const scaled = computeResizedRect(orig, "e", 0.7, 0.45, MIN_REGION_SIZE, {
+      fromCenter: true,
+    });
+    // Doubling half-width doubles width AND height symmetrically around (0.5, 0.45)
+    expect(scaled.w).toBeCloseTo(0.4, 6);
+    expect(scaled.h).toBeCloseTo(0.2, 6);
+    expect(scaled.x + scaled.w / 2).toBeCloseTo(0.5, 6);
+    expect(scaled.y + scaled.h / 2).toBeCloseTo(0.45, 6);
+
+    // Dragging way past border keeps aspect ratio and stays inside 0..1
+    const capped = computeResizedRect(orig, "se", 1.0, 1.0, MIN_REGION_SIZE, {
+      fromCenter: true,
+    });
+    expect(capped.w / capped.h).toBeCloseTo(orig.w / orig.h, 6);
+    expect(capped.x).toBeGreaterThanOrEqual(-1e-9);
+    expect(capped.y).toBeGreaterThanOrEqual(-1e-9);
+    expect(capped.x + capped.w).toBeLessThanOrEqual(1 + 1e-9);
+    expect(capped.y + capped.h).toBeLessThanOrEqual(1 + 1e-9);
+  });
+
+  it("locks aspect ratio anchored to opposite corner when keepAspect (Shift) is held", () => {
+    const orig = { x: 0.2, y: 0.2, w: 0.2, h: 0.1 }; // AR = 2:1
+    const scaled = computeResizedRect(orig, "se", 0.6, 0.25, MIN_REGION_SIZE, {
+      keepAspect: true,
+    });
+    expect(scaled.x).toBeCloseTo(0.2, 6);
+    expect(scaled.y).toBeCloseTo(0.2, 6);
+    expect(scaled.w).toBeCloseTo(0.4, 6);
+    expect(scaled.h).toBeCloseTo(0.2, 6);
+
+    // Clamping at right edge preserves 2:1 ratio
+    const clamped = computeResizedRect(orig, "se", 1.0, 1.0, MIN_REGION_SIZE, {
+      keepAspect: true,
+    });
+    expect(clamped.x).toBeCloseTo(0.2, 6);
+    expect(clamped.y).toBeCloseTo(0.2, 6);
+    expect(clamped.w / clamped.h).toBeCloseTo(2.0, 6);
+    expect(clamped.x + clamped.w).toBeLessThanOrEqual(1 + 1e-9);
+    expect(clamped.y + clamped.h).toBeLessThanOrEqual(1 + 1e-9);
+  });
 });

@@ -134,6 +134,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   const [overlayMode, setOverlayMode] = useState<OverlayMode>("none");
   const [cutouts, setCutouts] = useState<CutoutRect[]>([]);
   const [zoomOverlays, setZoomOverlays] = useState<ZoomOverlay[]>([]);
+  const [croppingZoomIndex, setCroppingZoomIndex] = useState<number | null>(null);
 
   const [dragState, setDragState] = useState<
     | { kind: "playhead"; wasPlaying: boolean }
@@ -756,8 +757,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     onUpdateRect: (kind, index, rect) => {
       if (kind === "cutout") {
         setCutouts((prev) => prev.map((c, i) => (i === index ? rect : c)));
-      } else {
+      } else if (kind === "zoom") {
         setZoomOverlays((prev) => prev.map((z, i) => (i === index ? { ...z, dst: rect } : z)));
+      } else {
+        setZoomOverlays((prev) => prev.map((z, i) => (i === index ? { ...z, src: rect } : z)));
       }
     },
   });
@@ -831,6 +834,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         setSoloIndices([]);
         setCutouts([]);
         setZoomOverlays([]);
+        setCroppingZoomIndex(null);
         cancelOverlayDrag();
         setOverlayMode("none");
         pendingPostExportSyncRef.current = true;
@@ -873,7 +877,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     if (!zoomedPreview && overlayMode === "none") return;
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (overlayMode !== "none") {
+        if (croppingZoomIndex !== null) {
+          setCroppingZoomIndex(null);
+          cancelOverlayDrag();
+        } else if (overlayMode !== "none") {
           setOverlayMode("none");
           cancelOverlayDrag();
         } else if (zoomedPreview) {
@@ -883,7 +890,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
     window.addEventListener("keydown", onEsc);
     return () => window.removeEventListener("keydown", onEsc);
-  }, [zoomedPreview, overlayMode, cancelOverlayDrag]);
+  }, [zoomedPreview, overlayMode, croppingZoomIndex, cancelOverlayDrag]);
 
   return (
     <div className="flex h-full flex-col bg-zinc-950 text-zinc-100">
@@ -1006,6 +1013,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                   mode={overlayMode}
                   cutouts={cutouts}
                   zoomOverlays={zoomOverlays}
+                  croppingZoomIndex={croppingZoomIndex}
                   draftRect={draftRect}
                   videoRef={videoRef}
                   videoReady={videoReady}
@@ -1019,12 +1027,18 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                   onStartResize={(kind, index, edge, orig) =>
                     startOverlayResize(kind, index, edge, orig)
                   }
+                  onToggleCropZoom={(idx) =>
+                    setCroppingZoomIndex((curr) => (curr === idx ? null : idx))
+                  }
                   onRemoveCutout={(idx) =>
                     setCutouts((prev) => prev.filter((_, i) => i !== idx))
                   }
-                  onRemoveZoom={(idx) =>
-                    setZoomOverlays((prev) => prev.filter((_, i) => i !== idx))
-                  }
+                  onRemoveZoom={(idx) => {
+                    setCroppingZoomIndex((curr) =>
+                      curr === null ? null : curr === idx ? null : curr > idx ? curr - 1 : curr
+                    );
+                    setZoomOverlays((prev) => prev.filter((_, i) => i !== idx));
+                  }}
                 />
               </div>
             </div>
@@ -1097,7 +1111,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
           <div className="flex items-center justify-end gap-1.5">
             <button
-              onClick={() => setOverlayMode((m) => (m === "zoom" ? "none" : "zoom"))}
+              onClick={() => {
+                setCroppingZoomIndex(null);
+                setOverlayMode((m) => (m === "zoom" ? "none" : "zoom"));
+              }}
               className={cx(
                 overlayMode === "zoom" ? ui.button.primary : ui.button.secondary,
                 "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
@@ -1109,7 +1126,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             </button>
             {zoomOverlays.length > 0 && (
               <button
-                onClick={() => setZoomOverlays([])}
+                onClick={() => {
+                  setCroppingZoomIndex(null);
+                  setZoomOverlays([]);
+                }}
                 className={cx(ui.button.secondary, "px-2 py-1.5 text-xs text-zinc-400 hover:text-zinc-100")}
                 title="Clear Zoom Areas"
               >
@@ -1117,7 +1137,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
               </button>
             )}
             <button
-              onClick={() => setOverlayMode((m) => (m === "cutout" ? "none" : "cutout"))}
+              onClick={() => {
+                setCroppingZoomIndex(null);
+                setOverlayMode((m) => (m === "cutout" ? "none" : "cutout"));
+              }}
               className={cx(
                 overlayMode === "cutout" ? ui.button.primary : ui.button.secondary,
                 "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"

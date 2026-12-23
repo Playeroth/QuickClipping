@@ -8,7 +8,7 @@ import {
   type ResizeEdge,
 } from "../utils/regionGeometry";
 
-export type RegionKind = "cutout" | "zoom";
+export type RegionKind = "cutout" | "zoom" | "zoom-src";
 
 export type RegionDragState =
   | { kind: RegionKind; op: "draw"; startX: number; startY: number }
@@ -124,7 +124,10 @@ export function useRegionDrag({
         const moved = computeMovedRect(drag.orig, rawX - drag.startX, rawY - drag.startY);
         callbacksRef.current.onUpdateRect(drag.kind, drag.index, moved);
       } else {
-        const resized = computeResizedRect(drag.orig, drag.edge, nx, ny, MIN_REGION_SIZE);
+        const resized = computeResizedRect(drag.orig, drag.edge, nx, ny, MIN_REGION_SIZE, {
+          keepAspect: e.shiftKey,
+          fromCenter: e.ctrlKey,
+        });
         callbacksRef.current.onUpdateRect(drag.kind, drag.index, resized);
       }
     };
