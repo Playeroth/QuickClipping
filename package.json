@@ -7,6 +7,9 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "test": "vitest run",
+    "test:rust": "cargo test --lib --manifest-path src-tauri/Cargo.toml",
+    "test:rust:release": "cargo test --release --manifest-path src-tauri/Cargo.toml",
+    "check:nvenc": "python scripts/check-nvenc-abi.py",
     "tauri": "tauri",
     "fetch-ffmpeg": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-ffmpeg.ps1",
     "build:exe": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1"
