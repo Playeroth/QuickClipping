@@ -19,6 +19,7 @@ import {
   type ClipInfo,
 } from "../types/ipc";
 import { cx, ui } from "../styles/ui";
+import { prefetchClipAudioPreviews } from "../utils/audioPreviewCache";
 import { Kbd } from "./ui/primitives";
 import {
   formatDecimalMb,
@@ -503,6 +504,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                   {/* Thumbnail / Hover Auto-Play Preview with Grabbable Progress Bar */}
                   <div
                     onMouseEnter={() => {
+                      prefetchClipAudioPreviews(clip);
                       const saved = savedPreviewCache.get(clip.id)?.timeSecs ?? 0;
                       const initialRatio =
                         clip.durationSecs > 0

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { mediaUrl, type AudioTrackMix, type EditTimeline, type TimeRange } from "../types/ipc";
+import { prefetchAudioBlob } from "../utils/audioPreviewCache";
 
 interface UseMultiTrackPlayerArgs {
   videoPath: string;
@@ -86,8 +87,6 @@ export function useMultiTrackPlayer({
   useEffect(() => {
     let cancelled = false;
     const blobUrls: string[] = [];
-    const created: HTMLAudioElement[] = [];
-    const gains: GainNode[] = [];
     const pendingListeners: Array<() => void> = [];
 
     audioElsRef.current.forEach((el) => {
@@ -108,38 +107,32 @@ export function useMultiTrackPlayer({
       return;
     }
 
-    (async () => {
-      const ctx = getAudioContext();
-      const urls = await Promise.all(
-        audioPreviewPaths.map(async (p) => {
-          try {
-            const res = await fetch(mediaUrl(p));
-            if (res.ok) {
-              const blob = await res.blob();
-              const objUrl = URL.createObjectURL(blob);
-              blobUrls.push(objUrl);
-              return { url: objUrl, isBlob: true };
-            }
-          } catch {
-            // fallback to direct mediaUrl below
-          }
-          return { url: mediaUrl(p), isBlob: false };
-        })
-      );
+    const ctx = getAudioContext();
+    const created: Array<HTMLAudioElement | undefined> = new Array(audioPreviewPaths.length);
+    const gains: Array<GainNode | undefined> = new Array(audioPreviewPaths.length);
 
-      if (cancelled) {
-        blobUrls.forEach((u) => URL.revokeObjectURL(u));
-        return;
-      }
+    // Attach each track the instant its blob resolves (no Promise.all barrier)
+    // and reuse pre-warmed blobs from audioPreviewCache for near-0ms cold starts.
+    audioPreviewPaths.forEach((p, idx) => {
+      (async () => {
+        const blob = await prefetchAudioBlob(p);
+        if (cancelled) return;
 
-      const masterVol = computeBoostGain(latestPreviewVolRef.current);
-      const pMuted = latestPreviewMutedRef.current;
-      const tracks = latestAudioTracksRef.current;
+        let url: string;
+        let isBlob = false;
+        if (blob) {
+          url = URL.createObjectURL(blob);
+          blobUrls.push(url);
+          isBlob = true;
+        } else {
+          url = mediaUrl(p);
+        }
 
-      urls.forEach(({ url, isBlob }, idx) => {
+        const masterVol = computeBoostGain(latestPreviewVolRef.current);
+        const pMuted = latestPreviewMutedRef.current;
+        const track = latestAudioTracksRef.current[idx];
         const el = new Audio(url);
         el.preload = "auto";
-        const track = tracks[idx];
         const targetGain =
           pMuted || (track && track.muted) ? 0 : (track ? track.volume : 1) * masterVol;
 
@@ -151,6 +144,7 @@ export function useMultiTrackPlayer({
             src.connect(gain);
             gain.connect(limiterRef.current ?? ctx.destination);
             gains[idx] = gain;
+            trackGainsRef.current[idx] = gain;
             el.muted = false;
             el.volume = 1;
           } catch {
@@ -161,6 +155,9 @@ export function useMultiTrackPlayer({
           el.muted = pMuted || Boolean(track?.muted);
           el.volume = Math.min(1, Math.max(0, targetGain));
         }
+
+        created[idx] = el;
+        audioElsRef.current[idx] = el;
 
         // Sync with video if user already pressed play while tracks were loading
         const v = videoRef.current;
@@ -195,18 +192,14 @@ export function useMultiTrackPlayer({
             // ignore
           }
         }
-
-        created.push(el);
-      });
-
-      audioElsRef.current = created;
-      trackGainsRef.current = gains;
-    })();
+      })();
+    });
 
     return () => {
       cancelled = true;
       pendingListeners.forEach((fn) => fn());
       created.forEach((el) => {
+        if (!el) return;
         el.pause();
         el.src = "";
       });

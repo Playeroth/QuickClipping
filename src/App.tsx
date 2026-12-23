@@ -12,6 +12,7 @@ import {
 import { ClipLibrary, type PendingClip } from "./components/ClipLibrary";
 import { QuickEditor } from "./components/QuickEditor";
 import { SettingsModal } from "./components/SettingsModal";
+import { prefetchClipAudioPreviews } from "./utils/audioPreviewCache";
 
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -47,6 +48,7 @@ export const App: React.FC = () => {
       const list = await api.listClips();
       const visible = list.filter((c) => !deletingPathsRef.current.has(c.path));
       setClips(visible);
+      if (visible[0]) prefetchClipAudioPreviews(visible[0]);
       return visible;
     } finally {
       setLoading(false);
