@@ -89,6 +89,13 @@ export interface CutoutRect {
   h: number;
 }
 
+export interface ZoomOverlay {
+  /** Normalized 0..1 source region copied from the main video frame */
+  src: CutoutRect;
+  /** Normalized 0..1 destination box where the magnified copy is drawn */
+  dst: CutoutRect;
+}
+
 export interface ExportRequest {
   inputPath: string;
   outputPath: string;
@@ -101,6 +108,7 @@ export interface ExportRequest {
   sourceHeight: number;
   sourceFps: number;
   cutouts?: CutoutRect[];
+  zoomOverlays?: ZoomOverlay[];
 }
 
 export interface ExportResult {

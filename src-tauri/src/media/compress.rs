@@ -148,6 +148,76 @@ pub fn resolve_cutout_plan(src_w: u32, src_h: u32, cutouts: &[CutoutRect]) -> Cu
     CutoutFilterPlan { crop, drawboxes }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ZoomOverlay {
+    /// Normalized 0..1 source region copied from the main video frame
+    pub src: CutoutRect,
+    /// Normalized 0..1 destination box where the magnified copy is drawn
+    pub dst: CutoutRect,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoomOverlayPx {
+    pub sx: u32,
+    pub sy: u32,
+    pub sw: u32,
+    pub sh: u32,
+    pub dx: u32,
+    pub dy: u32,
+    pub dw: u32,
+    pub dh: u32,
+}
+
+fn rect_to_even_px(r: &CutoutRect, max_w: u32, max_h: u32) -> Option<(u32, u32, u32, u32)> {
+    if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() {
+        return None;
+    }
+    let x0 = r.x.clamp(0.0, 1.0);
+    let y0 = r.y.clamp(0.0, 1.0);
+    let x1 = (r.x + r.w).clamp(0.0, 1.0);
+    let y1 = (r.y + r.h).clamp(0.0, 1.0);
+    let px0 = (((x0 * max_w as f64).round() as u32).min(max_w)) & !1;
+    let py0 = (((y0 * max_h as f64).round() as u32).min(max_h)) & !1;
+    let px1 = (((x1 * max_w as f64).round() as u32).min(max_w)) & !1;
+    let py1 = (((y1 * max_h as f64).round() as u32).min(max_h)) & !1;
+    if px1 <= px0 + 3 || py1 <= py0 + 3 {
+        return None;
+    }
+    Some((px0, py0, (px1 - px0) & !1, (py1 - py0) & !1))
+}
+
+/// Resolves normalized floating zoom overlays into clamped even source/destination pixel rects.
+pub fn resolve_zoom_overlays(
+    src_w: u32,
+    src_h: u32,
+    overlays: &[ZoomOverlay],
+) -> Vec<ZoomOverlayPx> {
+    if overlays.is_empty() || src_w < 16 || src_h < 16 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(overlays.len());
+    for z in overlays {
+        let Some((sx, sy, sw, sh)) = rect_to_even_px(&z.src, src_w, src_h) else {
+            continue;
+        };
+        let Some((dx, dy, dw, dh)) = rect_to_even_px(&z.dst, src_w, src_h) else {
+            continue;
+        };
+        out.push(ZoomOverlayPx {
+            sx,
+            sy,
+            sw,
+            sh,
+            dx,
+            dy,
+            dw,
+            dh,
+        });
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
@@ -164,6 +234,8 @@ pub struct ExportRequest {
     pub source_fps: f64,
     #[serde(default)]
     pub cutouts: Vec<CutoutRect>,
+    #[serde(default)]
+    pub zoom_overlays: Vec<ZoomOverlay>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -425,6 +497,7 @@ pub fn build_ffmpeg_export_args(
     use_cpu_encoder: bool,
     override_video_kbps: Option<u32>,
     cutout_plan: Option<&CutoutFilterPlan>,
+    zoom_overlays: &[ZoomOverlayPx],
 ) -> Vec<String> {
     let mut args = vec![
         "-y".to_string(),
@@ -438,8 +511,9 @@ pub fn build_ffmpeg_export_args(
     let has_cutouts = cutout_plan
         .map(|cp| cp.crop.is_some() || !cp.drawboxes.is_empty())
         .unwrap_or(false);
+    let has_zoom = !zoom_overlays.is_empty();
 
-    if plan.stream_copy && !has_cutouts {
+    if plan.stream_copy && !has_cutouts && !has_zoom {
         args.extend([
             "-i".into(),
             input_path.to_string_lossy().to_string(),
@@ -521,27 +595,71 @@ pub fn build_ffmpeg_export_args(
         v_post_filters.push(format!("fps={:.3}", plan.output_fps));
     }
     let post_chain = v_post_filters.join(",");
+    let has_post = !post_chain.is_empty();
 
     if kept_segments.len() == 1 {
-        if post_chain.is_empty() {
+        if !has_zoom && !has_post {
             if let Some(last) = filter_parts.last_mut() {
                 *last = last.replace("[v0]", "[vout]");
             }
-        } else {
+        } else if !has_zoom {
             filter_parts.push(format!("[v0]{post_chain}[vout]"));
+        } else {
+            if let Some(last) = filter_parts.last_mut() {
+                *last = last.replace("[v0]", "[vbase]");
+            }
         }
-    } else if post_chain.is_empty() {
+    } else if !has_zoom && !has_post {
         filter_parts.push(format!(
             "{}concat=n={}:v=1:a=0[vout]",
             v_labels.join(""),
             kept_segments.len()
         ));
-    } else {
+    } else if !has_zoom {
         filter_parts.push(format!(
             "{}concat=n={}:v=1:a=0,{post_chain}[vout]",
             v_labels.join(""),
             kept_segments.len()
         ));
+    } else {
+        filter_parts.push(format!(
+            "{}concat=n={}:v=1:a=0[vbase]",
+            v_labels.join(""),
+            kept_segments.len()
+        ));
+    }
+
+    if has_zoom {
+        let mut split_labels = vec!["[zb0]".to_string()];
+        for i in 0..zoom_overlays.len() {
+            split_labels.push(format!("[zs{i}]"));
+        }
+        filter_parts.push(format!(
+            "[vbase]split={}{}",
+            zoom_overlays.len() + 1,
+            split_labels.join("")
+        ));
+        for (i, z) in zoom_overlays.iter().enumerate() {
+            filter_parts.push(format!(
+                "[zs{i}]crop={}:{}:{}:{},scale={}:{}:flags=lanczos[z{i}]",
+                z.sw, z.sh, z.sx, z.sy, z.dw, z.dh
+            ));
+            let next_label = if i + 1 == zoom_overlays.len() && !has_post {
+                "[vout]".to_string()
+            } else {
+                format!("[zb{}]", i + 1)
+            };
+            filter_parts.push(format!(
+                "[zb{i}][z{i}]overlay=x={}:y={}{next_label}",
+                z.dx, z.dy
+            ));
+        }
+        if has_post {
+            filter_parts.push(format!(
+                "[zb{}]{post_chain}[vout]",
+                zoom_overlays.len()
+            ));
+        }
     }
 
     // Audio filter graph: trim+asetpts each enabled track per segment, concat per track, then amix(normalize=0)
@@ -730,6 +848,7 @@ where
 
     let kept = resolve_kept_segments(&req.timeline)?;
     let cutout_plan = resolve_cutout_plan(req.source_width, req.source_height, &req.cutouts);
+    let zoom_overlays = resolve_zoom_overlays(req.source_width, req.source_height, &req.zoom_overlays);
     let (eff_w, eff_h) = cutout_plan
         .crop
         .map(|(cw, ch, _, _)| (cw, ch))
@@ -744,7 +863,7 @@ where
         req.source_fps,
         &req.timeline,
     )?;
-    if cutout_plan.crop.is_some() || !cutout_plan.drawboxes.is_empty() {
+    if cutout_plan.crop.is_some() || !cutout_plan.drawboxes.is_empty() || !zoom_overlays.is_empty() {
         plan.stream_copy = false;
     }
 
@@ -764,6 +883,7 @@ where
         req.use_cpu_two_pass,
         None,
         Some(&cutout_plan),
+        &zoom_overlays,
     );
 
     if let Err(e) = run_ffmpeg_with_progress(
@@ -798,6 +918,7 @@ where
                 req.use_cpu_two_pass,
                 Some(retry_vk),
                 Some(&cutout_plan),
+                &zoom_overlays,
             );
             if let Err(e) = run_ffmpeg_with_progress(
                 ffmpeg_exe,
@@ -1093,6 +1214,7 @@ mod tests {
             false,
             None,
             None,
+            &[],
         );
         let joined = args.join(" ");
         assert!(joined.contains("setpts=PTS-STARTPTS"));
@@ -1177,6 +1299,7 @@ mod tests {
             source_height: 1080,
             source_fps: 60.0,
             cutouts: Vec::new(),
+            zoom_overlays: Vec::new(),
         };
 
         let mut last_pct = 0.0f32;
@@ -1219,5 +1342,143 @@ mod tests {
         assert_eq!(plan.drawboxes.len(), 1);
         // 50% of 1920 = 960 -> minus 384 crop offset = 576
         assert_eq!(plan.drawboxes[0], (576, 432, 192, 108));
+    }
+
+    #[test]
+    fn test_resolve_zoom_overlays_clamps_and_evens() {
+        let overlays = vec![
+            ZoomOverlay {
+                src: CutoutRect { x: 0.0, y: 0.0, w: 0.1, h: 0.1 },
+                dst: CutoutRect { x: 0.25, y: 0.25, w: 0.4, h: 0.4 },
+            },
+            // Degenerate tiny box -> skipped
+            ZoomOverlay {
+                src: CutoutRect { x: 0.5, y: 0.5, w: 0.001, h: 0.001 },
+                dst: CutoutRect { x: 0.5, y: 0.5, w: 0.1, h: 0.1 },
+            },
+            // Out-of-bounds dst -> clamped inside frame
+            ZoomOverlay {
+                src: CutoutRect { x: 0.8, y: 0.8, w: 0.5, h: 0.5 },
+                dst: CutoutRect { x: 0.7, y: 0.7, w: 0.5, h: 0.5 },
+            },
+        ];
+        let resolved = resolve_zoom_overlays(1920, 1080, &overlays);
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].sx, 0);
+        assert_eq!(resolved[0].sy, 0);
+        assert_eq!(resolved[0].sw, 192);
+        assert_eq!(resolved[0].sh, 108);
+        assert_eq!(resolved[0].dx, 480);
+        assert_eq!(resolved[0].dy, 270);
+        assert_eq!(resolved[0].dw, 768);
+        assert_eq!(resolved[0].dh, 432);
+        assert!(resolved[1].sx + resolved[1].sw <= 1920);
+        assert!(resolved[1].sy + resolved[1].sh <= 1080);
+        assert!(resolved[1].dx + resolved[1].dw <= 1920);
+        assert!(resolved[1].dy + resolved[1].dh <= 1080);
+    }
+
+    #[test]
+    fn test_build_ffmpeg_export_args_with_zoom_overlays() {
+        let tl = EditTimeline {
+            total_duration: 10.0,
+            trim_start: 0.0,
+            trim_end: 10.0,
+            cuts: Vec::new(),
+        };
+        let segs = resolve_kept_segments(&tl).unwrap();
+        let tracks = sample_tracks();
+        let mut plan = compute_compression_plan(
+            &segs,
+            &tracks,
+            None,
+            false,
+            1920,
+            1080,
+            60.0,
+            &tl,
+        )
+        .unwrap();
+        // Even if plan originally requested stream_copy, zoom overlays must force re-encode
+        plan.stream_copy = true;
+        let zooms = resolve_zoom_overlays(
+            1920,
+            1080,
+            &[ZoomOverlay {
+                src: CutoutRect { x: 0.0, y: 0.0, w: 0.1, h: 0.1 },
+                dst: CutoutRect { x: 0.25, y: 0.25, w: 0.2, h: 0.2 },
+            }],
+        );
+        let args = build_ffmpeg_export_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &segs,
+            &tracks,
+            &plan,
+            false,
+            None,
+            None,
+            &zooms,
+        );
+        let joined = args.join(" ");
+        assert!(!joined.contains("-c copy"));
+        assert!(joined.contains("split=2[zb0][zs0]"));
+        assert!(joined.contains("[zs0]crop=192:108:0:0,scale=384:216:flags=lanczos[z0]"));
+        assert!(joined.contains("[zb0][z0]overlay=x=480:y=270[vout]"));
+    }
+
+    #[test]
+    fn test_build_ffmpeg_export_args_zoom_cutout_multi_segment() {
+        let tl = EditTimeline {
+            total_duration: 10.0,
+            trim_start: 0.0,
+            trim_end: 10.0,
+            cuts: vec![TimeRange { start: 3.0, end: 5.0 }],
+        };
+        let segs = resolve_kept_segments(&tl).unwrap();
+        let tracks = sample_tracks();
+        let plan = compute_compression_plan(
+            &segs,
+            &tracks,
+            None,
+            false,
+            1536,
+            1080,
+            60.0,
+            &tl,
+        )
+        .unwrap();
+        let cutout_plan = resolve_cutout_plan(
+            1920,
+            1080,
+            &[
+                CutoutRect { x: 0.0, y: 0.0, w: 0.2, h: 1.0 },
+                CutoutRect { x: 0.5, y: 0.4, w: 0.1, h: 0.1 },
+            ],
+        );
+        let zooms = resolve_zoom_overlays(
+            1920,
+            1080,
+            &[ZoomOverlay {
+                src: CutoutRect { x: 0.0, y: 0.0, w: 0.1, h: 0.1 },
+                dst: CutoutRect { x: 0.3, y: 0.2, w: 0.2, h: 0.2 },
+            }],
+        );
+        let args = build_ffmpeg_export_args(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &segs,
+            &tracks,
+            &plan,
+            false,
+            None,
+            Some(&cutout_plan),
+            &zooms,
+        );
+        let joined = args.join(" ");
+        assert!(joined.contains("[v0][v1]concat=n=2:v=1:a=0[vbase]"));
+        assert!(joined.contains("[vbase]split=2[zb0][zs0]"));
+        assert!(joined.contains("[zb0][z0]overlay=x=576:y=216[zb1]"));
+        assert!(joined.contains("[zb1]crop=1536:1080:384:0,drawbox=x=576:y=432:w=192:h=108:color=black:t=fill[vout]"));
     }
 }
