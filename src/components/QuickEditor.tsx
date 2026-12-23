@@ -366,6 +366,16 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
   }, []);
 
+  // Pause editor playback when the window is closed (hidden to tray via X); minimizing keeps playing
+  useEffect(() => {
+    const unlistenPromise = listen("window-hidden-to-tray", () => {
+      pause();
+    });
+    return () => {
+      unlistenPromise.then((fn) => fn());
+    };
+  }, [pause]);
+
   // Backwards hotkey (default Shift) returns to Clips view
   useBackHotkey({ hotkey: backHotkey, onTrigger: onBack });
 

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, LogicalSize, Manager, Size};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 struct SavedWindowState {
@@ -275,6 +275,7 @@ pub fn run() {
                         let win_state = window.state::<Arc<SavedWindowState>>();
                         let snapshot = *win_state.state.lock().unwrap();
                         let _ = snapshot.save_default();
+                        let _ = window.emit("window-hidden-to-tray", ());
                         api.prevent_close();
                         let _ = window.hide();
                     }
