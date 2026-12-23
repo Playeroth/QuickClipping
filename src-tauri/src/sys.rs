@@ -89,6 +89,52 @@ pub fn unique_temp_path(target: &Path, tag: &str, seq: u64, ext: &str) -> PathBu
     parent.join(format!(".{stem}.{tag}_{seq}.tmp.{ext}"))
 }
 
+/// RAII guard that removes tracked temporary files on drop unless explicitly disarmed.
+pub struct TempFileGuard {
+    paths: Vec<PathBuf>,
+    disarmed: bool,
+}
+
+impl TempFileGuard {
+    pub fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            disarmed: false,
+        }
+    }
+
+    pub fn from_paths(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            disarmed: false,
+        }
+    }
+
+    pub fn track(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    pub fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Default for TempFileGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            for p in &self.paths {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
 /// Atomically replaces `dst` with `src`, retrying briefly on Windows if another reader
 /// (e.g., WebView2 `<video>` or Explorer thumbnailer) is releasing its file handle.
 pub fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {

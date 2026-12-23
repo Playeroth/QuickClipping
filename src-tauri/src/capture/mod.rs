@@ -279,41 +279,6 @@ struct ManualNvencMeta {
     started_at: Instant,
 }
 
-#[cfg(windows)]
-struct FileCleanupGuard {
-    paths: Vec<PathBuf>,
-    disarmed: bool,
-}
-
-#[cfg(windows)]
-impl FileCleanupGuard {
-    fn new(paths: Vec<PathBuf>) -> Self {
-        Self {
-            paths,
-            disarmed: false,
-        }
-    }
-
-    fn track(&mut self, path: PathBuf) {
-        self.paths.push(path);
-    }
-
-    fn disarm(&mut self) {
-        self.disarmed = true;
-    }
-}
-
-#[cfg(windows)]
-impl Drop for FileCleanupGuard {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            for p in &self.paths {
-                let _ = std::fs::remove_file(p);
-            }
-        }
-    }
-}
-
 struct RunningSession {
     stop_flag: Arc<AtomicBool>,
     child: Option<Child>,
@@ -1192,7 +1157,7 @@ impl CaptureEngine {
             let mic_log_path = clip_dir.join(format!(".{stamp}.mic.fpcm.tmp"));
             let mut app_log_paths = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
             let mut app_files = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
-            let mut cleanup = FileCleanupGuard::new(Vec::new());
+            let mut cleanup = crate::sys::TempFileGuard::new();
 
             // Create all temp files before arming any sinks so partial I/O errors leave no orphans
             let vid_file = File::create(&h264_path)?;
@@ -1281,7 +1246,7 @@ impl CaptureEngine {
 
             let mut cleanup_paths = vec![meta.h264_path.clone(), meta.mic_log_path.clone()];
             cleanup_paths.extend(meta.app_log_paths.iter().cloned());
-            let mut cleanup = FileCleanupGuard::new(cleanup_paths);
+            let mut cleanup = crate::sys::TempFileGuard::from_paths(cleanup_paths);
 
             let (start_frame, frame_count, gop_count) = match vid_sink {
                 Some(mut s) => {

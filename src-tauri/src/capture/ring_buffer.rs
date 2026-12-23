@@ -811,28 +811,6 @@ impl H264GopRingBuffer {
     }
 }
 
-struct TempCleanupGuard {
-    paths: Vec<PathBuf>,
-}
-
-impl TempCleanupGuard {
-    fn new() -> Self {
-        Self { paths: Vec::new() }
-    }
-
-    fn track(&mut self, path: PathBuf) {
-        self.paths.push(path);
-    }
-}
-
-impl Drop for TempCleanupGuard {
-    fn drop(&mut self) {
-        for p in &self.paths {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
 /// Muxes a raw H.264 Annex-B file and optional WAV audio tracks into a clean progressive
 /// `+faststart` BT.709 MP4 atomically, encoding AAC only for the supplied audible tracks.
 pub fn mux_h264_file_and_wavs_to_mp4(
@@ -849,7 +827,7 @@ pub fn mux_h264_file_and_wavs_to_mp4(
     }
     let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_mp4 = crate::sys::unique_temp_path(output_path, "mux", seq, "mp4");
-    let mut guard = TempCleanupGuard::new();
+    let mut guard = crate::sys::TempFileGuard::new();
     guard.track(tmp_mp4.clone());
 
     let mut cmd = crate::sys::hidden_command(ffmpeg_exe);
@@ -949,7 +927,7 @@ pub fn mux_h264_and_pcm_to_mp4(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
-    let mut guard = TempCleanupGuard::new();
+    let mut guard = crate::sys::TempFileGuard::new();
 
     let h264_path = base_dir.join(format!(".qc_vid_{pid}_{seq}.h264.tmp"));
     guard.track(h264_path.clone());
