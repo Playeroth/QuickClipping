@@ -295,11 +295,24 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
       }
     };
 
+    const onWindowInactive = () => {
+      if (hoveredIdRef.current) {
+        endHoverPreview(hoveredIdRef.current);
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) onWindowInactive();
+    };
+    window.addEventListener("blur", onWindowInactive);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     rafId = window.requestAnimationFrame(paintFrame);
 
     return () => {
       cancelled = true;
       paintHoverFrameRef.current = null;
+      window.removeEventListener("blur", onWindowInactive);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
       const video = hoverVideoRef.current as
         | (HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void })

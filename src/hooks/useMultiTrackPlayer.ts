@@ -59,6 +59,7 @@ export function useMultiTrackPlayer({
   const cancelPendingAudioStartRef = useRef<(() => void) | null>(null);
   const lastAudioSyncAtRef = useRef<WeakMap<HTMLAudioElement, number>>(new WeakMap());
   const lastGlobalSeekAtRef = useRef(0);
+  const lastReportedTimeRef = useRef(0);
 
   latestAudioTracksRef.current = audioTracks;
   latestPreviewVolRef.current = previewVolume;
@@ -275,6 +276,18 @@ export function useMultiTrackPlayer({
 
   useEffect(() => cancelPendingAudioStart, [cancelPendingAudioStart]);
 
+  // Close the Web Audio context on unmount so its render thread never leaks across editor opens.
+  useEffect(() => {
+    return () => {
+      const ctx = audioCtxRef.current;
+      audioCtxRef.current = null;
+      limiterRef.current = null;
+      if (ctx) {
+        ctx.close().catch(() => {});
+      }
+    };
+  }, []);
+
   const seekTo = useCallback(
     (time: number) => {
       const clamped = Math.max(playableStart, Math.min(playableEnd, time));
@@ -283,6 +296,7 @@ export function useMultiTrackPlayer({
         v.currentTime = clamped;
       }
       lastGlobalSeekAtRef.current = performance.now();
+      lastReportedTimeRef.current = clamped;
       syncAudioTime(clamped, false, true);
       setCurrentTime(clamped);
       setInBlank(isTimeInRanges(clamped, blanks));
@@ -346,12 +360,20 @@ export function useMultiTrackPlayer({
     playSessionRef.current += 1;
     cancelPendingAudioStart();
     const v = videoRef.current;
-    if (v && !v.paused) {
-      v.pause();
+    if (v) {
+      if (!v.paused) {
+        v.pause();
+      }
+      lastReportedTimeRef.current = v.currentTime;
+      setCurrentTime(v.currentTime);
     }
     audioElsRef.current.forEach((a) => {
       if (!a.paused) a.pause();
     });
+    const ctx = audioCtxRef.current;
+    if (ctx && ctx.state === "running") {
+      ctx.suspend().catch(() => {});
+    }
     playingRef.current = false;
     setPlaying(false);
   }, [cancelPendingAudioStart]);
@@ -366,9 +388,11 @@ export function useMultiTrackPlayer({
     }
   }, [play, pause]);
 
-  // High-frequency rAF loop: updates playhead, plays smoothly through blank spaces (black frame + silence),
-  // skips removed cuts (non-blank gaps), loops at playableEnd, corrects audio drift (>45ms)
+  // High-frequency rAF loop ONLY while actively playing: updates playhead (~60Hz max React renders
+  // even on 144Hz/240Hz monitors), plays smoothly through blank spaces, skips removed cuts,
+  // loops at playableEnd, and corrects audio drift. When paused or unfocused, uses 0% CPU/GPU.
   useEffect(() => {
+    if (!playing) return;
     let rafId = 0;
     const tick = () => {
       const v = videoRef.current;
@@ -424,13 +448,16 @@ export function useMultiTrackPlayer({
           inBlankRef.current = nowBlank;
           setInBlank(nowBlank);
         }
-        setCurrentTime(t);
+        if (Math.abs(t - lastReportedTimeRef.current) >= 0.015) {
+          lastReportedTimeRef.current = t;
+          setCurrentTime(t);
+        }
       }
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [timeline, blanks, playableStart, playableEnd, syncAudioTime]);
+  }, [playing, timeline, blanks, playableStart, playableEnd, syncAudioTime]);
 
   return {
     videoRef,

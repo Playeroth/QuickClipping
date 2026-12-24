@@ -9,6 +9,7 @@ use tauri::{AppHandle, Manager};
 
 pub const CACHE_DIR_NAME: &str = ".quickclipping_cache";
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 static FFMPEG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static FFPROBE_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -28,11 +29,12 @@ pub fn ffprobe_exe() -> &'static Path {
 }
 
 /// Builds a `Command` that never flashes a console window on Windows (`CREATE_NO_WINDOW`)
-/// with stdin/stdout/stderr defaulted to null (callers can override when piping).
+/// and runs at `BELOW_NORMAL_PRIORITY_CLASS` so background FFmpeg/FFprobe jobs never
+/// preempt foreground games, with stdin/stdout/stderr defaulted to null.
 pub fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

@@ -366,12 +366,21 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
   }, []);
 
-  // Pause editor playback when the window is closed (hidden to tray via X); minimizing keeps playing
+  // Pause editor playback whenever the window loses focus (Alt-Tab to a game), is minimized,
+  // or is hidden to tray, so WebView2 stops decoding video and compositing frames behind games.
   useEffect(() => {
+    const onBlur = () => pause();
+    const onVisibilityChange = () => {
+      if (document.hidden) pause();
+    };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     const unlistenPromise = listen("window-hidden-to-tray", () => {
       pause();
     });
     return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unlistenPromise.then((fn) => fn());
     };
   }, [pause]);
@@ -1000,7 +1009,9 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                       window.requestAnimationFrame(() => setVideoReady(true));
                       if (!didAutoPlayRef.current) {
                         didAutoPlayRef.current = true;
-                        play();
+                        if (!document.hidden && document.hasFocus()) {
+                          play();
+                        }
                       }
                     }}
                     onClick={() => {
