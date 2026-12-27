@@ -38,6 +38,7 @@ import {
   createInitialEditorState,
   editorReducer,
   findPlayheadTargetIndex,
+  getPlayableBounds,
   getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
@@ -279,11 +280,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         .map((c) => ({ start: c.start, end: c.end })),
     [state.clips]
   );
-  const playableStart = state.clips.length > 0 ? state.clips[0].start : state.timeline.trimStart;
-  const playableEnd =
-    state.clips.length > 0
-      ? state.clips[state.clips.length - 1].end
-      : state.timeline.trimEnd;
+  const { start: playableStart, end: playableEnd } = useMemo(
+    () => getPlayableBounds(state.clips, state.timeline.trimStart, state.timeline.trimEnd),
+    [state.clips, state.timeline.trimStart, state.timeline.trimEnd]
+  );
 
   const { videoRef, playing, currentTime, inBlank, seekTo, play, pause, togglePlay, useEmbeddedAudio } =
     useMultiTrackPlayer({

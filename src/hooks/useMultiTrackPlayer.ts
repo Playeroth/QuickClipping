@@ -304,6 +304,16 @@ export function useMultiTrackPlayer({
     [playableStart, playableEnd, blanks, syncAudioTime]
   );
 
+  // Snap playhead inside [playableStart, playableEnd] when leading/trailing blanks appear
+  useEffect(() => {
+    if (playableEnd <= playableStart) return;
+    if (lastReportedTimeRef.current < playableStart - 0.001) {
+      seekTo(playableStart);
+    } else if (lastReportedTimeRef.current > playableEnd + 0.001) {
+      seekTo(playableEnd);
+    }
+  }, [playableStart, playableEnd, seekTo]);
+
   const play = useCallback(() => {
     const v = videoRef.current;
     if (!v || !v.paused) return;

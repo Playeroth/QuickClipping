@@ -229,6 +229,30 @@ export function findPlayheadTargetIndex(
   return idx;
 }
 
+/**
+ * Returns the outer playable `[start, end]` range spanning from the first real video clip
+ * to the last real video clip. Leading and trailing blank regions are excluded so the
+ * playhead stops at the clip edges, while blanks between two clips stay traversable.
+ */
+export function getPlayableBounds(
+  clips: TimelineItem[],
+  fallbackStart: number,
+  fallbackEnd: number
+): { start: number; end: number } {
+  const firstClip = clips.find((c) => c.kind === "clip");
+  let lastClip: TimelineItem | undefined;
+  for (let i = clips.length - 1; i >= 0; i--) {
+    if (clips[i].kind === "clip") {
+      lastClip = clips[i];
+      break;
+    }
+  }
+  if (!firstClip || !lastClip) {
+    return { start: fallbackStart, end: fallbackEnd };
+  }
+  return { start: firstClip.start, end: lastClip.end };
+}
+
 function pushHistory(state: EditorState): EditorSnapshot[] {
   const next = [
     ...state.history,

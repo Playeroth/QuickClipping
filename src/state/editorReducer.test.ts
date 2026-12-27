@@ -5,6 +5,7 @@ import {
   editorReducer,
   findPlayheadTargetIndex,
   getKeptDuration,
+  getPlayableBounds,
   sourceToVisualTime,
   visualToSourceTime,
 } from "./editorReducer";
@@ -142,5 +143,36 @@ describe("editorReducer", () => {
     expect(reset.clips).toEqual([{ kind: "clip", start: 0, end: 12.5 }]);
     expect(reset.selectedIndex).toBe(0);
     expect(reset.history).toEqual([]);
+  });
+
+  it("excludes leading and trailing blanks from playable bounds while keeping middle blanks traversable", () => {
+    expect(
+      getPlayableBounds(
+        [
+          { kind: "blank", start: 0, end: 81.8 },
+          { kind: "clip", start: 81.8, end: 149.7 },
+        ],
+        0,
+        149.7
+      )
+    ).toEqual({ start: 81.8, end: 149.7 });
+
+    expect(
+      getPlayableBounds(
+        [
+          { kind: "blank", start: 0, end: 10 },
+          { kind: "clip", start: 10, end: 25 },
+          { kind: "blank", start: 25, end: 40 },
+          { kind: "clip", start: 40, end: 60 },
+          { kind: "blank", start: 60, end: 80 },
+        ],
+        0,
+        80
+      )
+    ).toEqual({ start: 10, end: 60 });
+
+    expect(
+      getPlayableBounds([{ kind: "blank", start: 0, end: 30 }], 5, 25)
+    ).toEqual({ start: 5, end: 25 });
   });
 });
