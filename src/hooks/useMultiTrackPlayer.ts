@@ -16,8 +16,12 @@ interface UseMultiTrackPlayerArgs {
   previewMuted: boolean;
 }
 
+// Small trailing epsilon avoids false 1-frame blank flashes from MP4/float rounding
+// right at a clip's start edge after a leading blank.
+const BLANK_END_EPS = 0.02;
+
 function isTimeInRanges(t: number, ranges: TimeRange[]): boolean {
-  return ranges.some((r) => t >= r.start && t < r.end);
+  return ranges.some((r) => t >= r.start && t < r.end - BLANK_END_EPS);
 }
 
 function computeBoostGain(masterVol: number): number {
@@ -327,7 +331,7 @@ export function useMultiTrackPlayer({
     if (ctx && ctx.state === "suspended") {
       ctx.resume().catch(() => {});
     }
-    if (v.currentTime < playableStart || v.currentTime >= playableEnd - 0.05) {
+    if (v.currentTime < playableStart - BLANK_END_EPS || v.currentTime >= playableEnd - 0.05) {
       seekTo(playableStart);
     }
     const startAudioSynced = () => {
