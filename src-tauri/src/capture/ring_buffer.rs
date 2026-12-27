@@ -449,9 +449,10 @@ fn remux_fmp4_to_mp4_inner(
 
     // Reserve generous moov space (~8 KB/s, min 256 KB, max 16 MB) for single-pass faststart.
     // If moov ever exceeds the reservation, fall back seamlessly to two-pass +faststart.
-    let track_multiplier = audio_tracks.map(|t| t.len().max(1) as u64).unwrap_or(2);
-    let moov_reserve = ((duration_secs.ceil().max(10.0) as u64) * (4_000 + track_multiplier * 1_500))
-        .clamp(262_144, 16_777_216);
+    let moov_reserve = estimate_moov_reserve_bytes(
+        duration_secs,
+        audio_tracks.map(|t| t.len()).unwrap_or(2),
+    );
 
     let mut output = run_remux_pass(
         ffmpeg_exe,
@@ -811,26 +812,21 @@ impl H264GopRingBuffer {
     }
 }
 
-/// Muxes a raw H.264 Annex-B file and optional WAV audio tracks into a clean progressive
-/// `+faststart` BT.709 MP4 atomically, encoding AAC only for the supplied audible tracks.
-pub fn mux_h264_file_and_wavs_to_mp4(
+fn estimate_moov_reserve_bytes(duration_secs: f64, audio_track_count: usize) -> u64 {
+    let track_multiplier = audio_track_count.max(1) as u64;
+    ((duration_secs.ceil().max(10.0) as u64) * (4_000 + track_multiplier * 1_500))
+        .clamp(262_144, 16_777_216)
+}
+
+fn run_h264_mux_pass(
     ffmpeg_exe: &Path,
     h264_path: &Path,
     fps: u32,
-    total_frames: u64,
-    fragment_count: usize,
     wav_tracks: &[(String, PathBuf)],
-    output_path: &Path,
-) -> Result<FlushResult, RingBufferError> {
-    if let Some(parent) = output_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_mp4 = crate::sys::unique_temp_path(output_path, "mux", seq, "mp4");
-    let mut guard = crate::sys::TempFileGuard::new();
-    guard.track(tmp_mp4.clone());
-
-    let mut cmd = crate::sys::hidden_command(ffmpeg_exe);
+    tmp_mp4: &Path,
+    moov_size_bytes: Option<u64>,
+) -> Result<std::process::Output, RingBufferError> {
+    let mut cmd = crate::sys::hidden_command_normal_priority(ffmpeg_exe);
     cmd.args([
         "-hide_banner",
         "-loglevel",
@@ -871,18 +867,57 @@ pub fn mux_h264_file_and_wavs_to_mp4(
         "bt709",
         "-color_trc",
         "bt709",
-        "-movflags",
-        "+faststart",
-        "-f",
-        "mp4",
-    ])
-    .arg(&tmp_mp4);
+    ]);
+    if let Some(moov_size) = moov_size_bytes {
+        // Pre-reserve moov space at byte 0 so FFmpeg writes mdat ONCE sequentially and
+        // patches moov in-place (eliminating the full-file second-pass +faststart copy).
+        cmd.args(["-moov_size", &moov_size.to_string()]);
+    } else {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.args(["-f", "mp4"]).arg(tmp_mp4);
 
-    let out = cmd
+    Ok(cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output()?;
+        .output()?)
+}
+
+/// Muxes a raw H.264 Annex-B file and optional WAV audio tracks into a clean progressive
+/// single-pass faststart BT.709 MP4 atomically, encoding AAC only for the supplied audible tracks.
+pub fn mux_h264_file_and_wavs_to_mp4(
+    ffmpeg_exe: &Path,
+    h264_path: &Path,
+    fps: u32,
+    total_frames: u64,
+    fragment_count: usize,
+    wav_tracks: &[(String, PathBuf)],
+    output_path: &Path,
+) -> Result<FlushResult, RingBufferError> {
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_mp4 = crate::sys::unique_temp_path(output_path, "mux", seq, "mp4");
+    let mut guard = crate::sys::TempFileGuard::new();
+    guard.track(tmp_mp4.clone());
+
+    let duration_secs = (total_frames as f64) / (fps.max(15) as f64);
+    let moov_reserve = estimate_moov_reserve_bytes(duration_secs, wav_tracks.len());
+
+    let mut out = run_h264_mux_pass(
+        ffmpeg_exe,
+        h264_path,
+        fps,
+        wav_tracks,
+        &tmp_mp4,
+        Some(moov_reserve),
+    )?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_mp4);
+        out = run_h264_mux_pass(ffmpeg_exe, h264_path, fps, wav_tracks, &tmp_mp4, None)?;
+    }
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -896,7 +931,6 @@ pub fn mux_h264_file_and_wavs_to_mp4(
     crate::sys::replace_file_atomically(&tmp_mp4, output_path)?;
 
     let bytes_written = std::fs::metadata(output_path)?.len();
-    let duration_secs = (total_frames as f64) / (fps.max(15) as f64);
     Ok(FlushResult {
         output_path: output_path.to_path_buf(),
         duration_secs,
@@ -907,7 +941,8 @@ pub fn mux_h264_file_and_wavs_to_mp4(
 }
 
 /// Writes an `H264GopSnapshot` + audible `PcmSnapshot` tracks to RAII-cleaned temp files
-/// and runs a single fast FFmpeg mux (`-c:v copy` + AAC on audible tracks only).
+/// on the system temp directory (avoiding slow HDD staging contention) and runs a single
+/// fast FFmpeg mux (`-c:v copy` + AAC on audible tracks only) at normal priority.
 pub fn mux_h264_and_pcm_to_mp4(
     ffmpeg_exe: &Path,
     snapshot: &H264GopSnapshot,
@@ -923,10 +958,7 @@ pub fn mux_h264_and_pcm_to_mp4(
 
     let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let base_dir = output_path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(std::env::temp_dir);
+    let base_dir = std::env::temp_dir();
     let mut guard = crate::sys::TempFileGuard::new();
 
     let h264_path = base_dir.join(format!(".qc_vid_{pid}_{seq}.h264.tmp"));
@@ -1239,5 +1271,40 @@ mod tests {
         assert!(stdout.contains("\"codec_name\": \"aac\""), "stdout={stdout}\nstderr={stderr}");
         assert!(stdout.contains("\"title\": \"Deadlock\""), "stdout={stdout}\nstderr={stderr}");
         assert!(stdout.contains("\"color_space\": \"bt709\""), "stdout={stdout}\nstderr={stderr}");
+
+        // Verify single-pass faststart placed moov before mdat
+        let mp4_bytes = std::fs::read(&out_mp4).unwrap();
+        let mut pos = 0usize;
+        let mut moov_pos = None;
+        let mut mdat_pos = None;
+        while pos + 8 <= mp4_bytes.len() {
+            let size = u32::from_be_bytes([
+                mp4_bytes[pos],
+                mp4_bytes[pos + 1],
+                mp4_bytes[pos + 2],
+                mp4_bytes[pos + 3],
+            ]) as usize;
+            let fourcc = &mp4_bytes[pos + 4..pos + 8];
+            if fourcc == b"moov" {
+                moov_pos = Some(pos);
+            } else if fourcc == b"mdat" {
+                mdat_pos = Some(pos);
+            }
+            if size < 8 {
+                break;
+            }
+            pos += size;
+        }
+        assert!(
+            matches!((moov_pos, mdat_pos), (Some(moov), Some(mdat)) if moov < mdat),
+            "expected moov before mdat: moov={moov_pos:?}, mdat={mdat_pos:?}"
+        );
+    }
+
+    #[test]
+    fn test_estimate_moov_reserve_bytes_clamps_properly() {
+        assert_eq!(estimate_moov_reserve_bytes(1.0, 0), 262_144);
+        assert!(estimate_moov_reserve_bytes(60.0, 2) >= 262_144);
+        assert_eq!(estimate_moov_reserve_bytes(100_000.0, 8), 16_777_216);
     }
 }

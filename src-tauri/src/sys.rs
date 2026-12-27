@@ -41,6 +41,18 @@ pub fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
     cmd
 }
 
+/// Builds a hidden `Command` at normal process priority for user-triggered clip muxing
+/// so saving a clip is not starved while a heavy game is running.
+pub fn hidden_command_normal_priority<S: AsRef<OsStr>>(program: S) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(program);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
 /// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``)
 /// so File Explorer, `CF_HDROP` clipboard, and shell commands accept the path cleanly.
 pub fn strip_verbatim_prefix(path: &Path) -> String {
