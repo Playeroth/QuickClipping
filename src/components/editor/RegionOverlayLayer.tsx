@@ -251,42 +251,48 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
                   }
                 }}
               />
-              <span
-                className={`pointer-events-none absolute left-1 top-1 rounded-[2px] px-1 py-0.5 text-[9px] font-medium ${
-                  isCropping
-                    ? "bg-amber-500/95 font-semibold text-zinc-950"
-                    : "bg-zinc-900/90 text-violet-200"
-                }`}
+              <div
+                className={`pointer-events-none absolute z-10 flex items-center gap-1 whitespace-nowrap ${
+                  z.dst.y + z.dst.h > 0.92 ? "bottom-full mb-1" : "top-full mt-1"
+                } ${z.dst.x > 0.82 ? "right-0" : "left-0"}`}
               >
-                {isCropping ? "Crop" : formatZoomBadge(z)}
-              </span>
-              <div className="absolute right-1 top-1 z-10 flex items-center gap-1">
-                <button
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleCropZoom(idx);
-                  }}
-                  title={isCropping ? "Done cropping" : "Crop this zoom box"}
-                  className={`flex h-5 w-5 items-center justify-center rounded-[2px] transition ${
+                <span
+                  className={`rounded-[2px] px-1 py-0.5 text-[9px] font-medium ${
                     isCropping
-                      ? "bg-amber-500 text-zinc-950 hover:bg-amber-400"
-                      : "bg-zinc-800/90 text-zinc-200 hover:bg-violet-600 hover:text-white"
+                      ? "bg-amber-500/95 font-semibold text-zinc-950"
+                      : "bg-zinc-900/90 text-violet-200"
                   }`}
                 >
-                  <Crop className="h-3 w-3" />
-                </button>
-                <button
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onRemoveZoom(idx);
-                  }}
-                  title="Remove zoom"
-                  className="flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
-                >
-                  <X className="h-3 w-3" />
-                </button>
+                  {isCropping ? "Crop" : formatZoomBadge(z)}
+                </span>
+                <div className="pointer-events-auto flex items-center gap-1">
+                  <button
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleCropZoom(idx);
+                    }}
+                    title={isCropping ? "Done cropping" : "Crop this zoom box"}
+                    className={`flex h-5 w-5 items-center justify-center rounded-[2px] transition ${
+                      isCropping
+                        ? "bg-amber-500 text-zinc-950 hover:bg-amber-400"
+                        : "bg-zinc-800/90 text-zinc-200 hover:bg-violet-600 hover:text-white"
+                    }`}
+                  >
+                    <Crop className="h-3 w-3" />
+                  </button>
+                  <button
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveZoom(idx);
+                    }}
+                    title="Remove zoom"
+                    className="flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
             </div>
           );
