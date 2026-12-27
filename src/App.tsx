@@ -32,6 +32,8 @@ export const App: React.FC = () => {
   } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const deletingPathsRef = useRef<Set<string>>(new Set());
+  const pendingDeletedIdsRef = useRef<Set<string>>(new Set());
+  const pendingDeleteQueuedPathsRef = useRef<Set<string>>(new Set());
   const deletedStackRef = useRef<Array<{ clip: ClipInfo; index: number }>>([]);
   const recycleQueueRef = useRef<Promise<void>>(Promise.resolve());
   const clipsRef = useRef<ClipInfo[]>([]);
@@ -72,8 +74,33 @@ export const App: React.FC = () => {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
+    const enqueueSilentPendingDelete = (pendingId: string, path: string) => {
+      if (!path) return;
+      const normPath = path.toLowerCase();
+      if (pendingDeleteQueuedPathsRef.current.has(normPath)) return;
+      pendingDeleteQueuedPathsRef.current.add(normPath);
+      deletingPathsRef.current.add(path);
+      setClips((prev) => prev.filter((c) => c.path.toLowerCase() !== normPath));
+      setEditingContext((prev) =>
+        prev &&
+        ((prev.pendingId && prev.pendingId === pendingId) ||
+          prev.clip.path.toLowerCase() === normPath)
+          ? null
+          : prev
+      );
+      recycleQueueRef.current = recycleQueueRef.current
+        .then(() => api.deleteClipFile(path))
+        .catch(() => {})
+        .finally(() => {
+          deletingPathsRef.current.delete(path);
+          pendingDeleteQueuedPathsRef.current.delete(normPath);
+          refreshClips().catch(() => {});
+        });
+    };
+
     const unlistenClipSaving = listen<{ id: string; label: string }>("clip-saving", (event) => {
       const { id, label } = event.payload;
+      if (pendingDeletedIdsRef.current.has(id)) return;
       setPendingClips((prev) => {
         if (prev.some((p) => p.id === id)) return prev;
         return [{ id, label: label || "Saving clip...", startedAt: Date.now() }, ...prev];
@@ -83,13 +110,19 @@ export const App: React.FC = () => {
     const unlistenClipSaved = listen<{ id: string; path: string; clip?: ClipInfo | null }>(
       "clip-saved",
       async (event) => {
-        const { id, clip } = event.payload;
+        const { id, path, clip } = event.payload;
+        if (pendingDeletedIdsRef.current.has(id)) {
+          setPendingClips((prev) => prev.filter((p) => p.id !== id));
+          const targetPath = clip?.path ?? path;
+          enqueueSilentPendingDelete(id, targetPath);
+          return;
+        }
         try {
           if (clip) {
             setClips((prev) => [clip, ...prev.filter((c) => c.path !== clip.path)]);
           } else {
             const list = await api.listClips();
-            setClips(list);
+            setClips(list.filter((c) => !deletingPathsRef.current.has(c.path)));
           }
         } finally {
           setPendingClips((prev) => prev.filter((p) => p.id !== id));
@@ -111,6 +144,7 @@ export const App: React.FC = () => {
       "clip-save-failed",
       (event) => {
         const { id, error } = event.payload;
+        pendingDeletedIdsRef.current.delete(id);
         const msg = error || "Failed to save clip.";
         failedByPendingIdRef.current.set(id, msg);
         if (failedByPendingIdRef.current.size > 20) {
@@ -129,6 +163,11 @@ export const App: React.FC = () => {
     const unlistenClipReady = listen<ClipReadyPayload>("clip-ready", async (event) => {
       const { pendingId, path, clip } = event.payload;
       const normPath = path.toLowerCase();
+      if (pendingId && pendingDeletedIdsRef.current.has(pendingId)) {
+        enqueueSilentPendingDelete(pendingId, clip?.path ?? path);
+        pendingDeletedIdsRef.current.delete(pendingId);
+        return;
+      }
       let resolvedClip = clip ?? null;
       if (resolvedClip) {
         setClips((prev) => [resolvedClip!, ...prev.filter((c) => c.path.toLowerCase() !== normPath)]);
@@ -368,6 +407,10 @@ export const App: React.FC = () => {
               );
               refreshClips().catch(() => {});
             });
+        }}
+        onDeletePendingClip={(pending) => {
+          pendingDeletedIdsRef.current.add(pending.id);
+          setPendingClips((prev) => prev.filter((p) => p.id !== pending.id));
         }}
         onRevealClip={(c) => api.revealClipInExplorer(c.path).catch(() => {})}
         onToggleBuffer={handleToggleBuffer}

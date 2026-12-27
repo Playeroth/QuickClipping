@@ -52,6 +52,7 @@ interface ClipLibraryProps {
   onEditClip: (clip: ClipInfo, preview?: PreviewCacheEntry) => void;
   onCopyClip: (clip: ClipInfo) => void;
   onDeleteClip: (clip: ClipInfo) => void;
+  onDeletePendingClip: (pending: PendingClip) => void;
   onRevealClip: (clip: ClipInfo) => void;
   onToggleBuffer: () => void;
   onToggleManualRec: () => void;
@@ -106,6 +107,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
   onEditClip,
   onCopyClip,
   onDeleteClip,
+  onDeletePendingClip,
   onRevealClip,
   onToggleBuffer,
   onToggleManualRec,
@@ -498,11 +500,35 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                       Reserving slot • loading preview
                     </p>
                   </div>
-                  <div className="flex items-center gap-1.5 pt-0.5 opacity-40">
-                    <div className="flex flex-1 items-center justify-center gap-1.5 rounded-control border border-zinc-700 bg-zinc-800 py-1.5 text-xs font-medium text-zinc-400">
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <div className="flex flex-1 items-center justify-center gap-1.5 rounded-control border border-zinc-700 bg-zinc-800 py-1.5 text-xs font-medium text-zinc-400 opacity-40">
                       <Scissors className="h-3.5 w-3.5" />
                       Quick Edit
                     </div>
+
+                    <button
+                      disabled
+                      className={cx(ui.button.icon, "cursor-not-allowed opacity-30")}
+                      title="Copy"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+
+                    <button
+                      disabled
+                      className={cx(ui.button.icon, "cursor-not-allowed opacity-30")}
+                      title="Folder Location"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    </button>
+
+                    <button
+                      onClick={() => onDeletePendingClip(pending)}
+                      className={ui.button.iconDanger}
+                      title="Delete when saved (Move to Recycle Bin)"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
               </div>
