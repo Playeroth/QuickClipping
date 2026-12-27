@@ -11,6 +11,7 @@ interface UseMultiTrackPlayerArgs {
   blanks: TimeRange[];
   playableStart: number;
   playableEnd: number;
+  isTrimming?: boolean;
   previewVolume: number;
   previewMuted: boolean;
 }
@@ -39,6 +40,7 @@ export function useMultiTrackPlayer({
   blanks,
   playableStart,
   playableEnd,
+  isTrimming = false,
   previewVolume,
   previewMuted,
 }: UseMultiTrackPlayerArgs) {
@@ -289,8 +291,10 @@ export function useMultiTrackPlayer({
   }, []);
 
   const seekTo = useCallback(
-    (time: number) => {
-      const clamped = Math.max(playableStart, Math.min(playableEnd, time));
+    (time: number, allowOutOfBounds = false) => {
+      const clamped = allowOutOfBounds
+        ? Math.max(0, Math.min(timeline.totalDuration, time))
+        : Math.max(playableStart, Math.min(playableEnd, time));
       const v = videoRef.current;
       if (v) {
         v.currentTime = clamped;
@@ -301,18 +305,18 @@ export function useMultiTrackPlayer({
       setCurrentTime(clamped);
       setInBlank(isTimeInRanges(clamped, blanks));
     },
-    [playableStart, playableEnd, blanks, syncAudioTime]
+    [playableStart, playableEnd, timeline.totalDuration, blanks, syncAudioTime]
   );
 
   // Snap playhead inside [playableStart, playableEnd] when leading/trailing blanks appear
   useEffect(() => {
-    if (playableEnd <= playableStart) return;
+    if (isTrimming || playableEnd <= playableStart) return;
     if (lastReportedTimeRef.current < playableStart - 0.001) {
       seekTo(playableStart);
     } else if (lastReportedTimeRef.current > playableEnd + 0.001) {
       seekTo(playableEnd);
     }
-  }, [playableStart, playableEnd, seekTo]);
+  }, [playableStart, playableEnd, isTrimming, seekTo]);
 
   const play = useCallback(() => {
     const v = videoRef.current;

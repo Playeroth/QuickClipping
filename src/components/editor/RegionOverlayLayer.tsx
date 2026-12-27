@@ -230,7 +230,7 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
               }}
               title={
                 isCropping
-                  ? "Crop mode: drag edges/corners inward to trim (click Crop or Esc to finish)"
+                  ? "Crop mode: drag edges/corners to trim (hold Shift to temporarily scale, click Crop or Esc to finish)"
                   : "Drag to move • Pull edge/corner to resize (Ctrl: uniform, Shift: ratio, Alt: reset stretch)"
               }
               className={`absolute z-20 cursor-move border-dashed hover:border-white ${
@@ -244,18 +244,14 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
                   if (e.button !== 0) return;
                   e.stopPropagation();
                   e.preventDefault();
-                  if (isCropping) {
-                    onStartResize("zoom-crop", idx, edge, z.dst, z.src);
+                  if (isCropping && !e.shiftKey) {
+                    onStartResize("zoom-crop", idx, edge, z.dst, z.src, srcAspect);
                   } else {
                     onStartResize("zoom", idx, edge, z.dst, undefined, srcAspect);
                   }
                 }}
               />
-              <div
-                className={`pointer-events-none absolute z-10 flex items-center gap-1 whitespace-nowrap ${
-                  z.dst.y + z.dst.h > 0.92 ? "bottom-full mb-1" : "top-full mt-1"
-                } ${z.dst.x > 0.82 ? "right-0" : "left-0"}`}
-              >
+              <div className="pointer-events-none absolute left-0 top-full z-10 mt-1 flex items-center gap-1 whitespace-nowrap">
                 <span
                   className={`rounded-[2px] px-1 py-0.5 text-[9px] font-medium ${
                     isCropping

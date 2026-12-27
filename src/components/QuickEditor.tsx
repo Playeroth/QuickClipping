@@ -295,6 +295,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       blanks,
       playableStart,
       playableEnd,
+      isTrimming: trimPreview !== null,
       previewVolume,
       previewMuted,
     });
@@ -515,7 +516,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
           kind: dragState.kind,
           value: clamped,
         });
-        seekTo(clamped);
+        seekTo(clamped, true);
       }
     };
     const onUp = () => {

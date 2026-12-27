@@ -147,7 +147,7 @@ export function useRegionDrag({
         const rawY = (e.clientY - vr.top) / vr.height;
         const moved = computeMovedRect(drag.orig, rawX - drag.startX, rawY - drag.startY);
         callbacksRef.current.onUpdateRect(drag.kind, drag.index, moved);
-      } else if (drag.kind === "zoom-crop" && drag.origSrc) {
+      } else if (drag.kind === "zoom-crop" && drag.origSrc && !e.shiftKey) {
         const cropped = computeCroppedZoom(
           drag.origSrc,
           drag.orig,
@@ -159,11 +159,11 @@ export function useRegionDrag({
         callbacksRef.current.onUpdateZoomCrop?.(drag.index, cropped.src, cropped.dst);
       } else {
         const resized = computeResizedRect(drag.orig, drag.edge, nx, ny, MIN_REGION_SIZE, {
-          keepAspect: e.shiftKey,
+          keepAspect: e.shiftKey && drag.kind !== "zoom-crop",
           fromCenter: e.ctrlKey,
           targetAspect: e.altKey ? drag.targetAspect : undefined,
         });
-        callbacksRef.current.onUpdateRect(drag.kind, drag.index, resized);
+        callbacksRef.current.onUpdateRect(drag.kind === "zoom-crop" ? "zoom" : drag.kind, drag.index, resized);
       }
     };
 
