@@ -268,7 +268,7 @@ pub struct ExportResult {
 }
 
 const MIN_SEGMENT_SECS: f64 = 0.05;
-const CONTAINER_SAFETY_FACTOR: f64 = 0.975;
+const CONTAINER_SAFETY_FACTOR: f64 = 0.94;
 const MIN_COMFORTABLE_BPP: f64 = 0.045;
 
 /// Resolves non-overlapping kept segments inside `[trim_start, trim_end]` minus any `cuts`.
@@ -759,8 +759,8 @@ pub fn build_ffmpeg_export_args(
             ]);
         }
     } else if let Some(vk) = video_kbps {
-        let maxrate = ((vk as f64) * 1.15).round() as u32;
-        let bufsize = vk * 2;
+        let maxrate = ((vk as f64) * 1.05).round() as u32;
+        let bufsize = ((vk as f64) * 1.5).round() as u32;
         args.extend([
             "-c:v".into(),
             "h264_nvenc".into(),
@@ -920,12 +920,15 @@ where
                 Some(&cutout_plan),
                 &zoom_overlays,
             );
+            let mut retry_progress = |p: f32| {
+                on_progress(0.90 + p.clamp(0.0, 1.0) * 0.10);
+            };
             if let Err(e) = run_ffmpeg_with_progress(
                 ffmpeg_exe,
                 &retry_args,
                 plan.kept_duration_secs,
                 &cancel_flag,
-                &mut on_progress,
+                &mut retry_progress,
             ) {
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(e);
@@ -961,7 +964,7 @@ fn run_ffmpeg_with_progress<F>(
 where
     F: FnMut(f32) + Send,
 {
-    let mut child = crate::sys::hidden_command(ffmpeg_exe)
+    let mut child = crate::sys::hidden_command_normal_priority(ffmpeg_exe)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
