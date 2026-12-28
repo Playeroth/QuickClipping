@@ -88,7 +88,7 @@ impl PcmChunkBuffer {
                 out_bytes[i * 2 + 1] = b[1];
             }
             if self.queue.len() > MAX_QUEUED_SAMPLES {
-                let drop_n = self.queue.len() - TRIM_TARGET_SAMPLES;
+                let drop_n = (self.queue.len() - TRIM_TARGET_SAMPLES) & !1;
                 self.queue.drain(..drop_n);
             }
             Some(peak)
@@ -814,6 +814,7 @@ pub fn run_wasapi_pipe_writer(
             let latest_pid = slot.pid.load(Ordering::Relaxed);
             if latest_pid != active_pid {
                 active_pid = latest_pid;
+                pcm_buf = PcmChunkBuffer::new();
                 client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
                 last_retry = Instant::now();
             }
@@ -871,6 +872,7 @@ pub fn run_wasapi_pipe_writer(
 pub struct ManualAudioSink {
     pub file: std::io::BufWriter<std::fs::File>,
     pub has_audio: bool,
+    pub write_error: Option<String>,
 }
 
 /// Zero-copy-mode WASAPI capture loop: writes non-silent 48 kHz stereo s16 PCM directly into
@@ -948,6 +950,11 @@ pub fn run_wasapi_ring_writer(
             last_retry = Instant::now();
         }
 
+        let expected_chunk = (start_instant.elapsed().as_millis() as u64) / CHUNK_MS;
+        if expected_chunk > chunk_index.saturating_add(10) {
+            chunk_index = expected_chunk;
+            pcm_buf = PcmChunkBuffer::new();
+        }
         let target_time = start_instant + Duration::from_millis((chunk_index + 1) * CHUNK_MS);
         let now = Instant::now();
         if target_time > now {
@@ -968,14 +975,17 @@ pub fn run_wasapi_ring_writer(
                 ring.lock().unwrap().push_chunk(chunk_index, &out_bytes);
                 let mut sink_guard = manual_sink.lock().unwrap();
                 if let Some(ref mut sink) = *sink_guard {
-                    if super::pcm_ring::append_framed_pcm_chunk(
-                        &mut sink.file,
-                        chunk_index,
-                        &out_bytes,
-                    )
-                    .is_ok()
-                    {
-                        sink.has_audio = true;
+                    if sink.write_error.is_none() {
+                        match super::pcm_ring::append_framed_pcm_chunk(
+                            &mut sink.file,
+                            chunk_index,
+                            &out_bytes,
+                        ) {
+                            Ok(()) => sink.has_audio = true,
+                            Err(e) => {
+                                sink.write_error = Some(format!("Manual audio write failed: {e}"));
+                            }
+                        }
                     }
                 }
             } else {

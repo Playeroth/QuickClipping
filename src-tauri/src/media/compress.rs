@@ -80,6 +80,7 @@ pub fn resolve_cutout_plan(src_w: u32, src_h: u32, cutouts: &[CutoutRect]) -> Cu
     let mut crop_r = 1.0f64;
     let mut crop_t = 0.0f64;
     let mut crop_b = 1.0f64;
+    let mut edge_cutouts: Vec<(f64, f64, f64, f64)> = Vec::new();
     let mut interior: Vec<(f64, f64, f64, f64)> = Vec::new();
 
     for c in cutouts {
@@ -98,12 +99,16 @@ pub fn resolve_cutout_plan(src_w: u32, src_h: u32, cutouts: &[CutoutRect]) -> Cu
 
         if full_h && x0 <= EDGE_EPS && x1 < 0.95 {
             crop_l = crop_l.max(x1);
+            edge_cutouts.push((x0, y0, x1, y1));
         } else if full_h && x1 >= 1.0 - EDGE_EPS && x0 > 0.05 {
             crop_r = crop_r.min(x0);
+            edge_cutouts.push((x0, y0, x1, y1));
         } else if full_w && y0 <= EDGE_EPS && y1 < 0.95 {
             crop_t = crop_t.max(y1);
+            edge_cutouts.push((x0, y0, x1, y1));
         } else if full_w && y1 >= 1.0 - EDGE_EPS && y0 > 0.05 {
             crop_b = crop_b.min(y0);
+            edge_cutouts.push((x0, y0, x1, y1));
         } else {
             interior.push((x0, y0, x1, y1));
         }
@@ -125,6 +130,8 @@ pub fn resolve_cutout_plan(src_w: u32, src_h: u32, cutouts: &[CutoutRect]) -> Cu
             (None, src_w, src_h)
         }
     } else {
+        // Opposing edge cutouts left <64px: preserve them as solid black drawboxes instead of dropping them.
+        interior.extend(edge_cutouts);
         cx = 0;
         cy = 0;
         (None, src_w, src_h)
@@ -279,6 +286,11 @@ pub fn resolve_kept_segments(timeline: &EditTimeline) -> Result<Vec<TimeRange>, 
         ));
     }
 
+    if !timeline.trim_start.is_finite() || !timeline.trim_end.is_finite() {
+        return Err(ExportError::InvalidTimeline(
+            "trim bounds must be finite".into(),
+        ));
+    }
     let start = timeline.trim_start.clamp(0.0, timeline.total_duration);
     let end = timeline.trim_end.clamp(0.0, timeline.total_duration);
     if end - start < MIN_SEGMENT_SECS {
@@ -431,8 +443,8 @@ pub fn compute_compression_plan(
     if allow_auto_downscale {
         let scale_for_height = |target_h: u32| -> (u32, u32) {
             let h = src_h.min(target_h) & !1;
-            let w = (((src_w as f64) * (h as f64) / (src_h as f64)).round() as u32).max(320) & !1;
-            (w, h)
+            let w = (((src_w as f64) * (h as f64) / (src_h.max(1) as f64)).round() as u32).max(2) & !1;
+            (w.max(2), h.max(2))
         };
         let (w720, h720) = scale_for_height(720);
         let (w480, h480) = scale_for_height(480);
@@ -513,6 +525,11 @@ pub fn build_ffmpeg_export_args(
         .unwrap_or(false);
     let has_zoom = !zoom_overlays.is_empty();
 
+    let is_mkv = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+
     if plan.stream_copy && !has_cutouts && !has_zoom {
         args.extend([
             "-i".into(),
@@ -521,10 +538,13 @@ pub fn build_ffmpeg_export_args(
             "0".into(),
             "-c".into(),
             "copy".into(),
-            "-movflags".into(),
-            "+faststart".into(),
-            output_path.to_string_lossy().to_string(),
         ]);
+        if !is_mkv {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        } else {
+            args.extend(["-f".into(), "matroska".into()]);
+        }
+        args.push(output_path.to_string_lossy().to_string());
         return args;
     }
 
@@ -577,12 +597,33 @@ pub fn build_ffmpeg_export_args(
     }
 
     let mut v_post_filters: Vec<String> = Vec::new();
+    let mut v_pre_zoom_filters: Vec<String> = Vec::new();
     if let Some(cp) = cutout_plan {
         if let Some((cw, ch, cx, cy)) = cp.crop {
             v_post_filters.push(format!("crop={cw}:{ch}:{cx}:{cy}"));
         }
-        for &(bx, by, bw, bh) in &cp.drawboxes {
-            v_post_filters.push(format!("drawbox=x={bx}:y={by}:w={bw}:h={bh}:color=black:t=fill"));
+        // Apply interior blackout drawboxes before zoom splits so zoomed overlays cannot leak redacted pixels.
+        let target_drawbox_vec = if has_zoom {
+            &mut v_pre_zoom_filters
+        } else {
+            &mut v_post_filters
+        };
+        if has_zoom {
+            let (ox, oy) = cutout_plan
+                .and_then(|p| p.crop)
+                .map(|(_, _, cx, cy)| (cx, cy))
+                .unwrap_or((0, 0));
+            for &(bx, by, bw, bh) in &cp.drawboxes {
+                target_drawbox_vec.push(format!(
+                    "drawbox=x={}:y={}:w={bw}:h={bh}:color=black:t=fill",
+                    bx.saturating_add(ox),
+                    by.saturating_add(oy)
+                ));
+            }
+        } else {
+            for &(bx, by, bw, bh) in &cp.drawboxes {
+                target_drawbox_vec.push(format!("drawbox=x={bx}:y={by}:w={bw}:h={bh}:color=black:t=fill"));
+            }
         }
     }
     if plan.needs_scale {
@@ -630,12 +671,18 @@ pub fn build_ffmpeg_export_args(
     }
 
     if has_zoom {
+        let base_in = if v_pre_zoom_filters.is_empty() {
+            "[vbase]".to_string()
+        } else {
+            filter_parts.push(format!("[vbase]{}[vredacted]", v_pre_zoom_filters.join(",")));
+            "[vredacted]".to_string()
+        };
         let mut split_labels = vec!["[zb0]".to_string()];
         for i in 0..zoom_overlays.len() {
             split_labels.push(format!("[zs{i}]"));
         }
         filter_parts.push(format!(
-            "[vbase]split={}{}",
+            "{base_in}split={}{}",
             zoom_overlays.len() + 1,
             split_labels.join("")
         ));
@@ -738,8 +785,8 @@ pub fn build_ffmpeg_export_args(
     if use_cpu_encoder {
         args.extend(["-c:v".into(), "libx264".into(), "-preset".into(), "medium".into()]);
         if let Some(vk) = video_kbps {
-            let maxrate = ((vk as f64) * 1.15).round() as u32;
-            let bufsize = vk * 2;
+            let maxrate = ((vk as f64) * 1.05).round() as u32;
+            let bufsize = ((vk as f64) * 1.5).round() as u32;
             args.extend([
                 "-b:v".into(),
                 format!("{vk}k"),
@@ -811,10 +858,13 @@ pub fn build_ffmpeg_export_args(
         "bt709".into(),
         "-color_trc".into(),
         "bt709".into(),
-        "-movflags".into(),
-        "+faststart".into(),
-        output_path.to_string_lossy().to_string(),
     ]);
+    if is_mkv {
+        args.extend(["-f".into(), "matroska".into()]);
+    } else {
+        args.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    args.push(output_path.to_string_lossy().to_string());
 
     args
 }
@@ -837,6 +887,20 @@ pub fn execute_export_cancellable<F>(
     ffmpeg_exe: &Path,
     req: &ExportRequest,
     cancel_flag: Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<ExportResult, ExportError>
+where
+    F: FnMut(f32) + Send,
+{
+    execute_export_cancellable_with_priority(ffmpeg_exe, req, cancel_flag, true, on_progress)
+}
+
+/// Like `execute_export_cancellable`, allowing background jobs (pre-bake) to run at `BELOW_NORMAL_PRIORITY_CLASS`.
+pub fn execute_export_cancellable_with_priority<F>(
+    ffmpeg_exe: &Path,
+    req: &ExportRequest,
+    cancel_flag: Arc<AtomicBool>,
+    normal_priority: bool,
     mut on_progress: F,
 ) -> Result<ExportResult, ExportError>
 where
@@ -873,7 +937,22 @@ where
         std::fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = output_path.with_extension("export.tmp.mp4");
+    let ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4");
+    let tmp_path = crate::sys::unique_temp_path(&output_path, "export", 1, ext);
+    let mut tmp_guard = crate::sys::TempFileGuard::from_paths(vec![tmp_path.clone()]);
+    let max_reported = std::sync::Mutex::new(0.0_f32);
+    let mut report_monotonic = |p: f32| {
+        let clamped = p.clamp(0.0, 1.0);
+        let mut guard = max_reported.lock().unwrap_or_else(|e| e.into_inner());
+        if clamped >= *guard {
+            *guard = clamped;
+            on_progress(clamped);
+        }
+    };
+
     let args = build_ffmpeg_export_args(
         &input_path,
         &tmp_path,
@@ -886,19 +965,16 @@ where
         &zoom_overlays,
     );
 
-    if let Err(e) = run_ffmpeg_with_progress(
+    run_ffmpeg_with_progress(
         ffmpeg_exe,
         &args,
         plan.kept_duration_secs,
         &cancel_flag,
-        &mut on_progress,
-    ) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+        normal_priority,
+        &mut report_monotonic,
+    )?;
 
     if cancel_flag.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&tmp_path);
         return Err(ExportError::Cancelled);
     }
 
@@ -907,43 +983,43 @@ where
 
     if let (Some(target_bytes), Some(vk)) = (plan.target_bytes, plan.video_kbps) {
         if actual_bytes > target_bytes {
-            retried_for_size = true;
             let retry_vk = compute_overshoot_retry_kbps(vk, actual_bytes, target_bytes);
-            let retry_args = build_ffmpeg_export_args(
-                &input_path,
-                &tmp_path,
-                &kept,
-                &req.audio_tracks,
-                &plan,
-                req.use_cpu_two_pass,
-                Some(retry_vk),
-                Some(&cutout_plan),
-                &zoom_overlays,
-            );
-            let mut retry_progress = |p: f32| {
-                on_progress(0.90 + p.clamp(0.0, 1.0) * 0.10);
-            };
-            if let Err(e) = run_ffmpeg_with_progress(
-                ffmpeg_exe,
-                &retry_args,
-                plan.kept_duration_secs,
-                &cancel_flag,
-                &mut retry_progress,
-            ) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
+            if retry_vk < vk {
+                retried_for_size = true;
+                let retry_args = build_ffmpeg_export_args(
+                    &input_path,
+                    &tmp_path,
+                    &kept,
+                    &req.audio_tracks,
+                    &plan,
+                    req.use_cpu_two_pass,
+                    Some(retry_vk),
+                    Some(&cutout_plan),
+                    &zoom_overlays,
+                );
+                let mut retry_progress = |p: f32| {
+                    report_monotonic(0.90 + p.clamp(0.0, 1.0) * 0.09);
+                };
+                run_ffmpeg_with_progress(
+                    ffmpeg_exe,
+                    &retry_args,
+                    plan.kept_duration_secs,
+                    &cancel_flag,
+                    normal_priority,
+                    &mut retry_progress,
+                )?;
+                actual_bytes = std::fs::metadata(&tmp_path)?.len();
             }
-            actual_bytes = std::fs::metadata(&tmp_path)?.len();
         }
     }
 
     if cancel_flag.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&tmp_path);
         return Err(ExportError::Cancelled);
     }
 
     crate::sys::replace_file_atomically(&tmp_path, &output_path)?;
-    on_progress(1.0);
+    tmp_guard.disarm();
+    report_monotonic(1.0);
 
     Ok(ExportResult {
         output_path: output_path.to_string_lossy().to_string(),
@@ -959,12 +1035,13 @@ fn run_ffmpeg_with_progress<F>(
     args: &[String],
     total_duration_secs: f64,
     cancel_flag: &Arc<AtomicBool>,
+    normal_priority: bool,
     on_progress: &mut F,
 ) -> Result<(), ExportError>
 where
     F: FnMut(f32) + Send,
 {
-    let mut child = crate::sys::hidden_command_normal_priority(ffmpeg_exe)
+    let mut child = crate::sys::hidden_command_with_priority(ffmpeg_exe, normal_priority)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1013,7 +1090,11 @@ where
                     break;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(_) => break,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
             }
         }
     });
@@ -1480,8 +1561,34 @@ mod tests {
         );
         let joined = args.join(" ");
         assert!(joined.contains("[v0][v1]concat=n=2:v=1:a=0[vbase]"));
-        assert!(joined.contains("[vbase]split=2[zb0][zs0]"));
+        assert!(joined.contains("[vbase]drawbox=x=960:y=432:w=192:h=108:color=black:t=fill[vredacted]"));
+        assert!(joined.contains("[vredacted]split=2[zb0][zs0]"));
         assert!(joined.contains("[zb0][z0]overlay=x=576:y=216[zb1]"));
-        assert!(joined.contains("[zb1]crop=1536:1080:384:0,drawbox=x=576:y=432:w=192:h=108:color=black:t=fill[vout]"));
+        assert!(joined.contains("[zb1]crop=1536:1080:384:0[vout]"));
+    }
+
+    #[test]
+    fn test_opposing_edge_cutouts_fall_back_to_drawboxes() {
+        let plan = resolve_cutout_plan(
+            1920,
+            1080,
+            &[
+                CutoutRect { x: 0.0, y: 0.0, w: 0.5, h: 1.0 },
+                CutoutRect { x: 0.5, y: 0.0, w: 0.5, h: 1.0 },
+            ],
+        );
+        assert!(plan.crop.is_none());
+        assert_eq!(plan.drawboxes.len(), 2);
+    }
+
+    #[test]
+    fn test_resolve_kept_segments_rejects_nan_trim() {
+        let tl = EditTimeline {
+            total_duration: 10.0,
+            trim_start: f64::NAN,
+            trim_end: 10.0,
+            cuts: vec![],
+        };
+        assert!(resolve_kept_segments(&tl).is_err());
     }
 }

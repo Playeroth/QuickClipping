@@ -12,7 +12,7 @@ import {
 import { ClipLibrary, type PendingClip } from "./components/ClipLibrary";
 import { QuickEditor } from "./components/QuickEditor";
 import { SettingsModal } from "./components/SettingsModal";
-import { prefetchClipAudioPreviews } from "./utils/audioPreviewCache";
+import { evictAudioBlob, prefetchClipAudioPreviews } from "./utils/audioPreviewCache";
 
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -44,16 +44,21 @@ export const App: React.FC = () => {
   const readyByPendingIdRef = useRef<Map<string, ClipInfo>>(new Map());
   const failedByPendingIdRef = useRef<Map<string, string>>(new Map());
 
+  const refreshSeqRef = useRef(0);
   const refreshClips = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setLoading(true);
     try {
       const list = await api.listClips();
-      const visible = list.filter((c) => !deletingPathsRef.current.has(c.path));
+      if (refreshSeqRef.current !== seq) return list;
+      const visible = list.filter((c) => !deletingPathsRef.current.has(c.path.toLowerCase()));
       setClips(visible);
       if (visible[0]) prefetchClipAudioPreviews(visible[0]);
       return visible;
     } finally {
-      setLoading(false);
+      if (refreshSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -74,12 +79,17 @@ export const App: React.FC = () => {
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
+    let mounted = true;
+    const safeUnlisten = (p: Promise<() => void>) => {
+      p.then((fn) => fn()).catch(() => {});
+    };
+
     const enqueueSilentPendingDelete = (pendingId: string, path: string) => {
       if (!path) return;
       const normPath = path.toLowerCase();
       if (pendingDeleteQueuedPathsRef.current.has(normPath)) return;
       pendingDeleteQueuedPathsRef.current.add(normPath);
-      deletingPathsRef.current.add(path);
+      deletingPathsRef.current.add(normPath);
       setClips((prev) => prev.filter((c) => c.path.toLowerCase() !== normPath));
       setEditingContext((prev) =>
         prev &&
@@ -92,7 +102,7 @@ export const App: React.FC = () => {
         .then(() => api.deleteClipFile(path))
         .catch(() => {})
         .finally(() => {
-          deletingPathsRef.current.delete(path);
+          deletingPathsRef.current.delete(normPath);
           pendingDeleteQueuedPathsRef.current.delete(normPath);
           refreshClips().catch(() => {});
         });
@@ -119,13 +129,21 @@ export const App: React.FC = () => {
         }
         try {
           if (clip) {
-            setClips((prev) => [clip, ...prev.filter((c) => c.path !== clip.path)]);
+            const norm = clip.path.toLowerCase();
+            setClips((prev) => [clip, ...prev.filter((c) => c.path.toLowerCase() !== norm)]);
           } else {
             const list = await api.listClips();
-            setClips(list.filter((c) => !deletingPathsRef.current.has(c.path)));
+            if (!mounted) return;
+            if (pendingDeletedIdsRef.current.has(id)) {
+              enqueueSilentPendingDelete(id, path);
+              return;
+            }
+            setClips(list.filter((c) => !deletingPathsRef.current.has(c.path.toLowerCase())));
           }
         } finally {
-          setPendingClips((prev) => prev.filter((p) => p.id !== id));
+          if (mounted) {
+            setPendingClips((prev) => prev.filter((p) => p.id !== id));
+          }
         }
       }
     );
@@ -257,15 +275,16 @@ export const App: React.FC = () => {
     });
 
     return () => {
+      mounted = false;
       clearInterval(poll);
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      unlistenClipSaving.then((fn) => fn());
-      unlistenClipSaved.then((fn) => fn());
-      unlistenThumbReady.then((fn) => fn());
-      unlistenClipSaveFailed.then((fn) => fn());
-      unlistenClipReady.then((fn) => fn());
-      unlistenClips.then((fn) => fn());
-      unlistenOpenEditor.then((fn) => fn());
+      safeUnlisten(unlistenClipSaving);
+      safeUnlisten(unlistenClipSaved);
+      safeUnlisten(unlistenThumbReady);
+      safeUnlisten(unlistenClipSaveFailed);
+      safeUnlisten(unlistenClipReady);
+      safeUnlisten(unlistenClips);
+      safeUnlisten(unlistenOpenEditor);
     };
   }, [refreshClips]);
 
@@ -280,9 +299,9 @@ export const App: React.FC = () => {
         if (!entry) return;
         e.preventDefault();
         const { clip, index } = entry;
-        deletingPathsRef.current.delete(clip.path);
+        deletingPathsRef.current.delete(clip.path.toLowerCase());
         setClips((prev) => {
-          if (prev.some((c) => c.path === clip.path)) return prev;
+          if (prev.some((c) => c.path.toLowerCase() === clip.path.toLowerCase())) return prev;
           const next = [...prev];
           const insertAt = Math.max(0, Math.min(index, next.length));
           next.splice(insertAt, 0, clip);
@@ -318,15 +337,23 @@ export const App: React.FC = () => {
         setShowSettings(true);
       }
     } else {
-      const next = await api.stopCapture();
-      setStatus(next);
+      try {
+        const next = await api.stopCapture();
+        setStatus(next);
+      } catch {
+        // ignore transient capture stop error
+      }
     }
   };
 
   const handleToggleManualRec = async () => {
-    const next = await api.toggleManualRecording();
-    setStatus(next);
-    refreshClips().catch(() => {});
+    try {
+      const next = await api.toggleManualRecording();
+      setStatus(next);
+      refreshClips().catch(() => {});
+    } catch {
+      // ignore; capture status updates via poll/error events
+    }
   };
 
   if (editingContext) {
@@ -343,10 +370,11 @@ export const App: React.FC = () => {
         onBack={() => setEditingContext(null)}
         onExportComplete={async (res) => {
           const list = await refreshClips().catch(() => [] as ClipInfo[]);
-          const updated = list.find((c) => c.path === res.outputPath);
+          const normOut = res.outputPath.toLowerCase();
+          const updated = list.find((c) => c.path.toLowerCase() === normOut);
           if (updated) {
             setEditingContext((prev) =>
-              prev && prev.clip.path === updated.path
+              prev && prev.clip.path.toLowerCase() === updated.path.toLowerCase()
                 ? {
                     editorKey: prev.editorKey,
                     clip: updated,
@@ -388,22 +416,26 @@ export const App: React.FC = () => {
         }
         onCopyClip={(c) => api.copyClipToClipboard(c.path).catch(() => {})}
         onDeleteClip={(c) => {
-          const idx = clipsRef.current.findIndex((item) => item.path === c.path);
+          const norm = c.path.toLowerCase();
+          const idx = clipsRef.current.findIndex((item) => item.path.toLowerCase() === norm);
           deletedStackRef.current.push({ clip: c, index: idx >= 0 ? idx : 0 });
           if (deletedStackRef.current.length > 25) {
             deletedStackRef.current.shift();
           }
-          deletingPathsRef.current.add(c.path);
-          setClips((prev) => prev.filter((item) => item.path !== c.path));
+          deletingPathsRef.current.add(norm);
+          for (const trk of c.audioTracks) {
+            if (trk.previewPath) evictAudioBlob(trk.previewPath);
+          }
+          setClips((prev) => prev.filter((item) => item.path.toLowerCase() !== norm));
           recycleQueueRef.current = recycleQueueRef.current
             .then(() => api.deleteClipFile(c.path))
             .then(() => {
-              deletingPathsRef.current.delete(c.path);
+              deletingPathsRef.current.delete(norm);
             })
             .catch(() => {
-              deletingPathsRef.current.delete(c.path);
+              deletingPathsRef.current.delete(norm);
               deletedStackRef.current = deletedStackRef.current.filter(
-                (entry) => entry.clip.path !== c.path
+                (entry) => entry.clip.path.toLowerCase() !== norm
               );
               refreshClips().catch(() => {});
             });

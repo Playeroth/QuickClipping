@@ -260,13 +260,200 @@ pub struct CaptureStatus {
     pub last_error: Option<String>,
 }
 
+fn unique_clip_path(clip_dir: &std::path::Path, prefix: &str) -> PathBuf {
+    static LAST_STAMP: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (String, u32)>>> =
+        std::sync::OnceLock::new();
+    let base_stamp = chrono::Local::now()
+        .format(&format!("{prefix}_%d-%m-%y_%H-%M-%S"))
+        .to_string();
+    let mut guard = LAST_STAMP
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap();
+    let mut seq = match guard.get(prefix) {
+        Some((prev_stamp, prev_seq)) if prev_stamp == &base_stamp => prev_seq + 1,
+        _ => 1,
+    };
+    loop {
+        let candidate = if seq == 1 {
+            clip_dir.join(format!("{base_stamp}.mp4"))
+        } else {
+            clip_dir.join(format!("{base_stamp}_{seq}.mp4"))
+        };
+        if !candidate.exists() {
+            guard.insert(prefix.to_string(), (base_stamp, seq));
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
 struct ManualTeeState {
     temp_path: PathBuf,
     final_path: PathBuf,
-    file: File,
+    file: std::io::BufWriter<File>,
     wrote_init: bool,
     started_at: Instant,
     fragment_count: usize,
+    write_error: Option<String>,
+}
+
+/// Snapshot of sinks and metadata detached from `CaptureEngine` under lock so
+/// WAV expansion and FFmpeg muxing run without blocking `state.capture`.
+pub struct PreparedManualStop(PreparedManualStopInner);
+
+enum PreparedManualStopInner {
+    #[cfg(windows)]
+    NvencZeroCopy {
+        meta: ManualNvencMeta,
+        vid_sink: Option<video::ManualVideoSink>,
+        mic_sink: Option<audio::ManualAudioSink>,
+        app_sinks: Vec<Option<audio::ManualAudioSink>>,
+        app_titles: Vec<String>,
+    },
+    LegacyFmp4 {
+        tee: ManualTeeState,
+        active_tracks: Vec<RemuxAudioTrack>,
+    },
+}
+
+impl PreparedManualStop {
+    pub fn finish(self) -> Result<FlushResult, CaptureError> {
+        match self.0 {
+            #[cfg(windows)]
+            PreparedManualStopInner::NvencZeroCopy {
+                meta,
+                vid_sink,
+                mic_sink,
+                app_sinks,
+                app_titles,
+            } => {
+                let mut cleanup_paths = vec![meta.h264_path.clone(), meta.mic_log_path.clone()];
+                cleanup_paths.extend(meta.app_log_paths.iter().cloned());
+                let mut cleanup = crate::sys::TempFileGuard::from_paths(cleanup_paths);
+
+                let mut sink_err: Option<String> = None;
+                let (start_frame, frame_count, gop_count) = match vid_sink {
+                    Some(mut s) => {
+                        if let Err(e) = s.file.flush() {
+                            sink_err = sink_err.or_else(|| Some(format!("Video flush failed: {e}")));
+                        }
+                        if let Some(err) = s.write_error.take() {
+                            sink_err = sink_err.or(Some(err));
+                        }
+                        let out = (s.start_frame_index, s.frame_count, s.gop_count);
+                        drop(s);
+                        out
+                    }
+                    None => (0, 0, 0),
+                };
+                let mic_has_audio = match mic_sink {
+                    Some(mut s) => {
+                        if let Err(e) = s.file.flush() {
+                            sink_err = sink_err.or_else(|| Some(format!("Mic flush failed: {e}")));
+                        }
+                        if let Some(err) = s.write_error.take() {
+                            sink_err = sink_err.or(Some(err));
+                        }
+                        let a = s.has_audio;
+                        drop(s);
+                        a
+                    }
+                    None => false,
+                };
+                let mut app_has_audio = vec![false; MAX_APP_AUDIO_SLOTS];
+                for (i, sink_opt) in app_sinks.into_iter().enumerate() {
+                    if let Some(mut s) = sink_opt {
+                        if let Err(e) = s.file.flush() {
+                            sink_err = sink_err.or_else(|| Some(format!("Audio {i} flush failed: {e}")));
+                        }
+                        if let Some(err) = s.write_error.take() {
+                            sink_err = sink_err.or(Some(err));
+                        }
+                        app_has_audio[i] = s.has_audio;
+                        drop(s);
+                    }
+                }
+                if let Some(err) = sink_err {
+                    return Err(CaptureError::Io(std::io::Error::other(err)));
+                }
+                if frame_count == 0 {
+                    return Err(CaptureError::RingBuffer(
+                        ring_buffer::RingBufferError::EmptyBuffer,
+                    ));
+                }
+
+                let start_chunk = frame_index_to_chunk_index(start_frame, meta.fps);
+                let end_chunk = frame_index_to_chunk_index(start_frame + frame_count, meta.fps);
+
+                let mut wav_tracks: Vec<(String, PathBuf)> = Vec::new();
+                for i in 0..MAX_APP_AUDIO_SLOTS {
+                    if !app_has_audio[i] {
+                        continue;
+                    }
+                    let wav_path = meta.app_log_paths[i].with_extension("wav.tmp");
+                    cleanup.track(wav_path.clone());
+                    if framed_pcm_log_to_wav(&meta.app_log_paths[i], start_chunk, end_chunk, &wav_path)? {
+                        let title = app_titles
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| format!("App {}", i + 1));
+                        wav_tracks.push((title, wav_path));
+                    }
+                }
+                if mic_has_audio {
+                    let wav_path = meta.mic_log_path.with_extension("wav.tmp");
+                    cleanup.track(wav_path.clone());
+                    if framed_pcm_log_to_wav(&meta.mic_log_path, start_chunk, end_chunk, &wav_path)? {
+                        wav_tracks.push(("Microphone".to_string(), wav_path));
+                    }
+                }
+
+                Ok(mux_h264_file_and_wavs_to_mp4(
+                    crate::sys::ffmpeg_exe(),
+                    &meta.h264_path,
+                    meta.fps,
+                    frame_count,
+                    gop_count,
+                    &wav_tracks,
+                    &meta.final_path,
+                )?)
+            }
+            PreparedManualStopInner::LegacyFmp4 {
+                mut tee,
+                active_tracks,
+            } => {
+                let mut cleanup = crate::sys::TempFileGuard::from_paths(vec![tee.temp_path.clone()]);
+                let flush_err = tee.file.flush().err();
+                let write_err = tee.write_error.take();
+                drop(tee.file);
+
+                if let Some(err) = write_err {
+                    return Err(CaptureError::Io(std::io::Error::other(err)));
+                }
+                if let Some(err) = flush_err {
+                    return Err(CaptureError::Io(err));
+                }
+                if !tee.wrote_init || tee.fragment_count == 0 {
+                    return Err(CaptureError::RingBuffer(
+                        ring_buffer::RingBufferError::EmptyBuffer,
+                    ));
+                }
+
+                let dur = tee.started_at.elapsed().as_secs_f64();
+                let res = remux_fmp4_file_to_mp4(
+                    crate::sys::ffmpeg_exe(),
+                    &tee.temp_path,
+                    &tee.final_path,
+                    dur,
+                    tee.fragment_count,
+                    Some(&active_tracks),
+                )?;
+                let _ = &mut cleanup;
+                Ok(res)
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -917,15 +1104,26 @@ impl CaptureEngine {
                                 if let Some(ref mut tee) = *tee_guard {
                                     if !tee.wrote_init {
                                         if let Some(ref init_bytes) = init_opt {
-                                            if tee.file.write_all(init_bytes).is_ok() {
-                                                tee.wrote_init = true;
+                                            match tee.file.write_all(init_bytes) {
+                                                Ok(()) => tee.wrote_init = true,
+                                                Err(e) => {
+                                                    tee.write_error.get_or_insert_with(|| {
+                                                        format!("Manual recording write failed: {e}")
+                                                    });
+                                                }
                                             }
                                         }
                                     }
-                                    if tee.wrote_init {
+                                    if tee.wrote_init && tee.write_error.is_none() {
                                         for frag in completed {
-                                            if tee.file.write_all(&frag).is_ok() {
-                                                tee.fragment_count += 1;
+                                            match tee.file.write_all(&frag) {
+                                                Ok(()) => tee.fragment_count += 1,
+                                                Err(e) => {
+                                                    tee.write_error.get_or_insert_with(|| {
+                                                        format!("Manual recording write failed: {e}")
+                                                    });
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
@@ -990,7 +1188,11 @@ impl CaptureEngine {
                 let _ = handle.join();
             }
         }
-        *self.manual_tee.lock().unwrap() = None;
+        if let Some(tee) = self.manual_tee.lock().unwrap().take() {
+            let temp_path = tee.temp_path;
+            drop(tee.file);
+            let _ = std::fs::remove_file(&temp_path);
+        }
         #[cfg(windows)]
         {
             *self.manual_video_sink.lock().unwrap() = None;
@@ -1015,37 +1217,10 @@ impl CaptureEngine {
         &self,
         settings: &AppSettings,
     ) -> Result<PreparedInstantClip, CaptureError> {
-        static LAST_STAMP: std::sync::OnceLock<Mutex<(String, u32)>> = std::sync::OnceLock::new();
         let clip_dir = settings
             .ensure_clip_folder()
             .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
-        let base_stamp = chrono::Local::now()
-            .format("Clip_%d-%m-%y_%H-%M-%S")
-            .to_string();
-        let output_path = {
-            let mut guard = LAST_STAMP
-                .get_or_init(|| Mutex::new((String::new(), 0)))
-                .lock()
-                .unwrap();
-            let mut seq = if guard.0 == base_stamp {
-                guard.1 + 1
-            } else {
-                guard.0 = base_stamp.clone();
-                1
-            };
-            loop {
-                let candidate = if seq == 1 {
-                    clip_dir.join(format!("{base_stamp}.mp4"))
-                } else {
-                    clip_dir.join(format!("{base_stamp}_{seq}.mp4"))
-                };
-                if !candidate.exists() {
-                    guard.1 = seq;
-                    break candidate;
-                }
-                seq += 1;
-            }
-        };
+        let output_path = unique_clip_path(&clip_dir, "Clip");
 
         let is_zero_copy = self
             .session
@@ -1143,8 +1318,12 @@ impl CaptureEngine {
         let clip_dir = settings
             .ensure_clip_folder()
             .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
-        let stamp = chrono::Local::now().format("Rec_%d-%m-%y_%H-%M-%S");
-        let final_path = clip_dir.join(format!("{stamp}.mp4"));
+        let final_path = unique_clip_path(&clip_dir, "Rec");
+        let stamp = final_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Rec")
+            .to_string();
 
         #[cfg(windows)]
         if self.session.as_ref().map(|s| s.is_zero_copy).unwrap_or(false) {
@@ -1178,15 +1357,18 @@ impl CaptureEngine {
                 start_frame_index: 0,
                 frame_count: 0,
                 gop_count: 0,
+                write_error: None,
             });
             *self.manual_mic_sink.lock().unwrap() = Some(audio::ManualAudioSink {
                 file: std::io::BufWriter::with_capacity(64 * 1024, mic_file),
                 has_audio: false,
+                write_error: None,
             });
             for (i, f) in app_files.into_iter().enumerate() {
                 *self.manual_app_sinks[i].lock().unwrap() = Some(audio::ManualAudioSink {
                     file: std::io::BufWriter::with_capacity(64 * 1024, f),
                     has_audio: false,
+                    write_error: None,
                 });
             }
             cleanup.disarm();
@@ -1210,9 +1392,10 @@ impl CaptureEngine {
             rb.has_init().then(|| rb.init_segment().to_vec())
         };
 
-        let mut file = File::create(&temp_path)?;
+        let file = File::create(&temp_path)?;
+        let mut writer = std::io::BufWriter::with_capacity(512 * 1024, file);
         let wrote_init = if let Some(init_bytes) = init_opt {
-            file.write_all(&init_bytes)?;
+            writer.write_all(&init_bytes)?;
             true
         } else {
             false
@@ -1220,140 +1403,64 @@ impl CaptureEngine {
         *self.manual_tee.lock().unwrap() = Some(ManualTeeState {
             temp_path,
             final_path,
-            file,
+            file: writer,
             wrote_init,
             started_at: Instant::now(),
             fragment_count: 0,
+            write_error: None,
         });
         self.state = CaptureState::Recording;
         Ok(())
     }
 
-    /// Stops manual recording and muxes directly from disk (no multi-GB RAM load).
-    pub fn stop_manual_recording(&mut self) -> Result<FlushResult, CaptureError> {
+    /// Detaches manual recording sinks and switches back to `Buffering` so callers can release
+    /// the `CaptureEngine` mutex before expanding WAVs and running FFmpeg.
+    pub fn prepare_stop_manual_recording(&mut self) -> Result<PreparedManualStop, CaptureError> {
         Self::validate_transition(self.state, CaptureState::Buffering)?;
 
         #[cfg(windows)]
         if let Some(meta) = self.manual_nvenc_meta.take() {
             self.state = CaptureState::Buffering;
-
             let vid_sink = self.manual_video_sink.lock().unwrap().take();
             let mic_sink = self.manual_mic_sink.lock().unwrap().take();
             let mut app_sinks = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
             for s in &self.manual_app_sinks {
                 app_sinks.push(s.lock().unwrap().take());
             }
-
-            let mut cleanup_paths = vec![meta.h264_path.clone(), meta.mic_log_path.clone()];
-            cleanup_paths.extend(meta.app_log_paths.iter().cloned());
-            let mut cleanup = crate::sys::TempFileGuard::from_paths(cleanup_paths);
-
-            let (start_frame, frame_count, gop_count) = match vid_sink {
-                Some(mut s) => {
-                    let _ = s.file.flush();
-                    let out = (s.start_frame_index, s.frame_count, s.gop_count);
-                    drop(s);
-                    out
-                }
-                None => (0, 0, 0),
-            };
-            let mic_has_audio = match mic_sink {
-                Some(mut s) => {
-                    let _ = s.file.flush();
-                    let a = s.has_audio;
-                    drop(s);
-                    a
-                }
-                None => false,
-            };
-            let mut app_has_audio = vec![false; MAX_APP_AUDIO_SLOTS];
-            for (i, sink_opt) in app_sinks.into_iter().enumerate() {
-                if let Some(mut s) = sink_opt {
-                    let _ = s.file.flush();
-                    app_has_audio[i] = s.has_audio;
-                    drop(s);
-                }
-            }
-
-            if frame_count == 0 {
-                return Err(CaptureError::RingBuffer(
-                    ring_buffer::RingBufferError::EmptyBuffer,
-                ));
-            }
-
-            let start_chunk = frame_index_to_chunk_index(start_frame, meta.fps);
-            let end_chunk = frame_index_to_chunk_index(start_frame + frame_count, meta.fps);
-
-            let mut wav_tracks: Vec<(String, PathBuf)> = Vec::new();
+            let mut app_titles = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
             for i in 0..MAX_APP_AUDIO_SLOTS {
-                if !app_has_audio[i] {
-                    continue;
-                }
-                let wav_path = meta.app_log_paths[i].with_extension("wav.tmp");
-                cleanup.track(wav_path.clone());
-                if framed_pcm_log_to_wav(&meta.app_log_paths[i], start_chunk, end_chunk, &wav_path)?
-                {
-                    let title = self.app_slots[i]
-                        .app
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map(|a| a.display_name.clone())
-                        .unwrap_or_else(|| format!("App {}", i + 1));
-                    wav_tracks.push((title, wav_path));
-                }
+                let title = self.app_slots[i]
+                    .app
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
+                    .unwrap_or_else(|| format!("App {}", i + 1));
+                app_titles.push(title);
             }
-            if mic_has_audio {
-                let wav_path = meta.mic_log_path.with_extension("wav.tmp");
-                cleanup.track(wav_path.clone());
-                if framed_pcm_log_to_wav(&meta.mic_log_path, start_chunk, end_chunk, &wav_path)? {
-                    wav_tracks.push(("Microphone".to_string(), wav_path));
-                }
-            }
-
-            let res = mux_h264_file_and_wavs_to_mp4(
-                crate::sys::ffmpeg_exe(),
-                &meta.h264_path,
-                meta.fps,
-                frame_count,
-                gop_count,
-                &wav_tracks,
-                &meta.final_path,
-            );
-            return Ok(res?);
+            return Ok(PreparedManualStop(PreparedManualStopInner::NvencZeroCopy {
+                meta,
+                vid_sink,
+                mic_sink,
+                app_sinks,
+                app_titles,
+            }));
         }
 
-        let mut tee = self
+        let tee = self
             .manual_tee
             .lock()
             .unwrap()
             .take()
             .ok_or(CaptureError::NotRunning)?;
         self.state = CaptureState::Buffering;
-
-        let _ = tee.file.flush();
-        drop(tee.file);
-
-        if !tee.wrote_init || tee.fragment_count == 0 {
-            let _ = std::fs::remove_file(&tee.temp_path);
-            return Err(CaptureError::RingBuffer(
-                ring_buffer::RingBufferError::EmptyBuffer,
-            ));
-        }
-
-        let dur = tee.started_at.elapsed().as_secs_f64();
         let active_tracks = self.collect_active_audio_tracks(None);
-        let res = remux_fmp4_file_to_mp4(
-            crate::sys::ffmpeg_exe(),
-            &tee.temp_path,
-            &tee.final_path,
-            dur,
-            tee.fragment_count,
-            Some(&active_tracks),
-        )?;
-        // Delete temp fMP4 only after remux + atomic rename succeed
-        let _ = std::fs::remove_file(&tee.temp_path);
-        Ok(res)
+        Ok(PreparedManualStop(PreparedManualStopInner::LegacyFmp4 { tee, active_tracks }))
+    }
+
+    /// Stops manual recording and muxes directly from disk (no multi-GB RAM load).
+    pub fn stop_manual_recording(&mut self) -> Result<FlushResult, CaptureError> {
+        self.prepare_stop_manual_recording()?.finish()
     }
 }
 

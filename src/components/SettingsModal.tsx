@@ -19,6 +19,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
   const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [recordingField, setRecordingField] = useState<HotkeyField | null>(null);
   const [capturedPreview, setCapturedPreview] = useState<string>("");
 
@@ -69,15 +70,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
     window.addEventListener("keyup", suppressKey, true);
     window.addEventListener("mousedown", onMouseDown, true);
 
-    api.startHotkeyCapture(field === "backHotkey").catch(() => {});
+    api.startHotkeyCapture(field === "backHotkey").catch((err) => {
+      if (!active) return;
+      setRecordingField(null);
+      setErrorMsg(String(err));
+    });
 
     return () => {
       active = false;
       window.removeEventListener("keydown", suppressKey, true);
       window.removeEventListener("keyup", suppressKey, true);
       window.removeEventListener("mousedown", onMouseDown, true);
-      unlistenUpdate.then((fn) => fn());
-      unlistenDone.then((fn) => fn());
+      unlistenUpdate.then((fn) => fn()).catch(() => {});
+      unlistenDone.then((fn) => fn()).catch(() => {});
       api.stopHotkeyCapture().catch(() => {});
     };
   }, [recordingField]);
@@ -131,17 +136,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
   };
 
   const pickFolder = async () => {
-    const selected = await open({ directory: true, multiple: false, defaultPath: draft.clipFolder });
-    if (typeof selected === "string" && selected.length > 0) {
-      setDraft((d) => ({ ...d, clipFolder: selected }));
+    setErrorMsg(null);
+    try {
+      const selected = await open({ directory: true, multiple: false, defaultPath: draft.clipFolder });
+      if (typeof selected === "string" && selected.length > 0) {
+        setDraft((d) => ({ ...d, clipFolder: selected }));
+      }
+    } catch (err) {
+      setErrorMsg(String(err));
     }
   };
 
   const handleSave = async () => {
     setSaving(true);
+    setErrorMsg(null);
     try {
-      await onSave(draft);
+      const clampedBitrate = Number.isFinite(draft.bitrateKbps)
+        ? Math.min(50000, Math.max(2000, Math.round(draft.bitrateKbps)))
+        : 8000;
+      await onSave({ ...draft, bitrateKbps: clampedBitrate });
       onClose();
+    } catch (err) {
+      setErrorMsg(String(err));
     } finally {
       setSaving(false);
     }
@@ -158,6 +174,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
         </div>
 
         <div className="flex-1 space-y-3.5 overflow-y-auto px-5 py-4 text-xs">
+          {errorMsg && (
+            <div className="rounded-control border border-red-700/60 bg-red-950/60 px-3 py-2 text-[11px] text-red-200">
+              {errorMsg}
+            </div>
+          )}
           {/* 1. Storage */}
           <SectionCard title="Storage" className="space-y-2.5">
             <div className="space-y-1.5">

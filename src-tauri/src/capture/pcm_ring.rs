@@ -5,7 +5,17 @@ use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-static SILENCE_CHUNK: [u8; CHUNK_BYTES] = [0u8; CHUNK_BYTES];
+/// 64 KB zero block for fast silence fills (matches ~17x 20 ms chunks per write call).
+static SILENCE_BLOCK: [u8; 64 * 1024] = [0u8; 64 * 1024];
+
+fn write_silence_bytes(writer: &mut impl Write, mut remaining: u64) -> std::io::Result<()> {
+    while remaining > 0 {
+        let n = (remaining as usize).min(SILENCE_BLOCK.len());
+        writer.write_all(&SILENCE_BLOCK[..n])?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
 
 /// One 20 ms (`CHUNK_BYTES` = 3840 B) non-silent 48 kHz stereo s16 PCM chunk
 /// keyed by its exact `chunk_index` tick from the session's shared QPC clock.
@@ -124,10 +134,14 @@ impl PcmRingBuffer {
     pub fn snapshot(&self, start_chunk_index: u64, end_chunk_index: u64) -> PcmSnapshot {
         let mut out = Vec::new();
         if end_chunk_index > start_chunk_index {
-            for c in &self.chunks {
-                if c.chunk_index >= start_chunk_index && c.chunk_index < end_chunk_index {
-                    out.push(c.clone());
+            let start_pos = self
+                .chunks
+                .partition_point(|c| c.chunk_index < start_chunk_index);
+            for c in self.chunks.iter().skip(start_pos) {
+                if c.chunk_index >= end_chunk_index {
+                    break;
                 }
+                out.push(c.clone());
             }
         }
         PcmSnapshot {
@@ -152,8 +166,14 @@ fn duration_to_chunks(secs: f64) -> u64 {
 }
 
 fn write_wav_header(writer: &mut impl Write, data_bytes: u64) -> std::io::Result<()> {
-    let data_u32 = data_bytes.min(u32::MAX as u64 - 36) as u32;
-    let riff_size = 36u32.saturating_add(data_u32);
+    if data_bytes > u32::MAX as u64 - 36 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "PCM track exceeds 4 GiB RIFF/WAV limit",
+        ));
+    }
+    let data_u32 = data_bytes as u32;
+    let riff_size = 36u32 + data_u32;
     let byte_rate: u32 = AUDIO_SAMPLE_RATE * (AUDIO_CHANNELS as u32) * 2;
     let block_align: u16 = AUDIO_CHANNELS * 2;
     let bits_per_sample: u16 = 16;
@@ -188,16 +208,21 @@ pub fn write_pcm_snapshot_to_wav(snapshot: &PcmSnapshot, path: &Path) -> std::io
         if chunk.chunk_index < cur || chunk.chunk_index >= snapshot.end_chunk_index {
             continue;
         }
-        while cur < chunk.chunk_index {
-            writer.write_all(&SILENCE_CHUNK)?;
-            cur += 1;
+        if chunk.chunk_index > cur {
+            write_silence_bytes(
+                &mut writer,
+                (chunk.chunk_index - cur) * (CHUNK_BYTES as u64),
+            )?;
+            cur = chunk.chunk_index;
         }
         writer.write_all(&chunk.bytes)?;
         cur += 1;
     }
-    while cur < snapshot.end_chunk_index {
-        writer.write_all(&SILENCE_CHUNK)?;
-        cur += 1;
+    if cur < snapshot.end_chunk_index {
+        write_silence_bytes(
+            &mut writer,
+            (snapshot.end_chunk_index - cur) * (CHUNK_BYTES as u64),
+        )?;
     }
     writer.flush()?;
     Ok(44 + data_bytes)
@@ -215,8 +240,8 @@ pub fn append_framed_pcm_chunk(
 }
 
 /// Expands a framed manual-recording PCM log into a contiguous WAV aligned to
-/// `[start_chunk_index, end_chunk_index)`. Returns `Ok(true)` if at least one audible
-/// chunk fell inside the range, or `Ok(false)` (leaving no WAV file) if completely silent.
+/// `[start_chunk_index, end_chunk_index)` in a single pass. Returns `Ok(true)` if at least
+/// one audible chunk fell inside the range, or `Ok(false)` (leaving no WAV file) if silent.
 pub fn framed_pcm_log_to_wav(
     log_path: &Path,
     start_chunk_index: u64,
@@ -233,48 +258,46 @@ pub fn framed_pcm_log_to_wav(
         return Ok(false);
     }
 
-    // First pass: verify at least one record falls inside [start_chunk_index, end_chunk_index)
-    let mut has_any = false;
-    {
-        let mut reader = BufReader::with_capacity(256 * 1024, File::open(log_path)?);
-        let mut rec = vec![0u8; record_size];
-        while reader.read_exact(&mut rec).is_ok() {
-            let idx = u64::from_le_bytes(rec[..8].try_into().unwrap());
-            if idx >= start_chunk_index && idx < end_chunk_index {
-                has_any = true;
-                break;
-            }
-        }
-    }
-    if !has_any {
-        return Ok(false);
-    }
-
     let total_chunks = end_chunk_index - start_chunk_index;
     let data_bytes = total_chunks * (CHUNK_BYTES as u64);
-    let mut writer = BufWriter::with_capacity(256 * 1024, File::create(wav_path)?);
-    write_wav_header(&mut writer, data_bytes)?;
-
     let mut reader = BufReader::with_capacity(256 * 1024, File::open(log_path)?);
     let mut rec = vec![0u8; record_size];
+    let mut writer: Option<BufWriter<File>> = None;
     let mut cur = start_chunk_index;
-    while reader.read_exact(&mut rec).is_ok() {
+
+    loop {
+        match reader.read_exact(&mut rec) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e),
+        }
         let idx = u64::from_le_bytes(rec[..8].try_into().unwrap());
         if idx < cur || idx >= end_chunk_index {
             continue;
         }
-        while cur < idx {
-            writer.write_all(&SILENCE_CHUNK)?;
-            cur += 1;
+        let w = match writer {
+            Some(ref mut w) => w,
+            None => {
+                let mut created = BufWriter::with_capacity(256 * 1024, File::create(wav_path)?);
+                write_wav_header(&mut created, data_bytes)?;
+                writer.insert(created)
+            }
+        };
+        if idx > cur {
+            write_silence_bytes(w, (idx - cur) * (CHUNK_BYTES as u64))?;
+            cur = idx;
         }
-        writer.write_all(&rec[8..])?;
+        w.write_all(&rec[8..])?;
         cur += 1;
     }
-    while cur < end_chunk_index {
-        writer.write_all(&SILENCE_CHUNK)?;
-        cur += 1;
+
+    let Some(mut w) = writer else {
+        return Ok(false);
+    };
+    if cur < end_chunk_index {
+        write_silence_bytes(&mut w, (end_chunk_index - cur) * (CHUNK_BYTES as u64))?;
     }
-    writer.flush()?;
+    w.flush()?;
     Ok(true)
 }
 

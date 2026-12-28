@@ -8,7 +8,6 @@ pub mod sys;
 use capture::CaptureEngine;
 use commands::AppState;
 use config::{AppSettings, WindowState, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
-use media::protocol::serve_media_request;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,6 +112,7 @@ pub fn run() {
                 return;
             }
             let app = ctx.app_handle().clone();
+            let is_head = req.method() == http::Method::HEAD;
             let uri_pq = req
                 .uri()
                 .path_and_query()
@@ -130,8 +130,13 @@ pub fn run() {
                     let folder = state.settings.lock().unwrap().clip_folder.clone();
                     PathBuf::from(folder)
                 };
-                let roots = vec![clip_folder.clone(), clip_folder.join(sys::CACHE_DIR_NAME)];
-                let resp = serve_media_request(&uri_pq, range_header.as_deref(), &roots);
+                let roots = vec![clip_folder];
+                let resp = crate::media::protocol::serve_media_request_with_method(
+                    is_head,
+                    &uri_pq,
+                    range_header.as_deref(),
+                    &roots,
+                );
                 responder.respond(resp);
             });
         })
@@ -168,6 +173,7 @@ pub fn run() {
                                 let snapshot = *win_st.state.lock().unwrap();
                                 let _ = snapshot.save_default();
                                 let st = app_clone.state::<AppState>();
+                                st.export_cancel.store(true, Ordering::SeqCst);
                                 st.prebake.lock().unwrap().clear();
                                 st.capture.lock().unwrap().stop();
                                 commands::drain_pending_remuxes_on_exit();

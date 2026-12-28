@@ -12,6 +12,7 @@ pub struct ManualVideoSink {
     pub start_frame_index: u64,
     pub frame_count: u64,
     pub gop_count: usize,
+    pub write_error: Option<String>,
 }
 
 #[cfg(windows)]
@@ -177,10 +178,17 @@ pub fn run_video_nvenc_loop(
                                     sink.started_idr = true;
                                     sink.start_frame_index = frame_index;
                                 }
-                                if sink.started_idr && sink.file.write_all(&encoded.bytes).is_ok() {
-                                    sink.frame_count += 1;
-                                    if encoded.is_idr {
-                                        sink.gop_count += 1;
+                                if sink.started_idr && sink.write_error.is_none() {
+                                    match sink.file.write_all(&encoded.bytes) {
+                                        Ok(()) => {
+                                            sink.frame_count += 1;
+                                            if encoded.is_idr {
+                                                sink.gop_count += 1;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            sink.write_error = Some(format!("Manual video write failed: {e}"));
+                                        }
                                     }
                                 }
                             }
@@ -552,6 +560,9 @@ impl D3d11DuplicationCapturer {
         let is_mono = c.shape_type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
         let cw = c.width as i32;
         let ch = if is_mono { (c.height / 2) as i32 } else { c.height as i32 };
+        if cw <= 0 || ch <= 0 {
+            return;
+        }
         let dst_w = ((cw as f64 * sx).round() as i32).max(1);
         let dst_h = ((ch as f64 * sy).round() as i32).max(1);
         let pitch = c.pitch as usize;

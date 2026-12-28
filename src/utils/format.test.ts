@@ -9,6 +9,8 @@ import {
 describe("format utilities", () => {
   it("formats time with tenths and decimal MB", () => {
     expect(formatTime(65.4)).toBe("1:05.4");
+    expect(formatTime(62.3)).toBe("1:02.3");
+    expect(formatTime(62.99)).toBe("1:03.0");
     expect(formatDecimalMb(20_000_000)).toBe("20.0 MB");
   });
 
@@ -28,5 +30,6 @@ describe("format utilities", () => {
     expect(evaluateMathExpression("25 - 5")).toBe(20);
     expect(evaluateMathExpression("10 / 0")).toBeNull();
     expect(evaluateMathExpression("abc")).toBeNull();
+    expect(evaluateMathExpression("(".repeat(40) + "1" + ")".repeat(40))).toBeNull();
   });
 });

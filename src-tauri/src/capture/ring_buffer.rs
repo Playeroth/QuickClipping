@@ -175,10 +175,13 @@ impl GopRingBuffer {
                 size32
             };
 
-            if box_size < 8 {
+            let max_allowed_box = (self.max_bytes.saturating_mul(2)).max(64 * 1024 * 1024) as u64;
+            if box_size < 8 || box_size > max_allowed_box {
                 return Err(RingBufferError::MalformedBox(box_size));
             }
-            let box_size_usize = box_size as usize;
+            let Ok(box_size_usize) = usize::try_from(box_size) else {
+                return Err(RingBufferError::MalformedBox(box_size));
+            };
             if self.pending_stream.len() < box_size_usize {
                 break;
             }
@@ -209,8 +212,8 @@ impl GopRingBuffer {
                     self.in_fragment = true;
                 }
                 b"mdat" => {
-                    self.pending_fragment.extend_from_slice(&mp4_box);
                     if self.in_fragment {
+                        self.pending_fragment.extend_from_slice(&mp4_box);
                         let finished = std::mem::take(&mut self.pending_fragment);
                         self.in_fragment = false;
                         if tee_active {
@@ -304,14 +307,57 @@ fn append_remux_map_args(cmd: &mut Command, audio_tracks: Option<&[RemuxAudioTra
     }
 }
 
+fn is_moov_too_small_error(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    text.contains("reserved_moov_size") || text.contains("moov_size") && text.contains("too small")
+}
+
+fn format_ffmpeg_failure(stderr: &[u8], status: std::process::ExitStatus) -> String {
+    let text = String::from_utf8_lossy(stderr).trim().to_string();
+    if text.is_empty() {
+        format!("ffmpeg exited with {status}")
+    } else {
+        text
+    }
+}
+
+fn wait_child_cancellable(
+    child: &mut std::process::Child,
+    cancel_flag: Option<&AtomicBool>,
+) -> std::io::Result<std::process::ExitStatus> {
+    let Some(flag) = cancel_flag else {
+        return child.wait();
+    };
+    loop {
+        if flag.load(Ordering::Acquire) {
+            let _ = child.kill();
+            return child.wait();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    }
+}
+
 fn run_remux_pass(
     ffmpeg_exe: &Path,
     input: &RemuxInput<'_>,
     tmp_path: &Path,
     audio_tracks: Option<&[RemuxAudioTrack]>,
     moov_size_bytes: Option<u64>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<std::process::Output, RingBufferError> {
-    let mut cmd = crate::sys::hidden_command(ffmpeg_exe);
+    let mut cmd = if cancel_flag.is_some() {
+        crate::sys::hidden_command(ffmpeg_exe)
+    } else {
+        crate::sys::hidden_command_normal_priority(ffmpeg_exe)
+    };
     cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "mp4", "-i"]);
     match input {
         RemuxInput::Bytes(_) | RemuxInput::Fragments(_) => {
@@ -337,7 +383,7 @@ fn run_remux_pass(
             let mut child = cmd.stdin(Stdio::piped()).spawn()?;
             let stdin = child.stdin.take();
             let stderr_pipe = child.stderr.take();
-            let (stderr_buf, write_err) = std::thread::scope(|s| {
+            let (stderr_buf, write_err, status) = std::thread::scope(|s| {
                 let stderr_handle = s.spawn(move || {
                     let mut buf = Vec::new();
                     if let Some(mut err) = stderr_pipe {
@@ -347,21 +393,34 @@ fn run_remux_pass(
                 });
                 let w_err = if let Some(stdin) = stdin {
                     let mut writer = BufWriter::with_capacity(1024 * 1024, stdin);
-                    writer.write_all(bytes).and_then(|_| writer.flush()).err()
+                    let mut res = Ok(());
+                    for chunk in bytes.chunks(256 * 1024) {
+                        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            break;
+                        }
+                        res = writer.write_all(chunk);
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    if res.is_ok() && !cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        res = writer.flush();
+                    }
+                    res.err()
                 } else {
                     None
                 };
+                let status = wait_child_cancellable(&mut child, cancel_flag);
                 let buf = stderr_handle.join().unwrap_or_default();
-                (buf, w_err)
+                (buf, w_err, status)
             });
-            let status = child.wait()?;
-            (status, stderr_buf, write_err)
+            (status?, stderr_buf, write_err)
         }
         RemuxInput::Fragments(snap) => {
             let mut child = cmd.stdin(Stdio::piped()).spawn()?;
             let stdin = child.stdin.take();
             let stderr_pipe = child.stderr.take();
-            let (stderr_buf, write_err) = std::thread::scope(|s| {
+            let (stderr_buf, write_err, status) = std::thread::scope(|s| {
                 let stderr_handle = s.spawn(move || {
                     let mut buf = Vec::new();
                     if let Some(mut err) = stderr_pipe {
@@ -374,31 +433,47 @@ fn run_remux_pass(
                     let mut res = writer.write_all(&snap.init_segment);
                     if res.is_ok() {
                         for frag in &snap.fragments {
+                            if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+                                break;
+                            }
                             res = writer.write_all(frag);
                             if res.is_err() {
                                 break;
                             }
                         }
                     }
-                    if res.is_ok() {
+                    if res.is_ok() && !cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
                         res = writer.flush();
                     }
                     res.err()
                 } else {
                     None
                 };
+                let status = wait_child_cancellable(&mut child, cancel_flag);
                 let buf = stderr_handle.join().unwrap_or_default();
-                (buf, w_err)
+                (buf, w_err, status)
             });
-            let status = child.wait()?;
-            (status, stderr_buf, write_err)
+            (status?, stderr_buf, write_err)
         }
         RemuxInput::File(_) => {
-            let out = cmd.output()?;
-            (out.status, out.stderr, None)
+            let mut child = cmd.spawn()?;
+            let stderr_pipe = child.stderr.take();
+            let (stderr_buf, status) = std::thread::scope(|s| {
+                let stderr_handle = s.spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(mut err) = stderr_pipe {
+                        let _ = err.read_to_end(&mut buf);
+                    }
+                    buf
+                });
+                let status = wait_child_cancellable(&mut child, cancel_flag);
+                let buf = stderr_handle.join().unwrap_or_default();
+                (buf, status)
+            });
+            (status?, stderr_buf, None)
         }
     };
-    if status.success() {
+    if status.success() && !cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
         if let Some(err) = write_err {
             return Err(RingBufferError::Io(err));
         }
@@ -408,19 +483,6 @@ fn run_remux_pass(
         stdout: Vec::new(),
         stderr,
     })
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
 }
 
 fn remux_fmp4_to_mp4_inner(
@@ -442,13 +504,10 @@ fn remux_fmp4_to_mp4_inner(
     }
     let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = crate::sys::unique_temp_path(output_path, "remux", seq, "mp4");
-    let mut tmp_guard = TempFileGuard {
-        path: tmp_path.clone(),
-        committed: false,
-    };
+    let mut tmp_guard = crate::sys::TempFileGuard::from_paths(vec![tmp_path.clone()]);
 
-    // Reserve generous moov space (~8 KB/s, min 256 KB, max 16 MB) for single-pass faststart.
-    // If moov ever exceeds the reservation, fall back seamlessly to two-pass +faststart.
+    // Reserve generous moov space for single-pass faststart.
+    // Fall back to two-pass +faststart only if FFmpeg reports reserved_moov_size was too small.
     let moov_reserve = estimate_moov_reserve_bytes(
         duration_secs,
         audio_tracks.map(|t| t.len()).unwrap_or(2),
@@ -460,18 +519,24 @@ fn remux_fmp4_to_mp4_inner(
         &tmp_path,
         audio_tracks,
         Some(moov_reserve),
+        cancel_flag,
     )?;
     if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Ok(None);
     }
-    if !output.status.success() {
+    if !output.status.success() && is_moov_too_small_error(&output.stderr) {
         let _ = std::fs::remove_file(&tmp_path);
-        output = run_remux_pass(ffmpeg_exe, &input, &tmp_path, audio_tracks, None)?;
+        output = run_remux_pass(ffmpeg_exe, &input, &tmp_path, audio_tracks, None, cancel_flag)?;
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok(None);
+        }
     }
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-        return Err(RingBufferError::RemuxFailed(stderr));
+        return Err(RingBufferError::RemuxFailed(format_ffmpeg_failure(
+            &output.stderr,
+            output.status,
+        )));
     }
 
     // Abort cleanly if cancelled or the user deleted the clip while remuxing in the background.
@@ -490,7 +555,7 @@ fn remux_fmp4_to_mp4_inner(
     };
     match swap_res {
         Ok(()) => {
-            tmp_guard.committed = true;
+            tmp_guard.disarm();
         }
         Err(e) if cancel_flag.is_some() && e.kind() == std::io::ErrorKind::Interrupted => {
             return Ok(None);
@@ -812,10 +877,10 @@ impl H264GopRingBuffer {
     }
 }
 
-fn estimate_moov_reserve_bytes(duration_secs: f64, audio_track_count: usize) -> u64 {
+pub(crate) fn estimate_moov_reserve_bytes(duration_secs: f64, audio_track_count: usize) -> u64 {
     let track_multiplier = audio_track_count.max(1) as u64;
     ((duration_secs.ceil().max(10.0) as u64) * (4_000 + track_multiplier * 1_500))
-        .clamp(262_144, 16_777_216)
+        .clamp(262_144, 67_108_864)
 }
 
 fn run_h264_mux_pass(
@@ -914,21 +979,20 @@ pub fn mux_h264_file_and_wavs_to_mp4(
         &tmp_mp4,
         Some(moov_reserve),
     )?;
-    if !out.status.success() {
+    if !out.status.success() && is_moov_too_small_error(&out.stderr) {
         let _ = std::fs::remove_file(&tmp_mp4);
         out = run_h264_mux_pass(ffmpeg_exe, h264_path, fps, wav_tracks, &tmp_mp4, None)?;
     }
 
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(RingBufferError::RemuxFailed(if stderr.is_empty() {
-            format!("ffmpeg exited with {}", out.status)
-        } else {
-            stderr
-        }));
+        return Err(RingBufferError::RemuxFailed(format_ffmpeg_failure(
+            &out.stderr,
+            out.status,
+        )));
     }
 
     crate::sys::replace_file_atomically(&tmp_mp4, output_path)?;
+    guard.disarm();
 
     let bytes_written = std::fs::metadata(output_path)?.len();
     Ok(FlushResult {
@@ -958,7 +1022,24 @@ pub fn mux_h264_and_pcm_to_mp4(
 
     let seq = REMUX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let base_dir = std::env::temp_dir();
+    let est_video_bytes: u64 = snapshot.gops.iter().map(|g| g.bytes.len() as u64).sum();
+    let est_audio_bytes: u64 = audio_tracks
+        .iter()
+        .filter(|(_, s)| s.is_audible())
+        .map(|(_, s)| s.total_chunks() * (super::audio::CHUNK_BYTES as u64))
+        .sum();
+    let required_bytes = est_video_bytes
+        .saturating_add(est_audio_bytes)
+        .saturating_add(32 * 1024 * 1024);
+    let temp_dir = std::env::temp_dir();
+    let base_dir = if crate::sys::has_free_disk_space(&temp_dir, required_bytes) {
+        temp_dir
+    } else {
+        output_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(temp_dir)
+    };
     let mut guard = crate::sys::TempFileGuard::new();
 
     let h264_path = base_dir.join(format!(".qc_vid_{pid}_{seq}.h264.tmp"));
@@ -1305,6 +1386,13 @@ mod tests {
     fn test_estimate_moov_reserve_bytes_clamps_properly() {
         assert_eq!(estimate_moov_reserve_bytes(1.0, 0), 262_144);
         assert!(estimate_moov_reserve_bytes(60.0, 2) >= 262_144);
-        assert_eq!(estimate_moov_reserve_bytes(100_000.0, 8), 16_777_216);
+        assert_eq!(estimate_moov_reserve_bytes(100_000.0, 8), 67_108_864);
+    }
+
+    #[test]
+    fn test_is_moov_too_small_error_matches_only_moov_errors() {
+        assert!(is_moov_too_small_error(b"[mp4] reserved_moov_size is too small"));
+        assert!(!is_moov_too_small_error(b"No space left on device"));
+        assert!(!is_moov_too_small_error(b"Invalid data found when processing input"));
     }
 }

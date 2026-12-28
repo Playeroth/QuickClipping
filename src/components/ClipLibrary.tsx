@@ -177,7 +177,12 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
     const v = hoverVideoRef.current;
     if (v && Number.isFinite(v.currentTime)) {
       const frame = captureVideoFrameToDataUrl(v);
-      rememberPreviewState(clipId, v.currentTime, frame);
+      const existing = savedPreviewCache.get(clipId);
+      rememberPreviewState(
+        clipId,
+        frame ? v.currentTime : (existing?.timeSecs ?? v.currentTime),
+        frame ?? existing?.frameDataUrl ?? null
+      );
       setCacheVersion((n) => n + 1);
     }
     pendingInitialSeekRef.current = false;
@@ -185,10 +190,20 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
     setHoveredId((prev) => (prev === clipId ? null : prev));
   };
 
+  // Stop hover preview rAF if the currently hovered clip disappears due to delete or filter
+  useEffect(() => {
+    if (hoveredId && !filtered.some((c) => c.id === hoveredId)) {
+      pendingInitialSeekRef.current = false;
+      setHoverVideoReady(false);
+      setHoveredId(null);
+    }
+  }, [hoveredId, filtered]);
+
   useEffect(() => {
     if (!scrubbingClipId) return;
     const clip = clips.find((c) => c.id === scrubbingClipId);
     const dur = clip?.durationSecs ?? 0;
+    let clickResetTimer: number | null = null;
     const onMove = (e: MouseEvent) => seekHoverVideo(scrubbingClipId, e.clientX, dur);
     const onUp = (e: Event) => {
       const shouldEndHover = e.type === "blur" || leftDuringScrubRef.current;
@@ -199,7 +214,8 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
       } else if (hoverVideoRef.current && hoveredIdRef.current === scrubbingClipId) {
         hoverVideoRef.current.play().catch(() => {});
       }
-      window.setTimeout(() => {
+      if (clickResetTimer !== null) window.clearTimeout(clickResetTimer);
+      clickResetTimer = window.setTimeout(() => {
         suppressNextClickRef.current = false;
       }, 0);
     };
@@ -207,6 +223,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
     window.addEventListener("mouseup", onUp);
     window.addEventListener("blur", onUp);
     return () => {
+      if (clickResetTimer !== null) window.clearTimeout(clickResetTimer);
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
       window.removeEventListener("blur", onUp);
@@ -226,6 +243,9 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
     let rvfcId: number | null = null;
 
     let paintedOnce = false;
+    let rvfcVideo:
+      | (HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void })
+      | null = null;
 
     const drawCurrentFrame = () => {
       if (cancelled) return;
@@ -291,6 +311,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
           })
         | null;
       if (paintedOnce && video && typeof video.requestVideoFrameCallback === "function") {
+        rvfcVideo = video;
         rvfcId = video.requestVideoFrameCallback(paintFrame);
       } else {
         rafId = window.requestAnimationFrame(paintFrame);
@@ -316,11 +337,8 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
       window.removeEventListener("blur", onWindowInactive);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
-      const video = hoverVideoRef.current as
-        | (HTMLVideoElement & { cancelVideoFrameCallback?: (id: number) => void })
-        | null;
-      if (rvfcId !== null && video && typeof video.cancelVideoFrameCallback === "function") {
-        video.cancelVideoFrameCallback(rvfcId);
+      if (rvfcId !== null && rvfcVideo && typeof rvfcVideo.cancelVideoFrameCallback === "function") {
+        rvfcVideo.cancelVideoFrameCallback(rvfcId);
       }
     };
   }, [hoveredId]);

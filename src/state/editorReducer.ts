@@ -51,7 +51,9 @@ export function getTrimBounds(
       : index === 0
         ? 0
         : clips[index - 1].end;
-    return { min, max: target.end - MIN_SPAN };
+    const minKeep = Math.min(MIN_SPAN, Math.max(0, target.end - target.start));
+    const max = Math.max(min, target.end - minKeep);
+    return { min, max };
   }
 
   const nextIsBlank =
@@ -61,7 +63,9 @@ export function getTrimBounds(
     : index === clips.length - 1
       ? totalDuration
       : clips[index + 1].start;
-  return { min: target.start + MIN_SPAN, max };
+  const minKeep = Math.min(MIN_SPAN, Math.max(0, target.end - target.start));
+  const min = Math.min(max, target.start + minKeep);
+  return { min, max };
 }
 
 function normalizeItems(items: TimelineItem[]): TimelineItem[] {

@@ -4,11 +4,11 @@ use crate::clipboard::copy_file_to_clipboard;
 use crate::config::AppSettings;
 use crate::sys::{
     ffmpeg_exe, ffprobe_exe, focus_main_window, is_non_empty_file, is_valid_clip_file,
-    unique_temp_path,
+    normalize_path_key, unique_temp_path, validate_path_in_roots,
 };
 use crate::media::compress::{
-    compute_compression_plan, execute_export_cancellable, resolve_kept_segments, AudioTrackMix,
-    CompressionPlan, EditTimeline, ExportRequest, ExportResult,
+    compute_compression_plan, execute_export_cancellable_with_priority, resolve_kept_segments,
+    AudioTrackMix, CompressionPlan, EditTimeline, ExportRequest, ExportResult,
 };
 use crate::media::library::{
     cache_dir_for_clips, delete_clip, ensure_preview_audio_tracks, ensure_timeline_filmstrip,
@@ -61,7 +61,20 @@ fn pending_remux_map() -> &'static Mutex<HashMap<String, Arc<PendingRemux>>> {
 }
 
 fn normalize_clip_key(path: &Path) -> String {
-    crate::sys::strip_verbatim_prefix(path).to_ascii_lowercase()
+    crate::sys::strip_verbatim_prefix(path).to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_clip_key;
+    use std::path::Path;
+
+    #[test]
+    fn test_normalize_clip_key_is_unicode_case_insensitive() {
+        let a = Path::new(r"\\?\C:\Vídeos\ÁLBUM\Clip.MP4");
+        let b = Path::new(r"C:\vídeos\álbum\clip.mp4");
+        assert_eq!(normalize_clip_key(a), normalize_clip_key(b));
+    }
 }
 
 fn register_pending_remux(
@@ -666,57 +679,67 @@ pub fn toggle_manual_recording_inner(
     state: &AppState,
 ) -> Result<CaptureStatus, String> {
     let settings = state.settings.lock().unwrap().clone();
-    let mut cap = state.capture.lock().unwrap();
-    if cap.status().state == crate::capture::CaptureState::Recording {
-        let pending_id = next_pending_clip_id();
-        let _ = app.emit(
-            "clip-saving",
-            ClipSavingPayload {
-                id: pending_id.clone(),
-                label: "Saving recording...".to_string(),
-            },
-        );
-        match cap.stop_manual_recording() {
-            Ok(res) => {
-                let path_str = res.output_path.to_string_lossy().to_string();
-                let clip_folder = PathBuf::from(&settings.clip_folder);
-                let clip_info = seed_clip_info_fast(
-                    &res.output_path,
-                    &clip_folder,
-                    res.duration_secs,
-                    settings.width,
-                    settings.height,
-                    settings.fps as f64,
-                    res.audio_track_labels,
-                );
-                *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
-                let _ = app.emit(
-                    "clip-saved",
-                    ClipSavedPayload {
-                        id: pending_id,
-                        path: path_str,
-                        clip: clip_info,
-                    },
-                );
-                spawn_prewarm_clip_cache_with_event(app.clone(), res.output_path, clip_folder);
-            }
-            Err(e) => {
-                let err = e.to_string();
-                let _ = app.emit(
-                    "clip-save-failed",
-                    ClipSaveFailedPayload {
-                        id: pending_id,
-                        error: err.clone(),
-                    },
-                );
-                return Err(err);
-            }
+    let (prepared_stop, status_after_start) = {
+        let mut cap = state.capture.lock().unwrap();
+        if cap.status().state == crate::capture::CaptureState::Recording {
+            (Some(cap.prepare_stop_manual_recording().map_err(|e| e.to_string())?), None)
+        } else {
+            cap.start_manual_recording(&settings)
+                .map_err(|e| e.to_string())?;
+            (None, Some(cap.status()))
         }
-    } else {
-        cap.start_manual_recording(&settings)
-            .map_err(|e| e.to_string())?;
+    };
+
+    if let Some(status) = status_after_start {
+        return Ok(status);
     }
-    Ok(cap.status())
+
+    let prepared = prepared_stop.unwrap();
+    let pending_id = next_pending_clip_id();
+    let _ = app.emit(
+        "clip-saving",
+        ClipSavingPayload {
+            id: pending_id.clone(),
+            label: "Saving recording...".to_string(),
+        },
+    );
+    match prepared.finish() {
+        Ok(res) => {
+            let path_str = res.output_path.to_string_lossy().to_string();
+            let clip_folder = PathBuf::from(&settings.clip_folder);
+            let clip_info = seed_clip_info_fast(
+                &res.output_path,
+                &clip_folder,
+                res.duration_secs,
+                settings.width,
+                settings.height,
+                settings.fps as f64,
+                res.audio_track_labels,
+            );
+            *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
+            let _ = app.emit(
+                "clip-saved",
+                ClipSavedPayload {
+                    id: pending_id,
+                    path: path_str,
+                    clip: clip_info,
+                },
+            );
+            spawn_prewarm_clip_cache_with_event(app.clone(), res.output_path, clip_folder);
+        }
+        Err(e) => {
+            let err = e.to_string();
+            let _ = app.emit(
+                "clip-save-failed",
+                ClipSaveFailedPayload {
+                    id: pending_id,
+                    error: err.clone(),
+                },
+            );
+            return Err(err);
+        }
+    }
+    Ok(state.capture.lock().unwrap().status())
 }
 
 #[tauri::command]
@@ -1035,16 +1058,16 @@ pub fn open_editor_for_latest_or_pending(app: &AppHandle, state: &AppState) {
         return;
     }
 
-    let latest = state
+    let cached_latest = state
         .latest_clip_path
         .lock()
         .unwrap()
         .clone()
-        .filter(|p| Path::new(p).is_file())
-        .or_else(|| {
-            let folder = state.settings.lock().unwrap().clip_folder.clone();
-            find_most_recent_clip_path(Path::new(&folder))
-        });
+        .filter(|p| Path::new(p).is_file());
+    let latest = cached_latest.or_else(|| {
+        let folder = state.settings.lock().unwrap().clip_folder.clone();
+        find_most_recent_clip_path(Path::new(&folder))
+    });
     let Some(path) = latest else {
         return;
     };
@@ -1104,20 +1127,23 @@ pub async fn prepare_audio_previews(
 ) -> Result<Vec<String>, String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     let cache_dir = cache_dir_for_clips(&clip_folder);
+    let safe_track_count = track_count.min(16);
 
     tokio::task::spawn_blocking(move || {
-        wait_for_pending_remux(Path::new(&clip_path));
+        let validated = validate_path_in_roots(Path::new(&clip_path), &[clip_folder], true)
+            .map_err(|e| e.to_string())?;
+        wait_for_pending_remux(&validated);
         ensure_preview_audio_tracks(
-            Path::new(&clip_path),
+            &validated,
             &clip_id,
             &cache_dir,
             ffmpeg_exe(),
-            track_count,
+            safe_track_count,
         )
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1129,23 +1155,26 @@ pub async fn get_timeline_filmstrip(
     frame_count: Option<u32>,
 ) -> Result<String, String> {
     let settings = state.settings.lock().unwrap().clone();
-    let cache_dir = cache_dir_for_clips(Path::new(&settings.clip_folder));
+    let clip_folder = PathBuf::from(&settings.clip_folder);
+    let cache_dir = cache_dir_for_clips(&clip_folder);
     let count = frame_count.unwrap_or(20);
 
     let path = tokio::task::spawn_blocking(move || {
-        wait_for_pending_remux(Path::new(&clip_path));
+        let validated = validate_path_in_roots(Path::new(&clip_path), &[clip_folder], true)
+            .map_err(|e| e.to_string())?;
+        wait_for_pending_remux(&validated);
         ensure_timeline_filmstrip(
-            Path::new(&clip_path),
+            &validated,
             &clip_id,
             &cache_dir,
             ffmpeg_exe(),
             duration_secs,
             count,
         )
+        .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())??;
 
     Ok(path.to_string_lossy().to_string())
 }
@@ -1186,11 +1215,17 @@ pub async fn prebake_export(
     mut req: ExportRequest,
     signature: String,
 ) -> Result<(), String> {
-    let orig_input = PathBuf::from(&req.input_path);
-    let orig_output = PathBuf::from(&req.output_path);
-    if orig_input != orig_output || !orig_input.exists() {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
+    let Ok(orig_input) = validate_path_in_roots(Path::new(&req.input_path), &[clip_folder.clone()], true) else {
+        return Ok(());
+    };
+    let Ok(orig_output) = validate_path_in_roots(Path::new(&req.output_path), &[clip_folder], false) else {
+        return Ok(());
+    };
+    if normalize_path_key(&orig_input) != normalize_path_key(&orig_output) || !orig_input.exists() {
         return Ok(());
     }
+    req.input_path = orig_input.to_string_lossy().to_string();
 
     let prebake_arc = Arc::clone(&state.prebake);
 
@@ -1240,12 +1275,18 @@ pub async fn prebake_export(
 
     tokio::task::spawn_blocking(move || {
         wait_for_pending_remux(&orig_input);
-        let res = execute_export_cancellable(ffmpeg_exe(), &req, Arc::clone(&cancel_flag), |p| {
-            progress_bits.store(p.to_bits(), Ordering::Relaxed);
-            if emit_progress.load(Ordering::Relaxed) {
-                let _ = app.emit("export-progress", p);
-            }
-        });
+        let res = execute_export_cancellable_with_priority(
+            ffmpeg_exe(),
+            &req,
+            Arc::clone(&cancel_flag),
+            false,
+            |p| {
+                progress_bits.store(p.to_bits(), Ordering::Relaxed);
+                if emit_progress.load(Ordering::Relaxed) {
+                    let _ = app.emit("export-progress", p);
+                }
+            },
+        );
         let outcome = match res {
             Ok(mut export_res)
                 if !cancel_flag.load(Ordering::SeqCst) && is_non_empty_file(&temp_path) =>
@@ -1307,9 +1348,11 @@ pub async fn export_clip(
     state.export_cancel.store(false, Ordering::SeqCst);
     let cancel_flag = Arc::clone(&state.export_cancel);
 
-    let orig_input = PathBuf::from(&req.input_path);
+    let orig_input = validate_path_in_roots(Path::new(&req.input_path), &[clip_folder.clone()], true)
+        .map_err(|e| e.to_string())?;
     let orig_output = PathBuf::from(&req.output_path);
-    let in_place = orig_input == orig_output;
+    let in_place = normalize_path_key(&orig_input) == normalize_path_key(&orig_output);
+    req.input_path = orig_input.to_string_lossy().to_string();
 
     // Fast path: check if an exact matching background pre-bake is ready or in-flight!
     if in_place {
@@ -1413,9 +1456,15 @@ pub async fn export_clip(
 
     let result_res = tokio::task::spawn_blocking(move || {
         wait_for_pending_remux(&orig_input);
-        execute_export_cancellable(ffmpeg_exe(), &req, cancel_flag, |progress| {
-            let _ = app_clone.emit("export-progress", progress);
-        })
+        execute_export_cancellable_with_priority(
+            ffmpeg_exe(),
+            &req,
+            cancel_flag,
+            true,
+            |progress| {
+                let _ = app_clone.emit("export-progress", progress);
+            },
+        )
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -1462,39 +1511,52 @@ pub fn cancel_export(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-pub async fn copy_clip_to_clipboard(path: String) -> Result<(), String> {
+pub async fn copy_clip_to_clipboard(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        let p = Path::new(&path);
-        wait_for_pending_remux(p);
-        copy_file_to_clipboard(p).map_err(|e| e.to_string())
+        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
+            .map_err(|e| e.to_string())?;
+        wait_for_pending_remux(&p);
+        copy_file_to_clipboard(&p).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn delete_clip_file(path: String) -> Result<(), String> {
+pub async fn delete_clip_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        let p = Path::new(&path);
-        cancel_and_wait_pending_remux(p);
-        delete_clip(p).map_err(|e| e.to_string())
+        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
+            .map_err(|e| e.to_string())?;
+        cancel_and_wait_pending_remux(&p);
+        delete_clip(&p).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn restore_clip_file(path: String) -> Result<(), String> {
+pub async fn restore_clip_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        restore_deleted_clip(Path::new(&path)).map_err(|e| e.to_string())
+        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], false)
+            .map_err(|e| e.to_string())?;
+        restore_deleted_clip(&p).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn reveal_clip_in_explorer(path: String) -> Result<(), String> {
-    reveal_in_explorer(Path::new(&path)).map_err(|e| e.to_string())
+pub fn reveal_clip_in_explorer(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
+    let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
+        .map_err(|e| e.to_string())?;
+    reveal_in_explorer(&p).map_err(|e| e.to_string())
 }
 
 #[tauri::command]

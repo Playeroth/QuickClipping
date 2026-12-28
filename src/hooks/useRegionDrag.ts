@@ -120,9 +120,16 @@ export function useRegionDrag({
   );
 
   const cancelDrag = useCallback(() => {
+    if (drag && drag.op !== "draw") {
+      if (drag.op === "resize" && drag.kind === "zoom-crop" && drag.origSrc) {
+        callbacksRef.current.onUpdateZoomCrop?.(drag.index, drag.origSrc, drag.orig);
+      } else {
+        callbacksRef.current.onUpdateRect(drag.kind, drag.index, drag.orig);
+      }
+    }
     setDraftRect(null);
     setDrag(null);
-  }, []);
+  }, [drag]);
 
   useEffect(() => {
     if (!drag) return;
@@ -147,23 +154,33 @@ export function useRegionDrag({
         const rawY = (e.clientY - vr.top) / vr.height;
         const moved = computeMovedRect(drag.orig, rawX - drag.startX, rawY - drag.startY);
         callbacksRef.current.onUpdateRect(drag.kind, drag.index, moved);
-      } else if (drag.kind === "zoom-crop" && drag.origSrc && !e.shiftKey) {
-        const cropped = computeCroppedZoom(
-          drag.origSrc,
-          drag.orig,
-          drag.edge,
-          nx,
-          ny,
-          MIN_REGION_SIZE
-        );
-        callbacksRef.current.onUpdateZoomCrop?.(drag.index, cropped.src, cropped.dst);
+      } else if (drag.kind === "zoom-crop" && drag.origSrc) {
+        if (!e.shiftKey) {
+          const cropped = computeCroppedZoom(
+            drag.origSrc,
+            drag.orig,
+            drag.edge,
+            nx,
+            ny,
+            MIN_REGION_SIZE
+          );
+          callbacksRef.current.onUpdateZoomCrop?.(drag.index, cropped.src, cropped.dst);
+        } else {
+          // Shift temporarily scales the zoom box while keeping its original src region intact.
+          const resized = computeResizedRect(drag.orig, drag.edge, nx, ny, MIN_REGION_SIZE, {
+            keepAspect: false,
+            fromCenter: e.ctrlKey,
+            targetAspect: e.altKey ? drag.targetAspect : undefined,
+          });
+          callbacksRef.current.onUpdateZoomCrop?.(drag.index, drag.origSrc, resized);
+        }
       } else {
         const resized = computeResizedRect(drag.orig, drag.edge, nx, ny, MIN_REGION_SIZE, {
-          keepAspect: e.shiftKey && drag.kind !== "zoom-crop",
+          keepAspect: e.shiftKey,
           fromCenter: e.ctrlKey,
           targetAspect: e.altKey ? drag.targetAspect : undefined,
         });
-        callbacksRef.current.onUpdateRect(drag.kind === "zoom-crop" ? "zoom" : drag.kind, drag.index, resized);
+        callbacksRef.current.onUpdateRect(drag.kind, drag.index, resized);
       }
     };
 

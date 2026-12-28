@@ -84,7 +84,8 @@ pub fn sync_windows_startup_entry(enabled: bool) {
             return;
         };
         let exe_str = exe.to_string_lossy();
-        if exe_str.to_ascii_lowercase().contains(r"\target\debug\") {
+        let exe_str_lower = exe_str.to_ascii_lowercase();
+        if exe_str_lower.contains(r"\target\debug\") || exe_str_lower.contains(r"\target\release\") {
             return;
         }
         let launch_cmd = format!("\"{exe_str}\" --minimized");
@@ -117,9 +118,12 @@ impl AppSettings {
             self.width = 1920;
             self.height = 1080;
         }
+        if self.clip_folder.trim().is_empty() {
+            self.clip_folder = Self::default().clip_folder;
+        }
         // Ensure even dimensions for NV12 / H.264
-        self.width &= !1;
-        self.height &= !1;
+        self.width = self.width.min(7680) & !1;
+        self.height = self.height.min(4320) & !1;
         self
     }
 
@@ -154,9 +158,11 @@ impl AppSettings {
         }
         let clean = self.clone().sanitized();
         let json = serde_json::to_string_pretty(&clean)?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = crate::sys::unique_temp_path(path, "settings", 1, "json");
+        let mut guard = crate::sys::TempFileGuard::from_paths(vec![tmp.clone()]);
         fs::write(&tmp, json)?;
         crate::sys::replace_file_atomically(&tmp, path)?;
+        guard.disarm();
         Ok(())
     }
 
@@ -229,9 +235,11 @@ impl WindowState {
         }
         let clean = self.sanitized();
         let json = serde_json::to_string_pretty(&clean)?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = crate::sys::unique_temp_path(path, "winstate", 1, "json");
+        let mut guard = crate::sys::TempFileGuard::from_paths(vec![tmp.clone()]);
         fs::write(&tmp, json)?;
         crate::sys::replace_file_atomically(&tmp, path)?;
+        guard.disarm();
         Ok(())
     }
 

@@ -112,6 +112,9 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   const [filmstripPath, setFilmstripPath] = useState<string | null>(null);
   const [videoReady, setVideoReady] = useState(false);
   const didAutoPlayRef = useRef(false);
+  const didApplyInitialTimeRef = useRef(false);
+  const videoReadyRafRef = useRef<number | null>(null);
+  const mountedWithExportRef = useRef(initialExportResult !== null);
 
   const [sizeMbValue, setSizeMbValue] = useState<number>(0);
   const [sizeMbInput, setSizeMbInput] = useState<string>("0");
@@ -399,21 +402,28 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   };
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === "INPUT") return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+      if (tag === "INPUT") {
+        const inputType = (target as HTMLInputElement).type?.toLowerCase();
+        if (inputType !== "range" || e.code !== "Space") return;
+      }
+      if (dragState !== null) return;
       const { currentTime: curTime, clips: curClips, selectedIndex: curSel } = latestKeyStateRef.current;
 
       if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
-      } else if (e.key.toLowerCase() === "w" && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === "w" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         allowBlankTargetRef.current = false;
         dispatch({ type: "SPLIT_AT", time: curTime });
-      } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         allowBlankTargetRef.current = false;
         dispatch({ type: "DELETE_ALL_BLANKS" });
-      } else if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         const clipIdx = curClips.findIndex(
           (c) =>
@@ -424,7 +434,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         if (clipIdx >= 0) {
           dispatch({ type: "TRIM_CLIP_START", index: clipIdx, value: curTime });
         }
-      } else if (e.key.toLowerCase() === "e" && !e.ctrlKey && !e.metaKey) {
+      } else if (e.key.toLowerCase() === "e" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         const clipIdx = curClips.findIndex(
           (c) =>
@@ -435,7 +445,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         if (clipIdx >= 0) {
           dispatch({ type: "TRIM_CLIP_END", index: clipIdx, value: curTime });
         }
-      } else if (e.key.toLowerCase() === "z" && (e.ctrlKey || e.metaKey)) {
+      } else if (e.key.toLowerCase() === "z" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         dispatch({ type: "UNDO" });
       } else if (
@@ -445,16 +455,14 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         curSel !== null
       ) {
         const idx = curSel;
-        const target = curClips[idx];
+        const targetClip = curClips[idx];
         const canDeleteTarget =
-          target &&
-          (target.kind === "blank" || curClips.filter((c) => c.kind === "clip").length > 1);
+          targetClip &&
+          (targetClip.kind === "blank" || curClips.filter((c) => c.kind === "clip").length > 1);
         if (canDeleteTarget) {
           e.preventDefault();
           autoSelectActiveRef.current = true;
-          if (target.kind === "clip") {
-            allowBlankTargetRef.current = false;
-          }
+          allowBlankTargetRef.current = false;
           dispatch({ type: "DELETE_CLIP", index: idx });
         }
       }
@@ -462,7 +470,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [togglePlay]);
+  }, [togglePlay, dragState]);
 
   const ripple = useMemo(() => buildRippleLayout(state.clips), [state.clips]);
   const totalDur = Math.max(0.1, state.totalDuration);
@@ -519,13 +527,13 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         seekTo(clamped, true);
       }
     };
-    const onUp = () => {
+    const onUp = (e: Event) => {
       if (dragState.kind === "playhead") {
-        if (dragState.wasPlaying) {
+        if (dragState.wasPlaying && e.type !== "blur") {
           play();
         }
       } else if (!cancelled) {
-        if (Math.abs(latestPreview - dragState.initialValue) >= 0.01) {
+        if (Math.abs(latestPreview - dragState.initialValue) >= 0.02) {
           dispatch({
             type: dragState.kind === "trim-start" ? "TRIM_CLIP_START" : "TRIM_CLIP_END",
             index: dragState.clipIndex,
@@ -538,6 +546,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && dragState.kind !== "playhead") {
+        e.stopPropagation();
         cancelled = true;
         setTrimPreview(null);
         setDragState(null);
@@ -667,7 +676,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     }
   }, [isPending, state.totalDuration, clip.durationSecs, state.history.length, currentExportSignature]);
   useEffect(() => {
-    if (initialExportResult && !initialSigSetRef.current) {
+    if (mountedWithExportRef.current && initialExportResult && !initialSigSetRef.current) {
       initialSigSetRef.current = true;
       setLastExportSignature(currentExportSignature);
     }
@@ -708,9 +717,23 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             : { trackIndex: t.trackIndex, label: t.label, muted: false, volume: 1.0 };
         })
       );
+      setSoloIndices((prev) => prev.filter((idx) => idx < clip.audioTracks.length));
       return;
     }
 
+    const shouldSyncDur =
+      clip.durationSecs > 0.1 &&
+      Math.abs(clip.durationSecs - snap.timeline.totalDuration) >= 0.01;
+    const syncedDur = shouldSyncDur ? clip.durationSecs : snap.timeline.totalDuration;
+    if (shouldSyncDur) {
+      dispatch({ type: "SYNC_DURATION", totalDuration: clip.durationSecs });
+    }
+    const syncedTimeline = {
+      totalDuration: syncedDur,
+      trimStart: 0,
+      trimEnd: syncedDur,
+      cuts: [],
+    };
     const freshTracks = clip.audioTracks.map((t) => ({
       trackIndex: t.trackIndex,
       label: t.label,
@@ -720,7 +743,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     setAudioTracks(freshTracks);
     setSoloIndices([]);
     const freshSig = JSON.stringify({
-      timeline: snap.timeline,
+      timeline: syncedTimeline,
       audioTracks: freshTracks,
       targetMb: snap.targetMb,
       allowAutoDownscale: snap.allowAutoDownscale,
@@ -824,6 +847,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       return;
     }
 
+    pause();
     setExporting(true);
     setExportProgress(0);
     setExportError(null);
@@ -883,13 +907,26 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     if (!box || typeof ResizeObserver === "undefined") return;
     const updateSize = () => {
       const vr = getVideoContentRect();
-      if (vr) setVideoContentSize({ width: Math.round(vr.width), height: Math.round(vr.height) });
+      if (!vr) return;
+      const w = Math.round(vr.width);
+      const h = Math.round(vr.height);
+      setVideoContentSize((prev) =>
+        prev && prev.width === w && prev.height === h ? prev : { width: w, height: h }
+      );
     };
     const ro = new ResizeObserver(updateSize);
     ro.observe(box);
     updateSize();
     return () => ro.disconnect();
-  }, [clip.width, clip.height, zoomedPreview, configCollapsed, toolsWidth]);
+  }, [clip.width, clip.height, zoomedPreview, configCollapsed]);
+
+  useEffect(() => {
+    return () => {
+      if (videoReadyRafRef.current !== null) {
+        window.cancelAnimationFrame(videoReadyRafRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!zoomedPreview && overlayMode === "none") return;
@@ -998,13 +1035,20 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                     muted={!useEmbeddedAudio || previewMuted}
                     playsInline
                     onLoadedMetadata={(e) => {
-                      if (initialTime > 0 && Number.isFinite(e.currentTarget.duration)) {
+                      if (!didApplyInitialTimeRef.current && initialTime > 0 && Number.isFinite(e.currentTarget.duration)) {
+                        didApplyInitialTimeRef.current = true;
                         const clamped = Math.min(initialTime, Math.max(0, e.currentTarget.duration - 0.05));
                         seekTo(clamped);
                       }
                     }}
                     onCanPlay={() => {
-                      window.requestAnimationFrame(() => setVideoReady(true));
+                      if (videoReadyRafRef.current !== null) {
+                        window.cancelAnimationFrame(videoReadyRafRef.current);
+                      }
+                      videoReadyRafRef.current = window.requestAnimationFrame(() => {
+                        videoReadyRafRef.current = null;
+                        setVideoReady(true);
+                      });
                       if (!didAutoPlayRef.current) {
                         didAutoPlayRef.current = true;
                         if (!document.hidden && document.hasFocus()) {

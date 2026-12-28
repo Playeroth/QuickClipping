@@ -92,14 +92,32 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const posterImgRef = useRef<{ url: string; img: HTMLImageElement } | null>(null);
 
-  // Preload poster image once per URL so zoom boxes render smoothly before video paints
+  // Preload poster image once per URL and release it when cleared or when no zoom boxes exist
   useEffect(() => {
-    if (!posterUrl || zoomOverlays.length === 0) return;
+    if (!posterUrl || zoomOverlays.length === 0) {
+      if (posterImgRef.current) {
+        posterImgRef.current.img.src = "";
+        posterImgRef.current = null;
+      }
+      return;
+    }
     if (posterImgRef.current?.url === posterUrl) return;
+    if (posterImgRef.current) {
+      posterImgRef.current.img.src = "";
+    }
     const img = new Image();
     img.src = posterUrl;
     posterImgRef.current = { url: posterUrl, img };
   }, [posterUrl, zoomOverlays.length]);
+
+  const zoomOverlaysRef = useRef(zoomOverlays);
+  zoomOverlaysRef.current = zoomOverlays;
+  const drawFrameRef = useRef<(() => void) | null>(null);
+
+  // Redraw immediately when zoom overlays move/resize without tearing down video listeners or rAF
+  useEffect(() => {
+    drawFrameRef.current?.();
+  }, [zoomOverlays]);
 
   // Single lightweight canvas drawing all floating Zoom overlays directly from the main video frame
   useEffect(() => {
@@ -118,10 +136,12 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
       canvas.height = pxH;
     }
 
+    const hasZooms = zoomOverlaysRef.current.length > 0;
     const drawFrame = () => {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, cssW, cssH);
-      if (inBlank || zoomOverlays.length === 0) return;
+      const zooms = zoomOverlaysRef.current;
+      if (inBlank || zooms.length === 0) return;
 
       const v = videoRef.current;
       let source: HTMLVideoElement | HTMLImageElement | null = null;
@@ -147,7 +167,7 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = "high";
 
-      for (const z of zoomOverlays) {
+      for (const z of zooms) {
         const sx = z.src.x * srcW;
         const sy = z.src.y * srcH;
         const sw = Math.max(1, z.src.w * srcW);
@@ -160,14 +180,19 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
       }
     };
 
+    drawFrameRef.current = drawFrame;
     drawFrame();
 
-    const v = videoRef.current;
+    const v = videoRef.current as
+      | (HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: () => void) => number;
+          cancelVideoFrameCallback?: (id: number) => void;
+        })
+      | null;
     const onVideoEvent = () => drawFrame();
     if (v) {
       v.addEventListener("seeked", onVideoEvent);
       v.addEventListener("loadeddata", onVideoEvent);
-      v.addEventListener("timeupdate", onVideoEvent);
     }
 
     const posterEntry = posterImgRef.current;
@@ -176,27 +201,42 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
       posterEntry.img.addEventListener("load", onPosterLoad);
     }
 
+    let cancelled = false;
     let rafId = 0;
-    const tick = () => {
-      drawFrame();
-      rafId = window.requestAnimationFrame(tick);
+    let rvfcId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      if (v && typeof v.requestVideoFrameCallback === "function") {
+        rvfcId = v.requestVideoFrameCallback(tick);
+      } else {
+        rafId = window.requestAnimationFrame(tick);
+      }
     };
-    if (playing && videoReady && !inBlank && zoomOverlays.length > 0) {
-      rafId = window.requestAnimationFrame(tick);
+    const tick = () => {
+      if (cancelled) return;
+      drawFrame();
+      scheduleNext();
+    };
+    if (playing && videoReady && !inBlank && hasZooms) {
+      scheduleNext();
     }
 
     return () => {
+      cancelled = true;
+      drawFrameRef.current = null;
       if (rafId) window.cancelAnimationFrame(rafId);
+      if (rvfcId !== null && v && typeof v.cancelVideoFrameCallback === "function") {
+        v.cancelVideoFrameCallback(rvfcId);
+      }
       if (v) {
         v.removeEventListener("seeked", onVideoEvent);
         v.removeEventListener("loadeddata", onVideoEvent);
-        v.removeEventListener("timeupdate", onVideoEvent);
       }
       if (posterEntry) {
         posterEntry.img.removeEventListener("load", onPosterLoad);
       }
     };
-  }, [zoomOverlays, videoRef, videoReady, posterUrl, inBlank, playing, contentSize]);
+  }, [zoomOverlays.length > 0, videoRef, videoReady, posterUrl, inBlank, playing, contentSize]);
 
   return (
     <>
@@ -244,7 +284,7 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
                   if (e.button !== 0) return;
                   e.stopPropagation();
                   e.preventDefault();
-                  if (isCropping && !e.shiftKey) {
+                  if (isCropping) {
                     onStartResize("zoom-crop", idx, edge, z.dst, z.src, srcAspect);
                   } else {
                     onStartResize("zoom", idx, edge, z.dst, undefined, srcAspect);

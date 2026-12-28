@@ -1,6 +1,4 @@
-use crate::sys::{
-    hidden_command, is_non_empty_file, is_valid_clip_file, strip_verbatim_prefix, CACHE_DIR_NAME,
-};
+use crate::sys::{hidden_command, is_non_empty_file, strip_verbatim_prefix, CACHE_DIR_NAME};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
@@ -15,16 +13,12 @@ static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn unique_cache_temp_path(cache_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    cache_dir.join(format!("{stem}.{pid}.{nanos}.{seq}.tmp.{ext}"))
+    crate::sys::unique_temp_path_in_dir(cache_dir, stem, "cache", seq, ext)
 }
 
 fn preview_audio_cache_path(cache_dir: &Path, clip_id: &str, track_idx: usize) -> PathBuf {
-    cache_dir.join(format!("{clip_id}_track_{track_idx}_v2.m4a"))
+    let safe = crate::sys::sanitize_clip_id(clip_id).unwrap_or("invalid");
+    cache_dir.join(format!("{safe}_track_{track_idx}_v2.m4a"))
 }
 
 #[derive(Debug, Error)]
@@ -111,12 +105,15 @@ pub fn scan_clip_folder_with_pending(
     let mut entries: Vec<(PathBuf, u64, u64)> = Vec::new();
     for entry in fs::read_dir(clip_folder)?.flatten() {
         let path = entry.path();
-        if !is_valid_clip_file(&path) {
+        if !crate::sys::is_valid_clip_filename(&path) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
             continue;
         };
+        if !meta.is_file() || meta.len() < 1024 {
+            continue;
+        }
         let modified_ms = meta
             .modified()
             .ok()
@@ -131,7 +128,7 @@ pub fn scan_clip_folder_with_pending(
 
     let mut clips = Vec::with_capacity(entries.len());
     for (path, size_bytes, modified_ms) in entries {
-        let norm_key = crate::sys::strip_verbatim_prefix(&path).to_ascii_lowercase();
+        let norm_key = strip_verbatim_prefix(&path).to_lowercase();
         if let Some(maybe_seeded) = pending_remux.get(&norm_key) {
             if let Some(seeded) = maybe_seeded {
                 clips.push(seeded.clone());
@@ -195,8 +192,19 @@ fn load_or_probe(
         }
     }
 
-    let probed = probe_clip_metadata(path, size_bytes, modified_ms, ffprobe_exe).unwrap_or(
-        ProbeCacheEntry {
+    match probe_clip_metadata(path, size_bytes, modified_ms, ffprobe_exe) {
+        Ok(probed) => {
+            if let Ok(json) = serde_json::to_string(&probed) {
+                let tmp = unique_cache_temp_path(cache_dir, &format!("{key}_probe"), "json");
+                if fs::write(&tmp, json).is_ok() {
+                    if fs::rename(&tmp, &cache_file).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                }
+            }
+            probed
+        }
+        Err(_) => ProbeCacheEntry {
             size_bytes,
             modified_ms,
             duration_secs: 0.0,
@@ -205,12 +213,7 @@ fn load_or_probe(
             fps: 60.0,
             audio_track_labels: vec!["Game/System".into()],
         },
-    );
-
-    if let Ok(json) = serde_json::to_string(&probed) {
-        let _ = fs::write(&cache_file, json);
     }
-    probed
 }
 
 fn probe_clip_metadata(
@@ -250,6 +253,7 @@ fn probe_clip_metadata(
     let mut width = 1920u32;
     let mut height = 1080u32;
     let mut fps = 60.0f64;
+    let mut saw_video = false;
     let mut audio_labels: Vec<String> = Vec::new();
     let default_names = ["Game / System", "Microphone", "App Audio"];
 
@@ -257,24 +261,30 @@ fn probe_clip_metadata(
         for s in streams {
             match s["codec_type"].as_str() {
                 Some("video") => {
+                    if saw_video || s["disposition"]["attached_pic"].as_u64() == Some(1) {
+                        continue;
+                    }
+                    saw_video = true;
                     width = s["width"].as_u64().unwrap_or(1920) as u32;
                     height = s["height"].as_u64().unwrap_or(1080) as u32;
-                    if let Some(rate) = s["avg_frame_rate"].as_str() {
-                        if let Some((n, d)) = rate.split_once('/') {
-                            if let (Ok(nv), Ok(dv)) = (n.parse::<f64>(), d.parse::<f64>()) {
-                                if dv > 0.0 && nv > 0.0 {
-                                    fps = (nv / dv).clamp(15.0, 120.0);
-                                }
-                            }
-                        }
+                    let parse_rate = |key: &str| -> Option<f64> {
+                        let rate = s[key].as_str()?;
+                        let (n, d) = rate.split_once('/')?;
+                        let nv = n.parse::<f64>().ok()?;
+                        let dv = d.parse::<f64>().ok()?;
+                        (dv > 0.0 && nv > 0.0).then(|| (nv / dv).clamp(15.0, 120.0))
+                    };
+                    if let Some(parsed) = parse_rate("avg_frame_rate").or_else(|| parse_rate("r_frame_rate")) {
+                        fps = parsed;
                     }
                 }
                 Some("audio") => {
                     let idx = audio_labels.len();
+                    let is_valid_label = |t: &str| !t.is_empty() && !t.eq_ignore_ascii_case("SoundHandler");
                     let title = s["tags"]["title"]
                         .as_str()
-                        .or_else(|| s["tags"]["handler_name"].as_str())
-                        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("SoundHandler"))
+                        .filter(|t| is_valid_label(t))
+                        .or_else(|| s["tags"]["handler_name"].as_str().filter(|t| is_valid_label(t)))
                         .map(|t| t.to_string())
                         .unwrap_or_else(|| {
                             default_names
@@ -363,12 +373,14 @@ pub fn ensure_timeline_filmstrip(
     duration_secs: f64,
     frame_count: u32,
 ) -> Result<PathBuf, LibraryError> {
+    let Some(safe_id) = crate::sys::sanitize_clip_id(clip_id) else {
+        return Err(LibraryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid clip id",
+        )));
+    };
     fs::create_dir_all(cache_dir)?;
     let count = frame_count.clamp(6, 30);
-    let safe_id: String = clip_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
     let strip_path = cache_dir.join(format!("{safe_id}_strip_{count}_v2.jpg"));
     if is_non_empty_file(&strip_path) {
         return Ok(strip_path);
@@ -415,8 +427,11 @@ pub fn ensure_timeline_filmstrip(
         ));
     }
 
-    if fs::rename(&tmp_path, &strip_path).is_err() {
+    if let Err(e) = fs::rename(&tmp_path, &strip_path) {
         let _ = fs::remove_file(&tmp_path);
+        if !is_non_empty_file(&strip_path) {
+            return Err(LibraryError::Io(e));
+        }
     }
     Ok(strip_path)
 }
@@ -669,14 +684,20 @@ pub fn ensure_preview_audio_tracks(
     ffmpeg_exe: &Path,
     track_count: usize,
 ) -> Result<Vec<String>, LibraryError> {
+    let Some(safe_id) = crate::sys::sanitize_clip_id(clip_id) else {
+        return Err(LibraryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid clip id",
+        )));
+    };
     fs::create_dir_all(cache_dir)?;
     let mut paths = Vec::with_capacity(track_count);
     let mut missing_indices = Vec::new();
 
     for i in 0..track_count {
-        let out = preview_audio_cache_path(cache_dir, clip_id, i);
+        let out = preview_audio_cache_path(cache_dir, safe_id, i);
         if !is_non_empty_file(&out) {
-            let tmp = unique_cache_temp_path(cache_dir, &format!("{clip_id}_track_{i}_v2"), "m4a");
+            let tmp = unique_cache_temp_path(cache_dir, &format!("{safe_id}_track_{i}_v2"), "m4a");
             missing_indices.push((i, tmp, out.clone()));
         }
         paths.push(out.to_string_lossy().to_string());
@@ -717,11 +738,19 @@ pub fn ensure_preview_audio_tracks(
 
     for (_, tmp, out) in &missing_indices {
         if is_non_empty_file(tmp) {
-            if fs::rename(tmp, out).is_err() {
+            if let Err(e) = fs::rename(tmp, out) {
                 let _ = fs::remove_file(tmp);
+                if !is_non_empty_file(out) {
+                    return Err(LibraryError::Io(e));
+                }
             }
         } else {
             let _ = fs::remove_file(tmp);
+            if !is_non_empty_file(out) {
+                return Err(LibraryError::FfmpegFailed(
+                    "Extracted audio preview track was empty".to_string(),
+                ));
+            }
         }
     }
 
@@ -741,6 +770,12 @@ pub fn delete_clip(clip_path: &Path) -> Result<(), LibraryError> {
     let _guard = recycle_lock();
     if !clip_path.exists() {
         return Ok(());
+    }
+    if !clip_path.is_file() {
+        return Err(LibraryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to delete non-file path",
+        )));
     }
     #[cfg(windows)]
     {

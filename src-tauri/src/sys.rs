@@ -28,29 +28,37 @@ pub fn ffprobe_exe() -> &'static Path {
         .as_path()
 }
 
+static TEMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Builds a `Command` that never flashes a console window on Windows (`CREATE_NO_WINDOW`)
-/// and runs at `BELOW_NORMAL_PRIORITY_CLASS` so background FFmpeg/FFprobe jobs never
-/// preempt foreground games, with stdin/stdout/stderr defaulted to null.
-pub fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+/// and optionally lowers priority to `BELOW_NORMAL_PRIORITY_CLASS` so background FFmpeg/FFprobe
+/// jobs never preempt foreground games, with stdin/stdout/stderr defaulted to null.
+pub fn hidden_command_with_priority<S: AsRef<OsStr>>(program: S, normal_priority: bool) -> Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+    let flags = if normal_priority {
+        CREATE_NO_WINDOW
+    } else {
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    };
+    cmd.creation_flags(flags)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd
 }
 
+/// Builds a `Command` that never flashes a console window on Windows (`CREATE_NO_WINDOW`)
+/// and runs at `BELOW_NORMAL_PRIORITY_CLASS` so background FFmpeg/FFprobe jobs never
+/// preempt foreground games, with stdin/stdout/stderr defaulted to null.
+pub fn hidden_command<S: AsRef<OsStr>>(program: S) -> Command {
+    hidden_command_with_priority(program, false)
+}
+
 /// Builds a hidden `Command` at normal process priority for user-triggered clip muxing
 /// so saving a clip is not starved while a heavy game is running.
 pub fn hidden_command_normal_priority<S: AsRef<OsStr>>(program: S) -> Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(program);
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
+    hidden_command_with_priority(program, true)
 }
 
 /// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``)
@@ -71,18 +79,137 @@ pub fn is_non_empty_file(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
 }
 
-/// Returns `true` if `path` is a real clip file (`.mp4`/`.mkv`, not hidden/temp, >= 1 KB).
-pub fn is_valid_clip_file(path: &Path) -> bool {
-    let Some(meta) = fs::metadata(path).ok() else {
-        return false;
-    };
-    if !meta.is_file() || meta.len() < 1024 {
-        return false;
+/// Normalizes a filesystem path into a case-folded comparison key (Unicode-aware).
+pub fn normalize_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_verbatim_prefix(&resolved)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// Validates that `clip_id` contains only safe identifier characters (`[A-Za-z0-9_-]`)
+/// and cannot traverse directories when interpolated into cache filenames.
+pub fn sanitize_clip_id(clip_id: &str) -> Option<&str> {
+    if clip_id.is_empty() || clip_id.len() > 160 {
+        return None;
     }
+    if clip_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Some(clip_id)
+    } else {
+        None
+    }
+}
+
+/// Verifies that `path` resolves inside one of `allowed_roots` (canonicalized) and, when
+/// `require_file` is true, refers to an existing regular file.
+pub fn validate_path_in_roots(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    require_file: bool,
+) -> std::io::Result<PathBuf> {
+    let resolved = if require_file {
+        let canon = fs::canonicalize(path)?;
+        if !canon.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Path is not a regular file",
+            ));
+        }
+        canon
+    } else if path.exists() {
+        let canon = fs::canonicalize(path)?;
+        if !canon.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Target path is not a regular file",
+            ));
+        }
+        canon
+    } else {
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing parent directory")
+        })?;
+        let file_name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing file name")
+        })?;
+        if file_name == "." || file_name == ".." {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid target file name",
+            ));
+        }
+        let canon_parent = fs::canonicalize(parent)?;
+        canon_parent.join(file_name)
+    };
+
+    let target_key = normalize_path_key(&resolved);
+    let inside = allowed_roots.iter().any(|root| {
+        let root_key = normalize_path_key(root);
+        if root_key.is_empty() {
+            return false;
+        }
+        target_key == root_key
+            || target_key
+                .strip_prefix(&root_key)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    });
+    if !inside {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Path is outside the allowed clip folder",
+        ));
+    }
+    Ok(resolved)
+}
+
+/// Returns `true` if `dir` has at least `required_bytes` free for the current user.
+/// Returns `true` on query failure so callers remain non-blocking on unusual filesystems.
+pub fn has_free_disk_space(dir: &Path, required_bytes: u64) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_avail),
+                None,
+                None,
+            )
+            .is_ok()
+        };
+        if ok {
+            return free_avail >= required_bytes;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (dir, required_bytes);
+    true
+}
+
+/// Checks only the filename/extension of a candidate clip (no filesystem syscall).
+pub fn is_valid_clip_filename(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if name.starts_with('.') || name.contains(".tmp") {
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with('.')
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".tmp.mp4")
+        || lower.ends_with(".tmp.mkv")
+    {
         return false;
     }
     let ext = path
@@ -93,6 +220,27 @@ pub fn is_valid_clip_file(path: &Path) -> bool {
     ext == "mp4" || ext == "mkv"
 }
 
+/// Returns `true` if `path` is a real clip file (`.mp4`/`.mkv`, not hidden/temp, >= 1 KB).
+pub fn is_valid_clip_file(path: &Path) -> bool {
+    if !is_valid_clip_filename(path) {
+        return false;
+    }
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() >= 1024)
+        .unwrap_or(false)
+}
+
+/// Generates a collision-resistant hidden temporary file path inside `dir`.
+pub fn unique_temp_path_in_dir(dir: &Path, stem: &str, tag: &str, seq: u64, ext: &str) -> PathBuf {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique = TEMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(".{stem}.{tag}_{pid}_{nanos}_{seq}_{unique}.tmp.{ext}"))
+}
+
 /// Generates a hidden sibling temporary file path next to `target` (same volume for atomic rename).
 pub fn unique_temp_path(target: &Path, tag: &str, seq: u64, ext: &str) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
@@ -100,7 +248,7 @@ pub fn unique_temp_path(target: &Path, tag: &str, seq: u64, ext: &str) -> PathBu
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("clip");
-    parent.join(format!(".{stem}.{tag}_{seq}.tmp.{ext}"))
+    unique_temp_path_in_dir(parent, stem, tag, seq, ext)
 }
 
 /// RAII guard that removes tracked temporary files on drop unless explicitly disarmed.
@@ -155,8 +303,21 @@ pub fn replace_file_atomically(src: &Path, dst: &Path) -> std::io::Result<()> {
     replace_file_atomically_cancellable(src, dst, 10, 40, None)
 }
 
+fn is_retryable_replace_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+    }
+}
+
 /// Atomically replaces `dst` with `src` with a configurable retry budget.
-/// If `cancel` is provided, stops early when cancelled or if `dst` was deleted.
+/// Retries only on transient sharing/lock errors. If `cancel` is provided, stops early when
+/// cancelled or if `dst` was deleted.
 pub fn replace_file_atomically_cancellable(
     src: &Path,
     dst: &Path,
@@ -178,6 +339,9 @@ pub fn replace_file_atomically_cancellable(
         match fs::rename(src, dst) {
             Ok(()) => return Ok(()),
             Err(e) => {
+                if !is_retryable_replace_error(&e) {
+                    return Err(e);
+                }
                 last_err = Some(e);
                 if attempt + 1 < attempts {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
@@ -194,5 +358,45 @@ pub fn focus_main_window(app: &AppHandle) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_clip_id_blocks_traversal() {
+        assert_eq!(sanitize_clip_id("abc123_def-456"), Some("abc123_def-456"));
+        assert_eq!(sanitize_clip_id(""), None);
+        assert_eq!(sanitize_clip_id("../secret"), None);
+        assert_eq!(sanitize_clip_id("a\\b"), None);
+        assert_eq!(sanitize_clip_id("a/b"), None);
+        assert_eq!(sanitize_clip_id("clip.mp4"), None);
+    }
+
+    #[test]
+    fn test_is_valid_clip_filename_allows_legit_tmp_substring() {
+        assert!(is_valid_clip_filename(Path::new("my.tmp.clip.mp4")));
+        assert!(!is_valid_clip_filename(Path::new(".hidden.mp4")));
+        assert!(!is_valid_clip_filename(Path::new("clip.edit_1.tmp.mp4")));
+        assert!(!is_valid_clip_filename(Path::new("clip.fmp4.tmp")));
+    }
+
+    #[test]
+    fn test_validate_path_in_roots_enforces_root_and_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("clips");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside_file = root.join("ok.mp4");
+        let outside_file = outside.join("bad.mp4");
+        fs::write(&inside_file, b"ok").unwrap();
+        fs::write(&outside_file, b"bad").unwrap();
+
+        assert!(validate_path_in_roots(&inside_file, &[root.clone()], true).is_ok());
+        assert!(validate_path_in_roots(&outside_file, &[root.clone()], true).is_err());
+        assert!(validate_path_in_roots(&root, &[root.clone()], true).is_err());
     }
 }

@@ -22,7 +22,11 @@ pub fn parse_range_header(header_val: &str, file_size: u64, max_chunk: u64) -> O
     if file_size == 0 {
         return None;
     }
-    let spec = header_val.trim().strip_prefix("bytes=")?;
+    let trimmed = header_val.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = &trimmed[6..];
     let first = spec.split(',').next()?.trim();
     let (start_str, end_str) = first.split_once('-')?;
 
@@ -56,7 +60,18 @@ pub fn parse_range_header(header_val: &str, file_size: u64, max_chunk: u64) -> O
     Some((start, end))
 }
 
-/// Canonicalizes `raw_path` and guarantees it resides inside at least one canonicalized `allowed_roots`.
+fn is_allowed_media_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("mp4" | "mkv" | "m4a" | "ogg" | "jpg" | "jpeg" | "png" | "webp")
+    )
+}
+
+/// Canonicalizes `raw_path` and guarantees it resides inside at least one canonicalized `allowed_roots`
+/// and has an allowed media/image extension.
 pub fn validate_media_path(
     raw_path: &Path,
     allowed_roots: &[PathBuf],
@@ -69,6 +84,9 @@ pub fn validate_media_path(
     for root in allowed_roots {
         if let Ok(canonical_root) = std::fs::canonicalize(root) {
             if canonical_target.starts_with(&canonical_root) {
+                if !is_allowed_media_ext(&canonical_target) {
+                    return Err(ProtocolError::AccessDenied);
+                }
                 return Ok(canonical_target);
             }
         }
@@ -101,11 +119,23 @@ pub fn serve_media_request(
     range_header: Option<&str>,
     allowed_roots: &[PathBuf],
 ) -> Response<Vec<u8>> {
+    serve_media_request_with_method(false, uri_path_and_query, range_header, allowed_roots)
+}
+
+/// Like `serve_media_request`, but skips disk reads and returns an empty body for `HEAD` requests.
+pub fn serve_media_request_with_method(
+    is_head: bool,
+    uri_path_and_query: &str,
+    range_header: Option<&str>,
+    allowed_roots: &[PathBuf],
+) -> Response<Vec<u8>> {
     // Expected query format: /file?path=<percent-encoded-absolute-path>
-    let query = uri_path_and_query
+    let (route, query) = uri_path_and_query
         .split_once('?')
-        .map(|(_, q)| q)
-        .unwrap_or("");
+        .unwrap_or((uri_path_and_query, ""));
+    if route != "/file" {
+        return error_response(StatusCode::NOT_FOUND, "not found");
+    }
     let encoded_path = query
         .split('&')
         .find_map(|pair| pair.strip_prefix("path="))
@@ -134,6 +164,22 @@ pub fn serve_media_request(
     };
     let file_size = meta.len();
     let content_type = mime_for_path(&path);
+
+    if is_head {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, file_size.to_string())
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
+            .header(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Content-Range, Content-Length, Accept-Ranges",
+            )
+            .body(Vec::new())
+            .unwrap();
+    }
 
     if let Some(range_val) = range_header {
         let Some((start, end)) = parse_range_header(range_val, file_size, MAX_RANGE_CHUNK_BYTES)
@@ -242,5 +288,42 @@ mod tests {
             validate_media_path(&traversal, &roots),
             Err(ProtocolError::AccessDenied)
         ));
+
+        let probe_json = clips.join("abc.probe.json");
+        std::fs::write(&probe_json, b"{}").unwrap();
+        assert!(matches!(
+            validate_media_path(&probe_json, &roots),
+            Err(ProtocolError::AccessDenied)
+        ));
+    }
+
+    #[test]
+    fn test_parse_range_header_is_case_insensitive_and_head_returns_empty_body() {
+        assert_eq!(parse_range_header("Bytes=0-9", 100, 1024), Some((0, 9)));
+        let base = tempdir().unwrap();
+        let clip = base.path().join("sample.mp4");
+        std::fs::write(&clip, vec![7u8; 512]).unwrap();
+        let enc = percent_encoding::utf8_percent_encode(
+            &clip.to_string_lossy(),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        let resp = serve_media_request_with_method(
+            true,
+            &format!("/file?path={enc}"),
+            None,
+            &[base.path().to_path_buf()],
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "512");
+        assert!(resp.body().is_empty());
+
+        let bad_route = serve_media_request_with_method(
+            false,
+            &format!("/other?path={enc}"),
+            None,
+            &[base.path().to_path_buf()],
+        );
+        assert_eq!(bad_route.status(), StatusCode::NOT_FOUND);
     }
 }

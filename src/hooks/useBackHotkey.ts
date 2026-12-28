@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 interface UseBackHotkeyOptions {
   hotkey: string | undefined;
@@ -17,14 +17,23 @@ export function useBackHotkey({
   enabled = true,
   allowEscape = false,
 }: UseBackHotkeyOptions) {
+  const onTriggerRef = useRef(onTrigger);
+  onTriggerRef.current = onTrigger;
+
   useEffect(() => {
     if (!enabled) return;
     const normalizedBack = (hotkey || "").trim().toLowerCase();
     let shiftSoloCandidate = false;
 
     const isEditableTarget = (target: EventTarget | null): boolean => {
-      const tag = (target as HTMLElement | null)?.tagName;
-      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      const el = target as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+    };
+
+    const clearShiftSolo = () => {
+      shiftSoloCandidate = false;
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -32,7 +41,7 @@ export function useBackHotkey({
       if (allowEscape && e.key === "Escape") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        onTrigger();
+        onTriggerRef.current();
         return;
       }
       if (normalizedBack === "shift") {
@@ -52,7 +61,7 @@ export function useBackHotkey({
       ) {
         e.preventDefault();
         e.stopImmediatePropagation();
-        onTrigger();
+        onTriggerRef.current();
       }
     };
 
@@ -63,21 +72,23 @@ export function useBackHotkey({
       }
       if (normalizedBack === "shift" && e.key === "Shift" && shiftSoloCandidate) {
         shiftSoloCandidate = false;
-        onTrigger();
+        onTriggerRef.current();
       }
-    };
-
-    const onBlur = () => {
-      shiftSoloCandidate = false;
     };
 
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", onBlur);
+    window.addEventListener("mousedown", clearShiftSolo, true);
+    window.addEventListener("pointerdown", clearShiftSolo, true);
+    window.addEventListener("wheel", clearShiftSolo, true);
+    window.addEventListener("blur", clearShiftSolo);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("mousedown", clearShiftSolo, true);
+      window.removeEventListener("pointerdown", clearShiftSolo, true);
+      window.removeEventListener("wheel", clearShiftSolo, true);
+      window.removeEventListener("blur", clearShiftSolo);
     };
-  }, [hotkey, onTrigger, enabled, allowEscape]);
+  }, [hotkey, enabled, allowEscape]);
 }

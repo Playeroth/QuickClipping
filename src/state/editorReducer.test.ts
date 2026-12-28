@@ -6,6 +6,7 @@ import {
   findPlayheadTargetIndex,
   getKeptDuration,
   getPlayableBounds,
+  getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
 } from "./editorReducer";
@@ -174,5 +175,18 @@ describe("editorReducer", () => {
     expect(
       getPlayableBounds([{ kind: "blank", start: 0, end: 30 }], 5, 25)
     ).toEqual({ start: 5, end: 25 });
+  });
+
+  it("keeps getTrimBounds ordered for blanks shorter than MIN_SPAN", () => {
+    const items = [
+      { kind: "clip" as const, start: 0, end: 10 },
+      { kind: "blank" as const, start: 10, end: 10.05 },
+      { kind: "clip" as const, start: 10.05, end: 20 },
+    ];
+    const startBounds = getTrimBounds(items, 20, 1, "start");
+    const endBounds = getTrimBounds(items, 20, 1, "end");
+    expect(startBounds.min).toBeLessThanOrEqual(startBounds.max);
+    expect(endBounds.min).toBeLessThanOrEqual(endBounds.max);
+    expect(endBounds.max).toBeCloseTo(10.05, 5);
   });
 });

@@ -115,10 +115,11 @@ def verify_offsets(header_path: str | None) -> None:
     bat_path = os.path.join(work_dir, "run.bat")
     with open(c_path, "w", encoding="utf-8") as f:
         f.write(C_PROBE)
+    obj_path = os.path.join(work_dir, "probe.obj")
     with open(bat_path, "w", encoding="utf-8") as f:
         f.write(
             f'@echo off\ncall "{vcvars}" >nul\n'
-            f'cl /nologo /I"{os.path.dirname(hdr)}" "{c_path}" /Fe:"{exe_path}"\n'
+            f'cl /nologo /I"{os.path.dirname(hdr)}" "{c_path}" /Fo:"{obj_path}" /Fe:"{exe_path}"\n'
             f'if errorlevel 1 exit /b 1\n"{exe_path}"\n'
         )
     proc = subprocess.run(["cmd", "/c", bat_path], capture_output=True, text=True)

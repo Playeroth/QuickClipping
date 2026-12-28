@@ -10,10 +10,15 @@ pub enum ClipboardError {
 }
 
 /// Copies a file path to the Windows clipboard as `CF_HDROP` so the user can press `Ctrl+V`
-/// directly in apps or File Explorer. Retries `OpenClipboard` up to 5×10ms on transient locks.
+/// directly in apps or File Explorer. Retries `OpenClipboard` up to 10×20ms on transient locks.
 pub fn copy_file_to_clipboard(path: &Path) -> Result<(), ClipboardError> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|_| ClipboardError::FileNotFound(path.to_string_lossy().to_string()))?;
+    if !canonical.is_file() {
+        return Err(ClipboardError::FileNotFound(
+            path.to_string_lossy().to_string(),
+        ));
+    }
 
     // Strip Win32 extended-length prefix (`\\?\` / `\\?\UNC\`) so apps and File Explorer accept CF_HDROP cleanly
     let clean_path = crate::sys::strip_verbatim_prefix(&canonical);
@@ -63,21 +68,25 @@ pub fn copy_file_to_clipboard(path: &Path) -> Result<(), ClipboardError> {
             let _ = GlobalUnlock(hmem);
 
             let mut opened = false;
-            for _ in 0..5 {
+            for _ in 0..10 {
                 if OpenClipboard(HWND::default()).is_ok() {
                     opened = true;
                     break;
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(Duration::from_millis(20));
             }
             if !opened {
                 let _ = GlobalFree(hmem);
                 return Err(ClipboardError::Win32(
-                    "OpenClipboard failed after 5 retries".into(),
+                    "OpenClipboard failed after 10 retries".into(),
                 ));
             }
 
-            let _ = EmptyClipboard();
+            if let Err(e) = EmptyClipboard() {
+                let _ = CloseClipboard();
+                let _ = GlobalFree(hmem);
+                return Err(ClipboardError::Win32(format!("EmptyClipboard failed: {e}")));
+            }
             let res = SetClipboardData(CF_HDROP, HANDLE(hmem.0));
             let _ = CloseClipboard();
 

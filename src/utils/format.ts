@@ -1,9 +1,10 @@
 export function formatTime(secs: number): string {
   if (!Number.isFinite(secs) || secs < 0) return "0:00.0";
-  const mins = Math.floor(secs / 60);
-  const rem = secs - mins * 60;
-  const whole = Math.floor(rem);
-  const tenths = Math.floor((rem - whole) * 10);
+  const totalTenths = Math.round(secs * 10);
+  const mins = Math.floor(totalTenths / 600);
+  const remTenths = totalTenths - mins * 600;
+  const whole = Math.floor(remTenths / 10);
+  const tenths = remTenths - whole * 10;
   return `${mins}:${whole.toString().padStart(2, "0")}.${tenths}`;
 }
 
@@ -79,14 +80,18 @@ export function evaluateMathExpression(raw: string): number | null {
   if (!expr || !/^[0-9+\-*/().]+$/.test(expr)) return null;
 
   let pos = 0;
+  let depth = 0;
+  const MAX_DEPTH = 32;
 
   const parseExpression = (): number => {
+    if (++depth > MAX_DEPTH) return NaN;
     let left = parseTerm();
     while (pos < expr.length && (expr[pos] === "+" || expr[pos] === "-")) {
       const op = expr[pos++];
       const right = parseTerm();
       left = op === "+" ? left + right : left - right;
     }
+    depth--;
     return left;
   };
 
