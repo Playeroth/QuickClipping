@@ -1,26 +1,6 @@
-import React, { useEffect, useMemo, useReducer, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import {
-  ArrowLeft,
-  Check,
-  Copy,
-  Crop,
-  Eraser,
-  FolderOpen,
-  Maximize2,
-  Minimize2,
-  PanelRightClose,
-  PanelRightOpen,
-  Pause,
-  Play,
-  Scissors,
-  Trash2,
-  Undo2,
-  Volume2,
-  VolumeX,
-  X,
-  ZoomIn,
-} from "lucide-react";
+import { Maximize2, Minimize2 } from "lucide-react";
 import {
   api,
   getClipPosterUrl,
@@ -46,17 +26,12 @@ import {
 import { useBackHotkey } from "../hooks/useBackHotkey";
 import { useMultiTrackPlayer } from "../hooks/useMultiTrackPlayer";
 import { useRegionDrag } from "../hooks/useRegionDrag";
+import { EditorConfigSidebar } from "./editor/EditorConfigSidebar";
+import { EditorHeader } from "./editor/EditorHeader";
+import { EditorTimelineDock } from "./editor/EditorTimelineDock";
 import { RegionOverlayLayer, type OverlayMode } from "./editor/RegionOverlayLayer";
-import {
-  evaluateMathExpression,
-  formatDecimalMb,
-  formatReadableDuration,
-  formatShortDuration,
-  formatTime,
-} from "../utils/format";
+import { evaluateMathExpression, formatShortDuration } from "../utils/format";
 import { readStoredBoolean, readStoredNumber, writeStoredValue } from "../utils/storage";
-import { cx, ui } from "../styles/ui";
-import { Kbd, SectionCard } from "./ui/primitives";
 
 interface QuickEditorProps {
   clip: ClipInfo;
@@ -592,7 +567,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
   }, [resizingTools]);
 
-  const commitSizeMbExpression = (raw: string) => {
+  const commitSizeMbExpression = useCallback((raw: string) => {
     const trimmed = raw.trim();
     if (trimmed === "") {
       setSizeMbValue(0);
@@ -612,7 +587,88 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     } else {
       setSizeMbInput(String(sizeMbValue));
     }
-  };
+  }, [sizeMbValue]);
+
+  const handleCollapseConfig = useCallback(() => setConfigCollapsed(true), []);
+  const handleExpandConfig = useCallback(() => setConfigCollapsed(false), []);
+  const handleStartResizeTools = useCallback(() => setResizingTools(true), []);
+  const handleResetToolsWidth = useCallback(() => {
+    setToolsWidth(DEFAULT_TOOLS_WIDTH);
+    writeStoredValue(TOOLS_WIDTH_KEY, DEFAULT_TOOLS_WIDTH);
+  }, []);
+  const handleUnmuteAllAudio = useCallback(() => {
+    setSoloIndices([]);
+    setAudioTracks((prev) => prev.map((t) => ({ ...t, muted: false })));
+  }, []);
+  const handleToggleAudioMute = useCallback((idx: number) => {
+    setSoloIndices([]);
+    setAudioTracks((prev) =>
+      prev.map((t, i) => (i === idx ? { ...t, muted: !t.muted } : t))
+    );
+  }, []);
+  const handleToggleAudioOnly = useCallback(
+    (idx: number) => {
+      const nextSolo = soloIndices.includes(idx)
+        ? soloIndices.filter((i) => i !== idx)
+        : [...soloIndices, idx];
+      setSoloIndices(nextSolo);
+      if (nextSolo.length === 0) {
+        setAudioTracks((prev) => prev.map((t) => ({ ...t, muted: false })));
+      } else {
+        setAudioTracks((prev) =>
+          prev.map((t, i) => ({ ...t, muted: !nextSolo.includes(i) }))
+        );
+      }
+    },
+    [soloIndices]
+  );
+  const handleChangeAudioVolume = useCallback((idx: number, volume: number) => {
+    setAudioTracks((prev) =>
+      prev.map((t, i) => (i === idx ? { ...t, volume } : t))
+    );
+  }, []);
+  const handleSelectSizeMbPreset = useCallback((value: number) => {
+    setSizeMbValue(value);
+    setSizeMbInput(String(value));
+  }, []);
+  const handleChangeSizeMbInput = useCallback((raw: string) => {
+    setSizeMbInput(raw);
+    if (raw.trim() === "") {
+      setSizeMbValue(0);
+      return;
+    }
+    const parsed = evaluateMathExpression(raw);
+    if (parsed !== null) {
+      if (parsed <= 0) {
+        setSizeMbValue(0);
+      } else if (parsed >= 1 && parsed <= 500) {
+        setSizeMbValue(Math.round(parsed * 10) / 10);
+      }
+    }
+  }, []);
+  const handleWheelSizeMb = useCallback(
+    (deltaY: number) => {
+      const delta = deltaY < 0 ? 1 : -1;
+      const next = Math.max(0, Math.min(500, Math.round(sizeMbValue + delta)));
+      setSizeMbValue(next);
+      setSizeMbInput(String(next));
+    },
+    [sizeMbValue]
+  );
+  const handleChangeAllowAutoDownscale = useCallback(
+    (checked: boolean) => setAllowAutoDownscale(checked),
+    []
+  );
+  const handleChangeUseCpuTwoPass = useCallback(
+    (checked: boolean) => setUseCpuTwoPass(checked),
+    []
+  );
+  const handleCancelExport = useCallback(() => {
+    api.cancelExport();
+  }, []);
+  const handleRevealClip = useCallback(() => {
+    api.revealClipInExplorer(lastExport?.outputPath ?? clip.path);
+  }, [lastExport?.outputPath, clip.path]);
 
   const hasBlanks = state.clips.some((c) => c.kind === "blank");
   const clipCount = state.clips.filter((c) => c.kind === "clip").length;
@@ -834,7 +890,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
   }, []);
 
-  const handlePrimaryExportOrCopy = async () => {
+  const handlePrimaryExportOrCopy = useCallback(async () => {
     if (exportIsUpToDate && lastExport) {
       setExportError(null);
       try {
@@ -899,7 +955,21 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     } finally {
       setExporting(false);
     }
-  };
+  }, [
+    exportIsUpToDate,
+    lastExport,
+    pause,
+    currentExportSignature,
+    exportRequest,
+    clip.path,
+    audioTracks,
+    targetMb,
+    allowAutoDownscale,
+    useCpuTwoPass,
+    cancelOverlayDrag,
+    seekTo,
+    onExportComplete,
+  ]);
 
   // Keep the inner video + cutout wrapper sized to the exact object-contain frame bounds
   useEffect(() => {
@@ -951,33 +1021,14 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     <div className="flex h-full flex-col bg-zinc-950 text-zinc-100">
       {/* Header (hidden in zoomed preview mode) */}
       {!zoomedPreview && (
-      <header className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-4 py-2">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            onClick={onBack}
-            className={cx(ui.button.secondary, "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium")}
-            title={backHotkey ? `Clips (${backHotkey})` : "Clips"}
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            Clips
-          </button>
-          <div className="min-w-0">
-            <h2 className="truncate text-sm font-semibold text-zinc-100">{clip.fileName}</h2>
-            <p className="text-[11px] text-zinc-400">
-              {clip.width}×{clip.height} @ {Math.round(clip.fps)}fps
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-          <span><Kbd>Space</Kbd> Play</span>
-          <span><Kbd>W</Kbd> Split</span>
-          <span><Kbd>D</Kbd> Delete</span>
-          <span><Kbd>S</Kbd> Blanks</span>
-          <span><Kbd>Q</Kbd>/<Kbd>E</Kbd> Trim</span>
-          <span><Kbd>Ctrl+Z</Kbd> Undo</span>
-        </div>
-      </header>
+        <EditorHeader
+          fileName={clip.fileName}
+          width={clip.width}
+          height={clip.height}
+          fps={clip.fps}
+          backHotkey={backHotkey}
+          onBack={onBack}
+        />
       )}
 
       {/* Main 2-Column Workspace: Preview + Timeline (Left) | Collapsible Config Sidebar (Right) */}
@@ -1119,808 +1170,155 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
           </div>
 
           {/* Compact Timeline & Transport Dock */}
-          <div className="flex shrink-0 flex-col border-t border-zinc-800 bg-zinc-900/95">
-        {/* Playback & Cut Toolbar (framed with bottom border to mark the top boundary of the playback ruler) */}
-        <div className={cx("grid grid-cols-3 items-center gap-3", ui.card.toolbar)}>
-          <div
-            className="flex items-center gap-2"
-            title="Editor Preview Volume"
-          >
-            <button
-              onClick={() => setPreviewMuted((m) => !m)}
-              className={cx(
-                "flex h-7 w-7 shrink-0 items-center justify-center rounded-control transition",
-                previewMuted || previewVolume === 0
-                  ? "bg-red-950/70 text-red-400 hover:bg-red-900/60"
-                  : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
-              )}
-              title={previewMuted ? "Unmute" : "Mute"}
-            >
-              {previewMuted || previewVolume === 0 ? (
-                <VolumeX className="h-3.5 w-3.5" />
-              ) : (
-                <Volume2 className="h-3.5 w-3.5" />
-              )}
-            </button>
-            <input
-              type="range"
-              min={0}
-              max={5}
-              step={0.05}
-              value={previewMuted ? 0 : previewVolume}
-              onChange={(e) => {
-                const next = Number(e.target.value);
-                setPreviewVolume(next);
-                if (next > 0 && previewMuted) setPreviewMuted(false);
-              }}
-              className={cx("w-28", ui.input.range)}
-              aria-label="Editor preview volume"
-            />
-            <span className="w-10 font-mono text-[10px] text-zinc-400">
-              {previewMuted ? "0%" : `${Math.round(previewVolume * 100)}%`}
-            </span>
-          </div>
-          <div className="flex items-center justify-center gap-2.5">
-            <button
-              onClick={togglePlay}
-              className={cx(ui.button.primary, "flex h-8 w-8 items-center justify-center")}
-              title="Space"
-            >
-              {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-            </button>
-            <span className="font-mono text-xs text-zinc-200">
-              {formatTime(currentTime)} <span className="text-zinc-500">/ {formatTime(totalDur)}</span>
-            </span>
-          </div>
-
-          <div className="flex items-center justify-end gap-1.5">
-            <button
-              onClick={() => {
-                setCroppingZoomIndex(null);
-                setOverlayMode((m) => (m === "zoom" ? "none" : "zoom"));
-              }}
-              className={cx(
-                overlayMode === "zoom" ? ui.button.primary : ui.button.secondary,
-                "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
-              )}
-              title="Zoom Area"
-            >
-              <ZoomIn className="h-3.5 w-3.5" />
-              Zoom{zoomOverlays.length > 0 ? ` (${zoomOverlays.length})` : ""}
-            </button>
-            {zoomOverlays.length > 0 && (
-              <button
-                onClick={() => {
-                  setCroppingZoomIndex(null);
-                  setZoomOverlays([]);
-                }}
-                className={cx(ui.button.secondary, "px-2 py-1.5 text-xs text-zinc-400 hover:text-zinc-100")}
-                title="Clear Zoom Areas"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-            <button
-              onClick={() => {
-                setCroppingZoomIndex(null);
-                setOverlayMode((m) => (m === "cutout" ? "none" : "cutout"));
-              }}
-              className={cx(
-                overlayMode === "cutout" ? ui.button.primary : ui.button.secondary,
-                "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
-              )}
-              title="Cutout Area"
-            >
-              <Crop className="h-3.5 w-3.5" />
-              Cutout{cutouts.length > 0 ? ` (${cutouts.length})` : ""}
-            </button>
-            {cutouts.length > 0 && (
-              <button
-                onClick={() => setCutouts([])}
-                className={cx(ui.button.secondary, "px-2 py-1.5 text-xs text-zinc-400 hover:text-zinc-100")}
-                title="Clear Cutouts"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-            <button
-              onClick={() => dispatch({ type: "SPLIT_AT", time: currentTime })}
-              className={cx(ui.button.secondary, "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium")}
-              title="W"
-            >
-              <Scissors className="h-3.5 w-3.5 text-zinc-300" />
-              Split
-            </button>
-            {hasBlanks && (
-              <button
-                onClick={() => {
-                  allowBlankTargetRef.current = false;
-                  dispatch({ type: "DELETE_ALL_BLANKS" });
-                }}
-                className={cx(ui.button.secondary, "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium")}
-                title="S"
-              >
-                <Eraser className="h-3.5 w-3.5 text-zinc-300" />
-                Clear Blanks
-              </button>
-            )}
-            <button
-              onClick={() => dispatch({ type: "UNDO" })}
-              disabled={state.history.length === 0}
-              className={cx(ui.button.secondary, "flex items-center gap-1 px-2.5 py-1.5 text-xs")}
-              title="Ctrl+Z"
-            >
-              <Undo2 className="h-3.5 w-3.5" />
-              Undo
-            </button>
-          </div>
-        </div>
-
-        {/* Interactive Per-Clip Filmstrip Timeline */}
-        <div
-          className="space-y-1 px-4 pt-2 pb-3"
-          onMouseDown={() => {
-            // Clicking outside any clip deselects the active clip frame
-            autoSelectActiveRef.current = false;
-            allowBlankTargetRef.current = false;
-            dispatch({ type: "SELECT_CLIP", index: null });
-          }}
-        >
-          <div className="px-4 pt-1 pb-1.5">
-            {/* Enlarged Clickable & Draggable Playback Ruler Zone separated by a clean divider line */}
-            <div
-              onMouseDown={(e) => {
-                if (e.button !== 0) return;
-                e.preventDefault();
-                e.stopPropagation();
-                const wasPlaying = playing;
-                if (wasPlaying) {
-                  pause();
-                }
-                const el = timelineRef.current ?? e.currentTarget;
-                const rect = el.getBoundingClientRect();
-                const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-                const sourceT = visualToSourceTime(ratio * totalVisualDur, ripple);
-                seekTo(sourceT);
-                setDragState({ kind: "playhead", wasPlaying });
-              }}
-              title="Scrub"
-              className="relative mb-2.5 h-10 w-full cursor-ew-resize select-none border-b border-zinc-700/80 pb-1"
-            >
-              {rulerTicks.map((tk, idx) => (
-                <div
-                  key={idx}
-                  style={{ left: `${tk.posPct}%` }}
-                  className="pointer-events-none absolute bottom-1 flex flex-col items-start"
-                >
-                  {tk.label && (
-                    <span className="-translate-x-1/2 font-mono text-[11px] leading-none text-zinc-400">
-                      {tk.label}
-                    </span>
-                  )}
-                  <div
-                    className={`mt-1.5 w-px ${
-                      tk.major ? "h-2.5 bg-zinc-400" : "h-1.5 bg-zinc-600"
-                    }`}
-                  />
-                </div>
-              ))}
-              {/* Draggable Playhead cap on ruler */}
-              <div
-                style={{ left: `${(visualPlayhead / totalVisualDur) * 100}%` }}
-                className="absolute bottom-0.5 z-30 h-3.5 w-3.5 -translate-x-1/2 cursor-grab rounded-t-[2px] rounded-b-full bg-white shadow active:cursor-grabbing"
-              />
-            </div>
-
-            <div
-              ref={timelineRef}
-              className="relative h-12 w-full select-none"
-            >
-              {/* Independent Clip & Blank Instances — clicking selects THAT clip or blank */}
-              {ripple.keptSegments.map((seg, i) => {
-                const widthPct = ((seg.visualEnd - seg.visualStart) / totalVisualDur) * 100;
-                const segDur = Math.max(0.01, seg.range.end - seg.range.start);
-                const isSelected = state.selectedIndex === i;
-                const isBlank = seg.kind === "blank";
-                const canDelete = isBlank || clipCount > 1;
-                const deleteSegment = () => {
-                  if (!canDelete) return;
-                  autoSelectActiveRef.current = true;
-                  if (!isBlank) {
-                    allowBlankTargetRef.current = false;
-                  }
-                  dispatch({ type: "DELETE_CLIP", index: i });
-                };
-                const startTrim = (kind: "trim-start" | "trim-end", e: React.MouseEvent) => {
-                  e.stopPropagation();
-                  pause();
-                  const el = timelineRef.current;
-                  const pxPerSec = el ? el.getBoundingClientRect().width / totalVisualDur : 10;
-                  const initialValue = kind === "trim-start" ? seg.range.start : seg.range.end;
-                  const { min: minBound, max: maxBound } = getTrimBounds(
-                    state.clips,
-                    totalDur,
-                    i,
-                    kind === "trim-start" ? "start" : "end"
-                  );
-                  setTrimPreview({ clipIndex: i, kind, value: initialValue });
-                  setDragState({
-                    kind,
-                    clipIndex: i,
-                    startX: e.clientX,
-                    initialValue,
-                    minBound,
-                    maxBound,
-                    pxPerSec,
-                  });
-                };
-
-                const isTrimmingThis = trimPreview !== null && trimPreview.clipIndex === i;
-                const effRangeStart =
-                  isTrimmingThis && trimPreview.kind === "trim-start"
-                    ? Math.min(seg.range.start, trimPreview.value)
-                    : seg.range.start;
-                const effRangeEnd =
-                  isTrimmingThis && trimPreview.kind === "trim-end"
-                    ? Math.max(seg.range.end, trimPreview.value)
-                    : seg.range.end;
-                const effSegDur = Math.max(0.01, effRangeEnd - effRangeStart);
-                const rawLeftPct = ((seg.visualStart - (seg.range.start - effRangeStart)) / totalVisualDur) * 100;
-                const effLeftPct = Math.max(0, Math.min(100, rawLeftPct));
-                const rawRightPct = rawLeftPct + (effSegDur / totalVisualDur) * 100;
-                const effWidthPct = Math.max(0, Math.min(100, rawRightPct) - effLeftPct);
-                const leftInsetPct =
-                  isTrimmingThis && trimPreview.kind === "trim-start"
-                    ? Math.max(0, Math.min(100, ((trimPreview.value - effRangeStart) / effSegDur) * 100))
-                    : 0;
-                const rightInsetPct =
-                  isTrimmingThis && trimPreview.kind === "trim-end"
-                    ? Math.max(0, Math.min(100, ((effRangeEnd - trimPreview.value) / effSegDur) * 100))
-                    : 0;
-                const previewDur = isTrimmingThis
-                  ? trimPreview.kind === "trim-start"
-                    ? Math.max(0.1, seg.range.end - trimPreview.value)
-                    : Math.max(0.1, trimPreview.value - seg.range.start)
-                  : segDur;
-                const previewDelta = previewDur - segDur;
-                const segWidthPx = Math.max(16, (effWidthPct / 100) * timelineWidthPx);
-                const tileCount = Math.max(1, Math.ceil(segWidthPx / 85));
-
-                return (
-                  <div
-                    key={`${seg.kind}-${seg.range.start.toFixed(3)}-${seg.range.end.toFixed(3)}-${i}`}
-                    onMouseDown={(e) => {
-                      e.stopPropagation();
-                      autoSelectActiveRef.current = true;
-                      allowBlankTargetRef.current = isBlank;
-                      dispatch({ type: "SELECT_CLIP", index: i });
-                    }}
-                    onDoubleClick={(e) => {
-                      e.stopPropagation();
-                      if (isSelected) deleteSegment();
-                    }}
-                    style={{
-                      left: `calc(${effLeftPct}% + ${i > 0 ? 1 : 0}px)`,
-                      width: `calc(${effWidthPct}% - ${ripple.keptSegments.length > 1 ? 2 : 0}px)`,
-                    }}
-                    className={`group absolute inset-y-0 cursor-pointer ${isSelected ? "z-20" : "z-10"}`}
-                  >
-                    {/* Content clipped cleanly inside this clip or blank instance */}
-                    <div
-                      className={`relative h-full w-full overflow-hidden rounded-[2px] ${
-                        isBlank
-                          ? isSelected
-                            ? "border border-dashed border-zinc-200 bg-zinc-950/90"
-                            : "border border-dashed border-zinc-700 bg-zinc-950/80 hover:border-zinc-500"
-                          : isSelected
-                            ? "bg-zinc-900"
-                            : "border border-zinc-700/80 bg-zinc-900 hover:border-zinc-500"
-                      }`}
-                    >
-                      {isBlank ? (
-                        <div className="flex h-full w-full items-center justify-center bg-[repeating-linear-gradient(-45deg,rgba(63,63,70,0.22),rgba(63,63,70,0.22)_6px,transparent_6px,transparent_12px)]">
-                          {widthPct > 8 && !isSelected && (
-                            <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                              Blank
-                            </span>
-                          )}
-                        </div>
-                      ) : filmstripPath ? (
-                        <div
-                          className={`pointer-events-none flex h-full w-full overflow-hidden transition ${
-                            isSelected
-                              ? "brightness-100"
-                              : "brightness-75 group-hover:brightness-95"
-                          }`}
-                        >
-                          {Array.from({ length: tileCount }).map((_, ti) => {
-                            const sampleT =
-                              effRangeStart + ((ti + 0.5) / tileCount) * effSegDur;
-                            const frameIdx = Math.max(
-                              0,
-                              Math.min(19, Math.floor((sampleT / totalDur) * 20))
-                            );
-                            return (
-                              <div
-                                key={ti}
-                                className="h-full shrink-0 bg-no-repeat"
-                                style={{
-                                  width: `${100 / tileCount}%`,
-                                  backgroundImage: `url("${mediaUrl(filmstripPath)}")`,
-                                  backgroundSize: "2000% 100%",
-                                  backgroundPosition: `${(frameIdx / 19) * 100}% 0%`,
-                                }}
-                              />
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <div className="h-full w-full bg-zinc-800/60" />
-                      )}
-
-                      {leftInsetPct > 0 && (
-                        <div
-                          style={{ width: `${leftInsetPct}%` }}
-                          className="pointer-events-none absolute inset-y-0 left-0 z-10 bg-black/75"
-                        />
-                      )}
-                      {rightInsetPct > 0 && (
-                        <div
-                          style={{ width: `${rightInsetPct}%` }}
-                          className="pointer-events-none absolute inset-y-0 right-0 z-10 bg-black/75"
-                        />
-                      )}
-
-                      {isSelected && canDelete && widthPct > 5 && !isTrimmingThis && (
-                        <button
-                          onMouseDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            deleteSegment();
-                          }}
-                          title={isBlank ? "Delete Blank (D)" : "Delete (D)"}
-                          className="absolute inset-0 m-auto flex h-6 w-6 items-center justify-center rounded-[2px] bg-black/80 text-zinc-200 opacity-90 shadow transition hover:bg-red-700 hover:text-white"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-
-                    {/* Per-Clip/Blank Light-Gray-to-White Selection Frame + Independent Left/Right Trim Handles */}
-                    {isSelected && (
-                      <>
-                        <div
-                          style={{ left: `${leftInsetPct}%`, right: `${rightInsetPct}%` }}
-                          className="pointer-events-none absolute -inset-y-[3px] z-20 border-y-[3px] border-zinc-200"
-                        />
-                        <div
-                          onMouseDown={(e) => startTrim("trim-start", e)}
-                          style={{ left: `${leftInsetPct}%` }}
-                          className="absolute -inset-y-[3px] z-30 flex w-3.5 -translate-x-full cursor-ew-resize items-center justify-center rounded-l-[3px] bg-zinc-200 shadow-lg hover:bg-white"
-                          title="Trim Start"
-                        >
-                          <div className="h-5 w-1 rounded-[1px] bg-zinc-900/75" />
-                        </div>
-                        <div
-                          onMouseDown={(e) => startTrim("trim-end", e)}
-                          style={{ right: `${rightInsetPct}%` }}
-                          className="absolute -inset-y-[3px] z-30 flex w-3.5 translate-x-full cursor-ew-resize items-center justify-center rounded-r-[3px] bg-zinc-200 shadow-lg hover:bg-white"
-                          title="Trim End"
-                        >
-                          <div className="h-5 w-1 rounded-[1px] bg-zinc-900/75" />
-                        </div>
-                        {isTrimmingThis && (
-                          <div
-                            style={
-                              trimPreview.kind === "trim-start"
-                                ? { left: `${leftInsetPct}%` }
-                                : { right: `${rightInsetPct}%` }
-                            }
-                            className={`pointer-events-none absolute -top-7 z-50 whitespace-nowrap rounded-[2px] bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-950 shadow ${
-                              trimPreview.kind === "trim-start"
-                                ? "-translate-x-1/2"
-                                : "translate-x-1/2"
-                            }`}
-                          >
-                            {formatTime(previewDur)} (
-                            {previewDelta >= 0 ? "+" : ""}
-                            {previewDelta.toFixed(1)}s)
-                          </div>
-                        )}
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-
-              {/* Playhead line connecting continuously from the ruler cap across the divider & clips */}
-              <div
-                style={{ left: `${(visualPlayhead / totalVisualDur) * 100}%` }}
-                className="pointer-events-none absolute -top-3 -bottom-[3px] z-40 w-0.5 -translate-x-1/2 bg-white shadow"
-              />
-            </div>
-          </div>
-        </div>
-          </div>
+          <EditorTimelineDock
+            timelineRef={timelineRef}
+            previewVolume={previewVolume}
+            previewMuted={previewMuted}
+            onTogglePreviewMute={() => setPreviewMuted((m) => !m)}
+            onChangePreviewVolume={(next) => {
+              setPreviewVolume(next);
+              if (next > 0 && previewMuted) setPreviewMuted(false);
+            }}
+            playing={playing}
+            onTogglePlay={togglePlay}
+            currentTime={currentTime}
+            totalDur={totalDur}
+            overlayMode={overlayMode}
+            zoomOverlayCount={zoomOverlays.length}
+            cutoutCount={cutouts.length}
+            hasBlanks={hasBlanks}
+            canUndo={state.history.length > 0}
+            onToggleZoomMode={() => {
+              setCroppingZoomIndex(null);
+              setOverlayMode((m) => (m === "zoom" ? "none" : "zoom"));
+            }}
+            onClearZoomOverlays={() => {
+              setCroppingZoomIndex(null);
+              setZoomOverlays([]);
+            }}
+            onToggleCutoutMode={() => {
+              setCroppingZoomIndex(null);
+              setOverlayMode((m) => (m === "cutout" ? "none" : "cutout"));
+            }}
+            onClearCutouts={() => setCutouts([])}
+            onSplitAtPlayhead={() => dispatch({ type: "SPLIT_AT", time: currentTime })}
+            onDeleteAllBlanks={() => {
+              allowBlankTargetRef.current = false;
+              dispatch({ type: "DELETE_ALL_BLANKS" });
+            }}
+            onUndo={() => dispatch({ type: "UNDO" })}
+            onDeselectOutside={() => {
+              // Clicking outside any clip deselects the active clip frame
+              autoSelectActiveRef.current = false;
+              allowBlankTargetRef.current = false;
+              dispatch({ type: "SELECT_CLIP", index: null });
+            }}
+            onStartRulerScrub={(e) => {
+              if (e.button !== 0) return;
+              e.preventDefault();
+              e.stopPropagation();
+              const wasPlaying = playing;
+              if (wasPlaying) {
+                pause();
+              }
+              const el = timelineRef.current ?? e.currentTarget;
+              const rect = el.getBoundingClientRect();
+              const ratio = Math.max(
+                0,
+                Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))
+              );
+              const sourceT = visualToSourceTime(ratio * totalVisualDur, ripple);
+              seekTo(sourceT);
+              setDragState({ kind: "playhead", wasPlaying });
+            }}
+            rulerTicks={rulerTicks}
+            visualPlayhead={visualPlayhead}
+            totalVisualDur={totalVisualDur}
+            ripple={ripple}
+            selectedIndex={state.selectedIndex}
+            clipCount={clipCount}
+            filmstripPath={filmstripPath}
+            timelineWidthPx={timelineWidthPx}
+            trimPreview={trimPreview}
+            onSelectSegment={(i, isBlank) => {
+              autoSelectActiveRef.current = true;
+              allowBlankTargetRef.current = isBlank;
+              dispatch({ type: "SELECT_CLIP", index: i });
+            }}
+            onDeleteSegment={(i, isBlank) => {
+              autoSelectActiveRef.current = true;
+              if (!isBlank) {
+                allowBlankTargetRef.current = false;
+              }
+              dispatch({ type: "DELETE_CLIP", index: i });
+            }}
+            onStartTrim={(kind, clipIndex, initialValue, e) => {
+              e.stopPropagation();
+              pause();
+              const el = timelineRef.current;
+              const pxPerSec = el ? el.getBoundingClientRect().width / totalVisualDur : 10;
+              const { min: minBound, max: maxBound } = getTrimBounds(
+                state.clips,
+                totalDur,
+                clipIndex,
+                kind === "trim-start" ? "start" : "end"
+              );
+              setTrimPreview({ clipIndex, kind, value: initialValue });
+              setDragState({
+                kind,
+                clipIndex,
+                startX: e.clientX,
+                initialValue,
+                minBound,
+                maxBound,
+                pxPerSec,
+              });
+            }}
+          />
         </div>
 
         {/* Right: Collapsible & Resizable Config Sidebar (hidden in zoomed preview mode) */}
-        {!zoomedPreview && (configCollapsed ? (
-          <div className="flex shrink-0 flex-col items-center border-l border-zinc-800 bg-zinc-900/90 py-2.5 px-1.5">
-            <button
-              onClick={() => setConfigCollapsed(false)}
-              className="flex flex-col items-center gap-2 rounded-control p-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-white"
-              title="Expand Config panel"
-            >
-              <PanelRightOpen className="h-4 w-4" />
-              <span className="text-[10px] font-semibold uppercase tracking-wider [writing-mode:vertical-rl]">
-                Config
-              </span>
-            </button>
-          </div>
-        ) : (
-          <>
-            {/* Draggable Sidebar Resize Handle */}
-            <div
-              onMouseDown={(e) => {
-                e.preventDefault();
-                setResizingTools(true);
-              }}
-              onDoubleClick={() => {
-                setToolsWidth(DEFAULT_TOOLS_WIDTH);
-                writeStoredValue(TOOLS_WIDTH_KEY, DEFAULT_TOOLS_WIDTH);
-              }}
-              title="Drag left/right to resize Config panel (double-click to reset)"
-              className={cx(
-                "w-1.5 shrink-0 cursor-col-resize border-l border-zinc-800 transition-colors",
-                resizingTools ? "bg-accent-bright" : "bg-transparent hover:bg-accent-bright-hover"
-              )}
-            />
-
-            <aside
-              style={{ width: `${toolsWidth}px` }}
-              className="flex shrink-0 flex-col bg-zinc-900/90"
-            >
-              <div className="flex items-center justify-between border-b border-zinc-800 px-3.5 py-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <button
-                    onClick={() => setConfigCollapsed(true)}
-                    className="rounded-chip p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-                    title="Collapse Config panel"
-                  >
-                    <PanelRightClose className="h-3.5 w-3.5" />
-                  </button>
-                  <span className="text-xs font-semibold uppercase tracking-wider text-zinc-200">
-                    Config
-                  </span>
-                </div>
-                {plan && (
-                  <span className="truncate text-[11px] font-medium text-zinc-400">
-                    {plan.streamCopy && cutouts.length === 0 && zoomOverlays.length === 0
-                      ? "Lossless Copy"
-                      : `${plan.outputHeight}p${Math.round(plan.outputFps)}${
-                          plan.videoKbps ? ` • ${(plan.videoKbps / 1000).toFixed(1)} Mbps` : ""
-                        }`}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
-                {/* Audios */}
-                <SectionCard variant="sidebar" className="space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-zinc-200">Audios</span>
-                    <div className="flex items-center gap-1.5">
-                      {(soloIndices.length > 0 || audioTracks.some((t) => t.muted)) && (
-                        <button
-                          onClick={() => {
-                            setSoloIndices([]);
-                            setAudioTracks((prev) => prev.map((t) => ({ ...t, muted: false })));
-                          }}
-                          className="rounded-chip bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-700 hover:text-white"
-                          title="Unmute All"
-                        >
-                          All On
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="space-y-3">
-                    {audioTracks.length === 0 ? (
-                      <p className="text-[11px] text-zinc-500">No audio captured in this clip.</p>
-                    ) : (
-                      audioTracks.map((track, idx) => {
-                      const isSoloed = soloIndices.includes(idx);
-                      const toggleOnly = () => {
-                        const nextSolo = isSoloed
-                          ? soloIndices.filter((i) => i !== idx)
-                          : [...soloIndices, idx];
-                        setSoloIndices(nextSolo);
-                        if (nextSolo.length === 0) {
-                          setAudioTracks((prev) => prev.map((t) => ({ ...t, muted: false })));
-                        } else {
-                          setAudioTracks((prev) =>
-                            prev.map((t, i) => ({ ...t, muted: !nextSolo.includes(i) }))
-                          );
-                        }
-                      };
-                      return (
-                        <div key={track.trackIndex} className="space-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <button
-                                onClick={() => {
-                                  setSoloIndices([]);
-                                  setAudioTracks((prev) =>
-                                    prev.map((t, i) => (i === idx ? { ...t, muted: !t.muted } : t))
-                                  );
-                                }}
-                                className={cx(
-                                  "rounded-chip p-1 transition",
-                                  track.muted
-                                    ? "bg-red-950/80 text-red-400 hover:bg-red-900/70"
-                                    : "bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
-                                )}
-                                title={track.muted ? "Unmute track" : "Mute track"}
-                              >
-                                {track.muted ? (
-                                  <VolumeX className="h-3.5 w-3.5" />
-                                ) : (
-                                  <Volume2 className="h-3.5 w-3.5" />
-                                )}
-                              </button>
-                              {audioTracks.length > 1 && (
-                                <button
-                                  onClick={toggleOnly}
-                                  className={cx(
-                                    "shrink-0 rounded-chip px-1.5 py-0.5 text-[10px] font-semibold transition",
-                                    isSoloed
-                                      ? "bg-zinc-200 text-zinc-950"
-                                      : "bg-zinc-800/80 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
-                                  )}
-                                  title={
-                                    isSoloed
-                                      ? "Remove from keep-only selection"
-                                      : "Keep only this track (click additional tracks to keep multiple)"
-                                  }
-                                >
-                                  Only
-                                </button>
-                              )}
-                              <span className="truncate text-xs text-zinc-200">{track.label}</span>
-                            </div>
-                            <span className="font-mono text-[11px] text-zinc-400">
-                              {track.muted ? "MUTE" : `${Math.round(track.volume * 100)}%`}
-                            </span>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={2}
-                            step={0.05}
-                            disabled={track.muted}
-                            value={track.volume}
-                            onChange={(e) => {
-                              const vol = parseFloat(e.target.value);
-                              setAudioTracks((prev) =>
-                                prev.map((t, i) => (i === idx ? { ...t, volume: vol } : t))
-                              );
-                            }}
-                            className={cx("h-1.5 w-full disabled:opacity-40", ui.input.range)}
-                          />
-                        </div>
-                      );
-                      })
-                    )}
-                  </div>
-                </SectionCard>
-
-                {/* Output Size Selection (0 = Original, 20 MB preset, or any custom MB value) */}
-                <SectionCard variant="sidebar" className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-zinc-200">Output Size</span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <button
-                      onClick={() => {
-                        setSizeMbValue(0);
-                        setSizeMbInput("0");
-                      }}
-                      className={cx(
-                        "py-1.5 text-[11px] font-medium",
-                        sizeMbValue === 0 ? ui.button.primary : ui.button.subtle
-                      )}
-                    >
-                      Original
-                    </button>
-                    <button
-                      onClick={() => {
-                        setSizeMbValue(20);
-                        setSizeMbInput("20");
-                      }}
-                      className={cx(
-                        "py-1.5 text-[11px] font-medium",
-                        sizeMbValue === 20 ? ui.button.primary : ui.button.subtle
-                      )}
-                    >
-                      20 MB
-                    </button>
-                  </div>
-
-                  <div
-                    className={cx(
-                      "mx-auto flex w-36 items-center justify-between gap-1.5 rounded-control border px-2.5 py-1 transition",
-                      sizeMbValue > 0 && sizeMbValue !== 20
-                        ? "border-accent-border bg-zinc-900"
-                        : "border-zinc-800 bg-zinc-900/60"
-                    )}
-                  >
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      value={sizeMbInput}
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        setSizeMbInput(raw);
-                        if (raw.trim() === "") {
-                          setSizeMbValue(0);
-                          return;
-                        }
-                        const parsed = evaluateMathExpression(raw);
-                        if (parsed !== null) {
-                          if (parsed <= 0) {
-                            setSizeMbValue(0);
-                          } else if (parsed >= 1 && parsed <= 500) {
-                            setSizeMbValue(Math.round(parsed * 10) / 10);
-                          }
-                        }
-                      }}
-                      onBlur={() => commitSizeMbExpression(sizeMbInput)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          commitSizeMbExpression(sizeMbInput);
-                          e.currentTarget.blur();
-                        }
-                      }}
-                      onWheel={(e) => {
-                        e.preventDefault();
-                        const delta = e.deltaY < 0 ? 1 : -1;
-                        const next = Math.max(0, Math.min(500, Math.round(sizeMbValue + delta)));
-                        setSizeMbValue(next);
-                        setSizeMbInput(String(next));
-                      }}
-                      placeholder="0"
-                      title="Target MB (0 = Original, mousewheel or math)"
-                      className="w-full bg-transparent text-center font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none"
-                    />
-                    <span className="text-[11px] text-zinc-400">MB</span>
-                  </div>
-                </SectionCard>
-
-                {/* Export Options */}
-                <SectionCard variant="sidebar" className="space-y-2">
-                  <span className="text-xs font-semibold text-zinc-200">Export Options</span>
-                  <div className="flex flex-col gap-2 text-[11px] text-zinc-400">
-                    <label
-                      className={cx(
-                        "flex cursor-pointer items-center gap-2 transition",
-                        targetMb === null ? "opacity-50" : "opacity-100"
-                      )}
-                      title="Automatically lowers FPS or resolution when compressing long clips into small MB targets"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={allowAutoDownscale}
-                        onChange={(e) => setAllowAutoDownscale(e.target.checked)}
-                        className={ui.input.checkbox}
-                      />
-                      Auto-scale resolution for crisp quality
-                    </label>
-                    <label
-                      className="flex cursor-pointer items-center gap-2"
-                      title="Encodes on CPU (x264) instead of hardware GPU encoder — slower, slightly cleaner at very low bitrates"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={useCpuTwoPass}
-                        onChange={(e) => setUseCpuTwoPass(e.target.checked)}
-                        className={ui.input.checkbox}
-                      />
-                      CPU x264 (slower)
-                    </label>
-                  </div>
-                </SectionCard>
-              </div>
-
-              {/* Pinned Export Footer */}
-              <div className="space-y-2 border-t border-zinc-800 bg-zinc-950/85 p-3.5">
-                {exporting && (
-                  <div className="h-1.5 w-full overflow-hidden rounded-chip bg-zinc-800">
-                    <div
-                      className="h-full bg-accent-bright transition-all"
-                      style={{ width: `${Math.max(5, Math.round(exportProgress * 100))}%` }}
-                    />
-                  </div>
-                )}
-
-                {exportError && (
-                  <p
-                    className={`text-[11px] ${
-                      exportError.includes("cancelled") ? "text-zinc-400" : "text-red-400"
-                    }`}
-                  >
-                    {exportError}
-                  </p>
-                )}
-
-                {lastExport && (
-                  <div className="flex items-start gap-1.5 text-[11px] text-emerald-400">
-                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      {copiedFlash
-                        ? "Copied to clipboard"
-                        : `Exported ${formatDecimalMb(lastExport.bytesWritten)} (${formatReadableDuration(lastExport.exportElapsedSecs ?? lastExport.keptDurationSecs)})`}
-                    </span>
-                  </div>
-                )}
-
-                {exporting ? (
-                  <div className="space-y-2">
-                    <button
-                      disabled
-                      className="flex w-full items-center justify-center gap-1.5 rounded-control bg-accent/70 py-2 text-xs font-semibold text-zinc-200"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                      Exporting {Math.round(exportProgress * 100)}%...
-                    </button>
-                    <button
-                      onClick={() => api.cancelExport()}
-                      className={cx(
-                        ui.button.danger,
-                        "flex w-full items-center justify-center gap-1.5 py-1.5 text-xs font-semibold"
-                      )}
-                    >
-                      <X className="h-3.5 w-3.5" />
-                      Cancel Export
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <button
-                      onClick={handlePrimaryExportOrCopy}
-                      disabled={isPending}
-                      className={cx(
-                        "flex w-full items-center justify-center gap-1.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60",
-                        exportIsUpToDate ? ui.button.success : ui.button.primary
-                      )}
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                      {isPending
-                        ? pendingError
-                          ? "Save Failed"
-                          : "Saving clip..."
-                        : exportIsUpToDate
-                          ? "Copy Export"
-                          : "Export & Copy"}
-                    </button>
-                    <button
-                      onClick={() => api.revealClipInExplorer(lastExport?.outputPath ?? clip.path)}
-                      disabled={isPending}
-                      className={cx(
-                        ui.button.secondary,
-                        "flex w-full items-center justify-center gap-1.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
-                      )}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      Folder Location
-                    </button>
-                  </>
-                )}
-              </div>
-            </aside>
-          </>
-        ))}
+        {!zoomedPreview && (
+          <EditorConfigSidebar
+            toolsWidth={toolsWidth}
+            configCollapsed={configCollapsed}
+            resizingTools={resizingTools}
+            onCollapse={handleCollapseConfig}
+            onExpand={handleExpandConfig}
+            onStartResizeTools={handleStartResizeTools}
+            onResetToolsWidth={handleResetToolsWidth}
+            plan={plan}
+            cutoutCount={cutouts.length}
+            zoomOverlayCount={zoomOverlays.length}
+            audioTracks={audioTracks}
+            soloIndices={soloIndices}
+            onUnmuteAllAudio={handleUnmuteAllAudio}
+            onToggleAudioMute={handleToggleAudioMute}
+            onToggleAudioOnly={handleToggleAudioOnly}
+            onChangeAudioVolume={handleChangeAudioVolume}
+            sizeMbValue={sizeMbValue}
+            sizeMbInput={sizeMbInput}
+            onSelectSizeMbPreset={handleSelectSizeMbPreset}
+            onChangeSizeMbInput={handleChangeSizeMbInput}
+            onCommitSizeMbExpression={commitSizeMbExpression}
+            onWheelSizeMb={handleWheelSizeMb}
+            allowAutoDownscale={allowAutoDownscale}
+            onChangeAllowAutoDownscale={handleChangeAllowAutoDownscale}
+            useCpuTwoPass={useCpuTwoPass}
+            onChangeUseCpuTwoPass={handleChangeUseCpuTwoPass}
+            exporting={exporting}
+            exportProgress={exportProgress}
+            exportError={exportError}
+            lastExport={lastExport}
+            copiedFlash={copiedFlash}
+            exportIsUpToDate={exportIsUpToDate}
+            isPending={isPending}
+            pendingError={pendingError}
+            onPrimaryExportOrCopy={handlePrimaryExportOrCopy}
+            onCancelExport={handleCancelExport}
+            onRevealClip={handleRevealClip}
+          />
+        )}
       </div>
     </div>
   );

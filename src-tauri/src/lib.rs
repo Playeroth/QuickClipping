@@ -91,6 +91,9 @@ pub fn run() {
     });
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            sys::focus_main_window(app);
+        }))
         .manage(app_state)
         .manage(Arc::clone(&initial_window_state))
         .plugin(tauri_plugin_dialog::init())

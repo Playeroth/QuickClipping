@@ -62,6 +62,44 @@ pub struct CutoutFilterPlan {
     pub crop: Option<(u32, u32, u32, u32)>,
     /// Interior black-fill boxes `(x, y, w, h)` relative to the post-crop frame.
     pub drawboxes: Vec<(u32, u32, u32, u32)>,
+    /// Black-fill strips `(x, y, w, h)` in uncropped source pixels matching cropped-off edges,
+    /// applied before zoom `split` so zoomed insets cannot leak redacted edge pixels.
+    pub edge_redaction_boxes: Vec<(u32, u32, u32, u32)>,
+}
+
+/// Computes up to 4 non-empty black-fill strips in uncropped source pixels covering everything
+/// outside `crop = (cw, ch, cx, cy)`.
+pub fn compute_edge_crop_redaction_boxes(
+    src_w: u32,
+    src_h: u32,
+    crop: (u32, u32, u32, u32),
+) -> Vec<(u32, u32, u32, u32)> {
+    let (cw, ch, cx, cy) = crop;
+    let cx_clamped = cx.min(src_w);
+    let cy_clamped = cy.min(src_h);
+    let right_x = cx_clamped.saturating_add(cw).min(src_w);
+    let bottom_y = cy_clamped.saturating_add(ch).min(src_h);
+    let mut boxes = Vec::new();
+    if cx_clamped > 0 {
+        boxes.push((0, 0, cx_clamped, src_h));
+    }
+    if right_x < src_w {
+        boxes.push((right_x, 0, src_w.saturating_sub(right_x), src_h));
+    }
+    if cy_clamped > 0 {
+        boxes.push((0, 0, src_w, cy_clamped));
+    }
+    if bottom_y < src_h {
+        boxes.push((0, bottom_y, src_w, src_h.saturating_sub(bottom_y)));
+    }
+    boxes
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwoPassMode<'a> {
+    None,
+    Pass1 { log_prefix: &'a Path },
+    Pass2 { log_prefix: &'a Path },
 }
 
 /// Resolves normalized cutout rectangles into an optional full-side auto-crop plus interior black boxes.
@@ -72,6 +110,7 @@ pub fn resolve_cutout_plan(src_w: u32, src_h: u32, cutouts: &[CutoutRect]) -> Cu
         return CutoutFilterPlan {
             crop: None,
             drawboxes: Vec::new(),
+            edge_redaction_boxes: Vec::new(),
         };
     }
 
@@ -152,7 +191,15 @@ pub fn resolve_cutout_plan(src_w: u32, src_h: u32, cutouts: &[CutoutRect]) -> Cu
         }
     }
 
-    CutoutFilterPlan { crop, drawboxes }
+    let edge_redaction_boxes = crop
+        .map(|c| compute_edge_crop_redaction_boxes(src_w, src_h, c))
+        .unwrap_or_default();
+
+    CutoutFilterPlan {
+        crop,
+        drawboxes,
+        edge_redaction_boxes,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -500,6 +547,7 @@ pub fn compute_overshoot_retry_kbps(
 }
 
 /// Builds complete FFmpeg CLI arguments for lossless copy, multi-cut NVENC, or Target-MB export.
+#[allow(clippy::too_many_arguments)]
 pub fn build_ffmpeg_export_args(
     input_path: &Path,
     output_path: &Path,
@@ -511,6 +559,36 @@ pub fn build_ffmpeg_export_args(
     cutout_plan: Option<&CutoutFilterPlan>,
     zoom_overlays: &[ZoomOverlayPx],
 ) -> Vec<String> {
+    build_ffmpeg_export_args_with_pass(
+        input_path,
+        output_path,
+        kept_segments,
+        audio_tracks,
+        plan,
+        use_cpu_encoder,
+        override_video_kbps,
+        cutout_plan,
+        zoom_overlays,
+        TwoPassMode::None,
+    )
+}
+
+/// Like `build_ffmpeg_export_args`, with optional real 2-pass `libx264` control for Target-MB mode.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ffmpeg_export_args_with_pass(
+    input_path: &Path,
+    output_path: &Path,
+    kept_segments: &[TimeRange],
+    audio_tracks: &[AudioTrackMix],
+    plan: &CompressionPlan,
+    use_cpu_encoder: bool,
+    override_video_kbps: Option<u32>,
+    cutout_plan: Option<&CutoutFilterPlan>,
+    zoom_overlays: &[ZoomOverlayPx],
+    pass_mode: TwoPassMode<'_>,
+) -> Vec<String> {
+    let is_pass1 =
+        use_cpu_encoder && override_video_kbps.or(plan.video_kbps).is_some() && matches!(pass_mode, TwoPassMode::Pass1 { .. });
     let mut args = vec![
         "-y".to_string(),
         "-hide_banner".to_string(),
@@ -620,6 +698,11 @@ pub fn build_ffmpeg_export_args(
                     by.saturating_add(oy)
                 ));
             }
+            for &(bx, by, bw, bh) in &cp.edge_redaction_boxes {
+                target_drawbox_vec.push(format!(
+                    "drawbox=x={bx}:y={by}:w={bw}:h={bh}:color=black:t=fill"
+                ));
+            }
         } else {
             for &(bx, by, bw, bh) in &cp.drawboxes {
                 target_drawbox_vec.push(format!("drawbox=x={bx}:y={by}:w={bw}:h={bh}:color=black:t=fill"));
@@ -709,8 +792,9 @@ pub fn build_ffmpeg_export_args(
         }
     }
 
-    // Audio filter graph: trim+asetpts each enabled track per segment, concat per track, then amix(normalize=0)
-    if !enabled_tracks.is_empty() {
+    // Audio filter graph: trim+asetpts each enabled track per segment, concat per track, then amix(normalize=0).
+    // Skip completely on x264 Pass 1 so FFmpeg does not reject an unmapped `[aout]` filter output.
+    if !is_pass1 && !enabled_tracks.is_empty() {
         let first_start = kept_segments.first().map(|s| s.start).unwrap_or(0.0);
         let seek_offset = if !use_per_segment_seek && first_start > 0.25 {
             first_start
@@ -764,7 +848,7 @@ pub fn build_ffmpeg_export_args(
     args.push(filter_parts.join(";"));
     args.extend(["-map".into(), "[vout]".into()]);
 
-    if enabled_tracks.is_empty() {
+    if is_pass1 || enabled_tracks.is_empty() {
         args.push("-an".into());
     } else {
         args.extend([
@@ -795,6 +879,25 @@ pub fn build_ffmpeg_export_args(
                 "-bufsize".into(),
                 format!("{bufsize}k"),
             ]);
+            match pass_mode {
+                TwoPassMode::Pass1 { log_prefix } => {
+                    args.extend([
+                        "-pass".into(),
+                        "1".into(),
+                        "-passlogfile".into(),
+                        log_prefix.to_string_lossy().to_string(),
+                    ]);
+                }
+                TwoPassMode::Pass2 { log_prefix } => {
+                    args.extend([
+                        "-pass".into(),
+                        "2".into(),
+                        "-passlogfile".into(),
+                        log_prefix.to_string_lossy().to_string(),
+                    ]);
+                }
+                TwoPassMode::None => {}
+            }
         } else {
             args.extend([
                 "-crf".into(),
@@ -859,12 +962,19 @@ pub fn build_ffmpeg_export_args(
         "-color_trc".into(),
         "bt709".into(),
     ]);
-    if is_mkv {
+    if is_pass1 {
+        args.extend(["-f".into(), "null".into()]);
+        #[cfg(windows)]
+        args.push("NUL".into());
+        #[cfg(not(windows))]
+        args.push("/dev/null".into());
+    } else if is_mkv {
         args.extend(["-f".into(), "matroska".into()]);
+        args.push(output_path.to_string_lossy().to_string());
     } else {
         args.extend(["-movflags".into(), "+faststart".into()]);
+        args.push(output_path.to_string_lossy().to_string());
     }
-    args.push(output_path.to_string_lossy().to_string());
 
     args
 }
@@ -953,26 +1063,104 @@ where
         }
     };
 
-    let args = build_ffmpeg_export_args(
-        &input_path,
-        &tmp_path,
-        &kept,
-        &req.audio_tracks,
-        &plan,
-        req.use_cpu_two_pass,
-        None,
-        Some(&cutout_plan),
-        &zoom_overlays,
-    );
+    let use_real_two_pass =
+        req.use_cpu_two_pass && plan.video_kbps.is_some() && !plan.stream_copy;
+    // Separate guard that is never disarmed so x264 pass logfiles are always cleaned up on
+    // success, failure, and cancellation.
+    let mut pass_log_guard = crate::sys::TempFileGuard::new();
 
-    run_ffmpeg_with_progress(
-        ffmpeg_exe,
-        &args,
-        plan.kept_duration_secs,
-        &cancel_flag,
-        normal_priority,
-        &mut report_monotonic,
-    )?;
+    if use_real_two_pass {
+        let pass_log_prefix = crate::sys::unique_temp_path_in_dir(
+            &std::env::temp_dir(),
+            "x264pass",
+            "log",
+            1,
+            "log",
+        );
+        let prefix_str = pass_log_prefix.to_string_lossy().to_string();
+        pass_log_guard.track(pass_log_prefix.clone());
+        for suffix in ["-0.log", "-0.log.temp", "-0.log.mbtree", "-0.log.mbtree.temp"] {
+            pass_log_guard.track(PathBuf::from(format!("{prefix_str}{suffix}")));
+        }
+
+        let pass1_args = build_ffmpeg_export_args_with_pass(
+            &input_path,
+            &tmp_path,
+            &kept,
+            &req.audio_tracks,
+            &plan,
+            true,
+            None,
+            Some(&cutout_plan),
+            &zoom_overlays,
+            TwoPassMode::Pass1 {
+                log_prefix: &pass_log_prefix,
+            },
+        );
+        let mut pass1_progress = |p: f32| {
+            report_monotonic(p.clamp(0.0, 1.0) * 0.45);
+        };
+        run_ffmpeg_with_progress(
+            ffmpeg_exe,
+            &pass1_args,
+            plan.kept_duration_secs,
+            &cancel_flag,
+            normal_priority,
+            &mut pass1_progress,
+        )?;
+
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
+
+        let pass2_args = build_ffmpeg_export_args_with_pass(
+            &input_path,
+            &tmp_path,
+            &kept,
+            &req.audio_tracks,
+            &plan,
+            true,
+            None,
+            Some(&cutout_plan),
+            &zoom_overlays,
+            TwoPassMode::Pass2 {
+                log_prefix: &pass_log_prefix,
+            },
+        );
+        let mut pass2_progress = |p: f32| {
+            report_monotonic(0.45 + p.clamp(0.0, 1.0) * 0.45);
+        };
+        run_ffmpeg_with_progress(
+            ffmpeg_exe,
+            &pass2_args,
+            plan.kept_duration_secs,
+            &cancel_flag,
+            normal_priority,
+            &mut pass2_progress,
+        )?;
+    } else {
+        let args = build_ffmpeg_export_args_with_pass(
+            &input_path,
+            &tmp_path,
+            &kept,
+            &req.audio_tracks,
+            &plan,
+            req.use_cpu_two_pass,
+            None,
+            Some(&cutout_plan),
+            &zoom_overlays,
+            TwoPassMode::None,
+        );
+
+        run_ffmpeg_with_progress(
+            ffmpeg_exe,
+            &args,
+            plan.kept_duration_secs,
+            &cancel_flag,
+            normal_priority,
+            &mut report_monotonic,
+        )?;
+    }
 
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(ExportError::Cancelled);
@@ -1041,11 +1229,12 @@ fn run_ffmpeg_with_progress<F>(
 where
     F: FnMut(f32) + Send,
 {
-    let mut child = crate::sys::hidden_command_with_priority(ffmpeg_exe, normal_priority)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    let mut child = crate::sys::spawn_managed(
+        crate::sys::hidden_command_with_priority(ffmpeg_exe, normal_priority)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
 
     // Drain stderr on a small thread so FFmpeg never deadlocks on a full stderr pipe
     let stderr_handle = child.stderr.take().map(|mut stderr| {
@@ -1561,10 +1750,104 @@ mod tests {
         );
         let joined = args.join(" ");
         assert!(joined.contains("[v0][v1]concat=n=2:v=1:a=0[vbase]"));
-        assert!(joined.contains("[vbase]drawbox=x=960:y=432:w=192:h=108:color=black:t=fill[vredacted]"));
-        assert!(joined.contains("[vredacted]split=2[zb0][zs0]"));
-        assert!(joined.contains("[zb0][z0]overlay=x=576:y=216[zb1]"));
-        assert!(joined.contains("[zb1]crop=1536:1080:384:0[vout]"));
+        let interior_pos = joined
+            .find("drawbox=x=960:y=432:w=192:h=108:color=black:t=fill")
+            .unwrap();
+        let edge_pos = joined
+            .find("drawbox=x=0:y=0:w=384:h=1080:color=black:t=fill")
+            .unwrap();
+        let split_pos = joined.find("[vredacted]split=2[zb0][zs0]").unwrap();
+        let overlay_pos = joined.find("[zb0][z0]overlay=x=576:y=216[zb1]").unwrap();
+        let crop_pos = joined.find("[zb1]crop=1536:1080:384:0[vout]").unwrap();
+        assert!(interior_pos < split_pos);
+        assert!(edge_pos < split_pos);
+        assert!(overlay_pos < crop_pos);
+    }
+
+    #[test]
+    fn test_edge_crop_redaction_boxes_all_four_edges() {
+        let boxes = compute_edge_crop_redaction_boxes(1920, 1080, (1520, 880, 100, 50));
+        assert_eq!(
+            boxes,
+            vec![
+                (0, 0, 100, 1080),
+                (1620, 0, 300, 1080),
+                (0, 0, 1920, 50),
+                (0, 930, 1920, 150),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_build_args_two_pass_target_mb_and_crf_passthrough() {
+        let tl = EditTimeline {
+            total_duration: 10.0,
+            trim_start: 0.0,
+            trim_end: 10.0,
+            cuts: Vec::new(),
+        };
+        let segs = resolve_kept_segments(&tl).unwrap();
+        let tracks = sample_tracks();
+        let mb_plan = compute_compression_plan(
+            &segs, &tracks, Some(5.0), false, 1920, 1080, 60.0, &tl,
+        )
+        .unwrap();
+        let prefix = Path::new("C:\\Temp\\x264pass_test");
+
+        let p1 = build_ffmpeg_export_args_with_pass(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &segs,
+            &tracks,
+            &mb_plan,
+            true,
+            None,
+            None,
+            &[],
+            TwoPassMode::Pass1 { log_prefix: prefix },
+        )
+        .join(" ");
+        assert!(p1.contains("-pass 1 -passlogfile"));
+        assert!(p1.contains("-an"));
+        assert!(!p1.contains("[aout]"));
+        assert!(p1.contains("-f null"));
+        assert!(!p1.contains("+faststart"));
+
+        let p2 = build_ffmpeg_export_args_with_pass(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &segs,
+            &tracks,
+            &mb_plan,
+            true,
+            None,
+            None,
+            &[],
+            TwoPassMode::Pass2 { log_prefix: prefix },
+        )
+        .join(" ");
+        assert!(p2.contains("-pass 2 -passlogfile"));
+        assert!(p2.contains("[aout]"));
+        assert!(p2.contains("+faststart"));
+
+        let mut crf_plan = mb_plan.clone();
+        crf_plan.video_kbps = None;
+        crf_plan.stream_copy = false;
+        let crf = build_ffmpeg_export_args_with_pass(
+            Path::new("in.mp4"),
+            Path::new("out.mp4"),
+            &segs,
+            &tracks,
+            &crf_plan,
+            true,
+            None,
+            None,
+            &[],
+            TwoPassMode::None,
+        )
+        .join(" ");
+        assert!(crf.contains("-crf 23"));
+        assert!(!crf.contains("-pass "));
     }
 
     #[test]

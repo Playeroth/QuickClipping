@@ -380,7 +380,7 @@ fn run_remux_pass(
 
     let (status, stderr, write_err) = match input {
         RemuxInput::Bytes(bytes) => {
-            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+            let mut child = crate::sys::spawn_managed(cmd.stdin(Stdio::piped()))?;
             let stdin = child.stdin.take();
             let stderr_pipe = child.stderr.take();
             let (stderr_buf, write_err, status) = std::thread::scope(|s| {
@@ -417,7 +417,7 @@ fn run_remux_pass(
             (status?, stderr_buf, write_err)
         }
         RemuxInput::Fragments(snap) => {
-            let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+            let mut child = crate::sys::spawn_managed(cmd.stdin(Stdio::piped()))?;
             let stdin = child.stdin.take();
             let stderr_pipe = child.stderr.take();
             let (stderr_buf, write_err, status) = std::thread::scope(|s| {
@@ -456,7 +456,7 @@ fn run_remux_pass(
             (status?, stderr_buf, write_err)
         }
         RemuxInput::File(_) => {
-            let mut child = cmd.spawn()?;
+            let mut child = crate::sys::spawn_managed(&mut cmd)?;
             let stderr_pipe = child.stderr.take();
             let (stderr_buf, status) = std::thread::scope(|s| {
                 let stderr_handle = s.spawn(move || {
@@ -942,11 +942,11 @@ fn run_h264_mux_pass(
     }
     cmd.args(["-f", "mp4"]).arg(tmp_mp4);
 
-    Ok(cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()?)
+    Ok(crate::sys::output_managed(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    )?)
 }
 
 /// Muxes a raw H.264 Annex-B file and optional WAV audio tracks into a clean progressive

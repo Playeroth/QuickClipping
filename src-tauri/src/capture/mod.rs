@@ -1037,12 +1037,11 @@ impl CaptureEngine {
             "pipe:1",
         ]);
 
-        let mut child = match cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
+        let mut child = match crate::sys::spawn_managed(
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 stop_flag.store(true, Ordering::Relaxed);
@@ -1179,7 +1178,11 @@ impl CaptureEngine {
 
     pub fn stop(&mut self) {
         if let Some(mut sess) = self.session.take() {
-            sess.stop_flag.store(true, Ordering::Relaxed);
+            sess.stop_flag.store(true, Ordering::SeqCst);
+            self.mic_slot.notify_wake();
+            for slot in &self.app_slots {
+                slot.notify_wake();
+            }
             if let Some(mut child) = sess.child.take() {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1562,6 +1565,73 @@ impl std::io::Write for OverlappedPipeWriter {
 
 /// Creates a server-side Windows Named Pipe (`PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED`)
 /// and waits cancellably for FFmpeg to connect so `stop()` can NEVER deadlock on `ConnectNamedPipe`.
+/// Per-thread Windows high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+/// providing sub-millisecond CFR pacing without raising the global system timer frequency.
+/// Falls back cleanly to `std::thread::sleep` when unavailable.
+pub(crate) struct HighResTimer {
+    #[cfg(windows)]
+    handle: Option<windows::Win32::Foundation::HANDLE>,
+}
+
+impl HighResTimer {
+    pub(crate) fn new() -> Self {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::Threading::{
+                CreateWaitableTimerExW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                SYNCHRONIZATION_SYNCHRONIZE, TIMER_MODIFY_STATE,
+            };
+            let access = TIMER_MODIFY_STATE.0 | SYNCHRONIZATION_SYNCHRONIZE.0;
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    None,
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    access,
+                )
+                .ok()
+            };
+            Self { handle }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    pub(crate) fn sleep_for(&self, dur: Duration) {
+        if dur < Duration::from_nanos(100) {
+            return;
+        }
+        #[cfg(windows)]
+        if let Some(h) = self.handle {
+            use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject, INFINITE};
+            let ticks_100ns = -((dur.as_nanos() / 100).max(1) as i64);
+            let ok = unsafe {
+                SetWaitableTimer(h, &ticks_100ns, 0, None, None, false).is_ok()
+            };
+            if ok {
+                unsafe {
+                    let _ = WaitForSingleObject(h, INFINITE);
+                }
+                return;
+            }
+        }
+        std::thread::sleep(dur);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(h);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn create_and_connect_named_pipe(
     pipe_name: &str,

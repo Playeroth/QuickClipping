@@ -63,6 +63,7 @@ pub fn run_video_nvenc_loop(
     let mut force_idr_next = true;
     let mut dirty_render = true;
     let mut consecutive_init_failures: u32 = 0;
+    let timer = super::HighResTimer::new();
 
     while !stop_flag.load(Ordering::Relaxed) {
         // Initialize or recover D3D11 capturer + zero-copy NVENC session together
@@ -135,7 +136,7 @@ pub fn run_video_nvenc_loop(
         let target_time = start_instant + Duration::from_nanos((frame_index + 1) * frame_period_ns);
         let now = Instant::now();
         if target_time > now {
-            std::thread::sleep(target_time - now);
+            timer.sleep_for(target_time - now);
         }
 
         // Determine how many CFR ticks elapsed (fills missed ticks after Alt-Tab/ACCESS_LOST
@@ -242,6 +243,7 @@ pub fn run_video_pipe_writer(
     let mut capturer = D3d11DuplicationCapturer::new(target_width, target_height).ok();
     let frame_period_ns = 1_000_000_000u64 / (target_fps.max(15) as u64);
     let mut frame_index: u64 = 0;
+    let timer = super::HighResTimer::new();
 
     while !stop_flag.load(Ordering::Relaxed) {
         if capturer.is_none() {
@@ -280,7 +282,7 @@ pub fn run_video_pipe_writer(
         let target_time = start_instant + Duration::from_nanos((frame_index + 1) * frame_period_ns);
         let now = Instant::now();
         if target_time > now {
-            std::thread::sleep(target_time - now);
+            timer.sleep_for(target_time - now);
         }
 
         if pipe.write_all(out_slice).is_err() {
@@ -336,6 +338,52 @@ struct D3d11DuplicationCapturer {
     cursor: CursorState,
 }
 
+/// Picks the primary desktop output using half-open coordinates (`left <= 0 < right`, `top <= 0 < bottom`),
+/// falling back to index `0` when non-empty.
+pub(crate) fn choose_primary_output(coords: &[(i32, i32, i32, i32)]) -> Option<usize> {
+    if coords.is_empty() {
+        return None;
+    }
+    coords
+        .iter()
+        .position(|&(left, top, right, bottom)| left <= 0 && 0 < right && top <= 0 && 0 < bottom)
+        .or(Some(0))
+}
+
+#[cfg(windows)]
+unsafe fn find_primary_adapter_and_output() -> Option<(
+    windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+    windows::Win32::Graphics::Dxgi::IDXGIOutput1,
+)> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1};
+
+    let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+    let mut candidates = Vec::new();
+    let mut coords = Vec::new();
+
+    let mut ai = 0u32;
+    while let Ok(adapter) = factory.EnumAdapters1(ai) {
+        let mut oi = 0u32;
+        while let Ok(output) = adapter.EnumOutputs(oi) {
+            if let Ok(output1) = output.cast::<IDXGIOutput1>() {
+                if let Ok(desc) = output1.GetDesc() {
+                    if desc.AttachedToDesktop.as_bool() {
+                        let r = desc.DesktopCoordinates;
+                        coords.push((r.left, r.top, r.right, r.bottom));
+                        candidates.push((adapter.clone(), output1));
+                    }
+                }
+            }
+            oi += 1;
+        }
+        ai += 1;
+    }
+
+    let idx = choose_primary_output(&coords)?;
+    candidates.into_iter().nth(idx)
+}
+
 #[cfg(windows)]
 impl D3d11DuplicationCapturer {
     fn new(target_width: u32, target_height: u32) -> Result<Self, ()> {
@@ -344,7 +392,7 @@ impl D3d11DuplicationCapturer {
 
     fn new_with_options(target_width: u32, target_height: u32, with_staging: bool) -> Result<Self, ()> {
         use windows::core::Interface;
-        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
         use windows::Win32::Graphics::Direct3D11::*;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
@@ -354,28 +402,57 @@ impl D3d11DuplicationCapturer {
         unsafe {
             let mut device = None;
             let mut context = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .map_err(|_| ())?;
+            let mut chosen_output: Option<IDXGIOutput1> = None;
+
+            if let Some((adapter, output1)) = find_primary_adapter_and_output() {
+                let adapter_base: windows::Win32::Graphics::Dxgi::IDXGIAdapter =
+                    adapter.cast().map_err(|_| ())?;
+                if D3D11CreateDevice(
+                    &adapter_base,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .is_ok()
+                {
+                    chosen_output = Some(output1);
+                }
+            }
+
+            if device.is_none() {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .map_err(|_| ())?;
+            }
 
             let device = device.ok_or(())?;
             let context = context.ok_or(())?;
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
-            let dxgi_device: IDXGIDevice = device.cast().map_err(|_| ())?;
-            let adapter = dxgi_device.GetAdapter().map_err(|_| ())?;
-            let output = adapter.EnumOutputs(0).map_err(|_| ())?;
-            let output1: IDXGIOutput1 = output.cast().map_err(|_| ())?;
+            let output1 = match chosen_output {
+                Some(o) => o,
+                None => {
+                    let dxgi_device: IDXGIDevice = device.cast().map_err(|_| ())?;
+                    let adapter = dxgi_device.GetAdapter().map_err(|_| ())?;
+                    let output = adapter.EnumOutputs(0).map_err(|_| ())?;
+                    output.cast().map_err(|_| ())?
+                }
+            };
             let desc = output1.GetDesc().map_err(|_| ())?;
             let src_w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
             let src_h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
@@ -1367,6 +1444,21 @@ mod tests {
         assert!(
             (234..=236).contains(&y_white),
             "Expected Studio-range white Y~235, got {y_white}"
+        );
+    }
+
+    #[test]
+    fn test_choose_primary_output_half_open_bounds() {
+        assert_eq!(choose_primary_output(&[]), None);
+        // Monitor directly left of primary ends at x == 0 and must NOT match (0, 0).
+        assert_eq!(
+            choose_primary_output(&[(-1920, 0, 0, 1080), (0, 0, 2560, 1440)]),
+            Some(1)
+        );
+        // Fallback to index 0 if no output contains (0, 0).
+        assert_eq!(
+            choose_primary_output(&[(100, 0, 2020, 1080), (2020, 0, 3940, 1080)]),
+            Some(0)
         );
     }
 }

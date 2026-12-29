@@ -1,15 +1,123 @@
 use crate::sys::{hidden_command, is_non_empty_file, strip_verbatim_prefix, CACHE_DIR_NAME};
-use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+const STALE_TMP_GRACE: Duration = Duration::from_secs(5 * 60);
+const STALE_CLIP_CACHE_GRACE: Duration = Duration::from_secs(24 * 60 * 60);
+
 static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+static ARTIFACT_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+
+/// Serializes concurrent cache-generation calls sharing `key` so duplicate FFmpeg processes
+/// never race on the same thumbnail, filmstrip, or audio preview tracks.
+fn with_artifact_flight<R>(key: &str, f: impl FnOnce() -> R) -> R {
+    let map_mutex = ARTIFACT_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let entry_arc = {
+        let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    };
+
+    struct CleanupGuard<'a> {
+        map_mutex: &'a Mutex<HashMap<String, Arc<Mutex<()>>>>,
+        key: &'a str,
+        entry_arc: Arc<Mutex<()>>,
+    }
+    impl Drop for CleanupGuard<'_> {
+        fn drop(&mut self) {
+            let mut map = self.map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if map
+                .get(self.key)
+                .is_some_and(|e| Arc::ptr_eq(e, &self.entry_arc))
+                && Arc::strong_count(&self.entry_arc) == 2
+            {
+                map.remove(self.key);
+            }
+        }
+    }
+
+    let cleanup = CleanupGuard {
+        map_mutex,
+        key,
+        entry_arc,
+    };
+    let _guard = cleanup.entry_arc.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+fn extract_cache_artifact_clip_id(file_name: &str) -> Option<&str> {
+    if file_name.len() < 17 {
+        return None;
+    }
+    let id = &file_name[..16];
+    if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rest = &file_name[16..];
+    if rest == ".probe.json"
+        || rest == "_hd.jpg"
+        || rest.starts_with("_strip_")
+        || rest.starts_with("_track_")
+    {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Removes stale temp files (>5 min) and orphaned clip artifacts (>24 h) from `.quickclipping_cache`.
+/// Preserves active clip IDs, unrecognized files, directories, and future-timestamped files.
+pub fn prune_stale_cache(
+    cache_dir: &Path,
+    active_clip_ids: &HashSet<String>,
+    now: SystemTime,
+) -> usize {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .unwrap_or(Duration::ZERO);
+        let lower = name.to_ascii_lowercase();
+        let is_tmp = lower.starts_with('.') && (lower.contains(".tmp.") || lower.ends_with(".tmp"));
+        let should_delete = if is_tmp {
+            age > STALE_TMP_GRACE
+        } else if let Some(id) = extract_cache_artifact_clip_id(&lower) {
+            !active_clip_ids.contains(id) && age > STALE_CLIP_CACHE_GRACE
+        } else {
+            false
+        };
+        if should_delete && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 fn unique_cache_temp_path(cache_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -126,6 +234,19 @@ pub fn scan_clip_folder_with_pending(
     // Newest first
     entries.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
 
+    let mut active_ids: HashSet<String> = HashSet::new();
+    let mut has_unseeded_pending = false;
+    for maybe_seeded in pending_remux.values() {
+        match maybe_seeded {
+            Some(seeded) => {
+                active_ids.insert(seeded.id.to_ascii_lowercase());
+            }
+            None => {
+                has_unseeded_pending = true;
+            }
+        }
+    }
+
     let mut clips = Vec::with_capacity(entries.len());
     for (path, size_bytes, modified_ms) in entries {
         let norm_key = strip_verbatim_prefix(&path).to_lowercase();
@@ -136,6 +257,7 @@ pub fn scan_clip_folder_with_pending(
             continue;
         }
         let key = clip_cache_key(&path, size_bytes, modified_ms);
+        active_ids.insert(key.to_ascii_lowercase());
         let probe = load_or_probe(&path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
         let thumb_path = ensure_thumbnail(&path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs);
 
@@ -170,6 +292,10 @@ pub fn scan_clip_folder_with_pending(
             thumbnail_path: thumb_path.map(|p| p.to_string_lossy().to_string()),
             audio_tracks,
         });
+    }
+
+    if !has_unseeded_pending {
+        let _ = prune_stale_cache(&cache_dir, &active_ids, SystemTime::now());
     }
 
     Ok(clips)
@@ -222,19 +348,18 @@ fn probe_clip_metadata(
     modified_ms: u64,
     ffprobe_exe: &Path,
 ) -> Result<ProbeCacheEntry, LibraryError> {
-    let output = hidden_command(ffprobe_exe)
-        .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()?;
+    let output = crate::sys::output_managed(
+        hidden_command(ffprobe_exe)
+            .args([
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(path),
+    )?;
 
     if !output.status.success() {
         return Err(LibraryError::ProbeFailed(
@@ -322,44 +447,51 @@ fn ensure_thumbnail(
     if is_non_empty_file(&thumb) {
         return Some(thumb);
     }
-    let tmp_thumb = unique_cache_temp_path(cache_dir, &format!("{key}_hd"), "jpg");
-    let seek = (duration_secs * 0.25).clamp(0.0, 5.0);
-    let ok = hidden_command(ffmpeg_exe)
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            &format!("{seek:.2}"),
-            "-i",
-        ])
-        .arg(clip_path)
-        .args([
-            "-an",
-            "-sn",
-            "-dn",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale='min(1280,iw)':-2:flags=lanczos",
-            "-q:v",
-            "2",
-        ])
-        .arg(&tmp_thumb)
-        .status()
+    let flight_key = crate::sys::normalize_path_key(&thumb);
+    with_artifact_flight(&flight_key, || {
+        if is_non_empty_file(&thumb) {
+            return Some(thumb.clone());
+        }
+        let tmp_thumb = unique_cache_temp_path(cache_dir, &format!("{key}_hd"), "jpg");
+        let seek = (duration_secs * 0.25).clamp(0.0, 5.0);
+        let ok = crate::sys::status_managed(
+            hidden_command(ffmpeg_exe)
+                .args([
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    &format!("{seek:.2}"),
+                    "-i",
+                ])
+                .arg(clip_path)
+                .args([
+                    "-an",
+                    "-sn",
+                    "-dn",
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(1280,iw)':-2:flags=lanczos",
+                    "-q:v",
+                    "2",
+                ])
+                .arg(&tmp_thumb),
+        )
         .map(|s| s.success())
         .unwrap_or(false);
 
-    if ok && is_non_empty_file(&tmp_thumb) {
-        if fs::rename(&tmp_thumb, &thumb).is_err() {
+        if ok && is_non_empty_file(&tmp_thumb) {
+            if fs::rename(&tmp_thumb, &thumb).is_err() {
+                let _ = fs::remove_file(&tmp_thumb);
+            }
+            is_non_empty_file(&thumb).then(|| thumb.clone())
+        } else {
             let _ = fs::remove_file(&tmp_thumb);
+            is_non_empty_file(&thumb).then(|| thumb.clone())
         }
-        is_non_empty_file(&thumb).then_some(thumb)
-    } else {
-        let _ = fs::remove_file(&tmp_thumb);
-        is_non_empty_file(&thumb).then_some(thumb)
-    }
+    })
 }
 
 /// Generates (or returns cached) a single horizontal JPEG filmstrip sprite sheet of `frame_count`
@@ -386,54 +518,60 @@ pub fn ensure_timeline_filmstrip(
         return Ok(strip_path);
     }
 
-    let dur = duration_secs.max(0.5);
-    let fps = (count as f64) / dur;
-    let tmp_path = unique_cache_temp_path(cache_dir, &format!("{safe_id}_strip_{count}_v2"), "jpg");
-    let vf = format!(
-        "fps={fps:.5}:round=near,scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={count}x1"
-    );
-
-    let mut cmd = hidden_command(ffmpeg_exe);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-    // With 0.5s GOP keyframes, clips >= 10s already have ~20+ keyframes for fast nokey filmstrip decode.
-    // Fall back to full decode if a sparse-GOP legacy clip fails to produce the strip.
-    let use_nokey = dur >= 10.0;
-    if use_nokey {
-        cmd.args(["-skip_frame", "nokey"]);
-    }
-    let mut output = cmd
-        .arg("-i")
-        .arg(clip_path)
-        .args(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", &vf, "-q:v", "5"])
-        .arg(&tmp_path)
-        .stderr(Stdio::piped())
-        .output()?;
-
-    if use_nokey && (!output.status.success() || !is_non_empty_file(&tmp_path)) {
-        let _ = fs::remove_file(&tmp_path);
-        output = hidden_command(ffmpeg_exe)
-            .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-            .arg(clip_path)
-            .args(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", &vf, "-q:v", "5"])
-            .arg(&tmp_path)
-            .stderr(Stdio::piped())
-            .output()?;
-    }
-
-    if !output.status.success() || !is_non_empty_file(&tmp_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(LibraryError::ProbeFailed(
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, &strip_path) {
-        let _ = fs::remove_file(&tmp_path);
-        if !is_non_empty_file(&strip_path) {
-            return Err(LibraryError::Io(e));
+    let flight_key = crate::sys::normalize_path_key(&strip_path);
+    with_artifact_flight(&flight_key, || {
+        if is_non_empty_file(&strip_path) {
+            return Ok(strip_path.clone());
         }
-    }
-    Ok(strip_path)
+
+        let dur = duration_secs.max(0.5);
+        let fps = (count as f64) / dur;
+        let tmp_path = unique_cache_temp_path(cache_dir, &format!("{safe_id}_strip_{count}_v2"), "jpg");
+        let vf = format!(
+            "fps={fps:.5}:round=near,scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={count}x1"
+        );
+
+        let mut cmd = hidden_command(ffmpeg_exe);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        // With 0.5s GOP keyframes, clips >= 10s already have ~20+ keyframes for fast nokey filmstrip decode.
+        // Fall back to full decode if a sparse-GOP legacy clip fails to produce the strip.
+        let use_nokey = dur >= 10.0;
+        if use_nokey {
+            cmd.args(["-skip_frame", "nokey"]);
+        }
+        let mut output = crate::sys::output_managed(
+            cmd.arg("-i")
+                .arg(clip_path)
+                .args(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", &vf, "-q:v", "5"])
+                .arg(&tmp_path),
+        )?;
+
+        if use_nokey && (!output.status.success() || !is_non_empty_file(&tmp_path)) {
+            let _ = fs::remove_file(&tmp_path);
+            output = crate::sys::output_managed(
+                hidden_command(ffmpeg_exe)
+                    .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+                    .arg(clip_path)
+                    .args(["-an", "-sn", "-dn", "-frames:v", "1", "-vf", &vf, "-q:v", "5"])
+                    .arg(&tmp_path),
+            )?;
+        }
+
+        if !output.status.success() || !is_non_empty_file(&tmp_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(LibraryError::ProbeFailed(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+
+        if let Err(e) = fs::rename(&tmp_path, &strip_path) {
+            let _ = fs::remove_file(&tmp_path);
+            if !is_non_empty_file(&strip_path) {
+                return Err(LibraryError::Io(e));
+            }
+        }
+        Ok(strip_path.clone())
+    })
 }
 
 /// Reads exact duration in seconds directly from an MP4 `moov -> mvhd` box (<0.1ms, zero subprocess).
@@ -691,70 +829,69 @@ pub fn ensure_preview_audio_tracks(
         )));
     };
     fs::create_dir_all(cache_dir)?;
-    let mut paths = Vec::with_capacity(track_count);
-    let mut missing_indices = Vec::new();
+    let flight_key = format!(
+        "audio::{}::{safe_id}",
+        crate::sys::normalize_path_key(cache_dir)
+    );
+    with_artifact_flight(&flight_key, || {
+        let mut paths = Vec::with_capacity(track_count);
+        let mut missing_indices = Vec::new();
 
-    for i in 0..track_count {
-        let out = preview_audio_cache_path(cache_dir, safe_id, i);
-        if !is_non_empty_file(&out) {
-            let tmp = unique_cache_temp_path(cache_dir, &format!("{safe_id}_track_{i}_v2"), "m4a");
-            missing_indices.push((i, tmp, out.clone()));
+        for i in 0..track_count {
+            let out = preview_audio_cache_path(cache_dir, safe_id, i);
+            if !is_non_empty_file(&out) {
+                let tmp = unique_cache_temp_path(cache_dir, &format!("{safe_id}_track_{i}_v2"), "m4a");
+                missing_indices.push((i, tmp, out.clone()));
+            }
+            paths.push(out.to_string_lossy().to_string());
         }
-        paths.push(out.to_string_lossy().to_string());
-    }
 
-    if missing_indices.is_empty() {
-        return Ok(paths);
-    }
-
-    // Single FFmpeg invocation demuxes all missing tracks into unique temp files,
-    // then atomically renames them so concurrent callers (React StrictMode / prewarm)
-    // never write to the same `.m4a` simultaneously and corrupt the AAC stream.
-    let mut cmd = hidden_command(ffmpeg_exe);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
-        .arg(clip_path);
-
-    for (idx, tmp, _) in &missing_indices {
-        cmd.args([
-            "-map",
-            &format!("0:a:{idx}"),
-            "-vn",
-            "-c:a",
-            "copy",
-        ])
-        .arg(tmp);
-    }
-
-    let output = cmd.stderr(Stdio::piped()).output()?;
-
-    if !output.status.success() {
-        for (_, tmp, _) in &missing_indices {
-            let _ = fs::remove_file(tmp);
+        if missing_indices.is_empty() {
+            return Ok(paths);
         }
-        return Err(LibraryError::FfmpegFailed(
-            String::from_utf8_lossy(&output.stderr).to_string(),
-        ));
-    }
 
-    for (_, tmp, out) in &missing_indices {
-        if is_non_empty_file(tmp) {
-            if let Err(e) = fs::rename(tmp, out) {
+        // Single FFmpeg invocation demuxes all missing tracks into unique temp files,
+        // then atomically renames them so concurrent callers never corrupt the AAC stream.
+        let mut cmd = hidden_command(ffmpeg_exe);
+        cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(clip_path);
+
+        for (idx, tmp, _) in &missing_indices {
+            cmd.args(["-map", &format!("0:a:{idx}"), "-vn", "-c:a", "copy"])
+                .arg(tmp);
+        }
+
+        let output = crate::sys::output_managed(&mut cmd)?;
+
+        if !output.status.success() {
+            for (_, tmp, _) in &missing_indices {
+                let _ = fs::remove_file(tmp);
+            }
+            return Err(LibraryError::FfmpegFailed(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+
+        for (_, tmp, out) in &missing_indices {
+            if is_non_empty_file(tmp) {
+                if let Err(e) = fs::rename(tmp, out) {
+                    let _ = fs::remove_file(tmp);
+                    if !is_non_empty_file(out) {
+                        return Err(LibraryError::Io(e));
+                    }
+                }
+            } else {
                 let _ = fs::remove_file(tmp);
                 if !is_non_empty_file(out) {
-                    return Err(LibraryError::Io(e));
+                    return Err(LibraryError::FfmpegFailed(
+                        "Extracted audio preview track was empty".to_string(),
+                    ));
                 }
             }
-        } else {
-            let _ = fs::remove_file(tmp);
-            if !is_non_empty_file(out) {
-                return Err(LibraryError::FfmpegFailed(
-                    "Extracted audio preview track was empty".to_string(),
-                ));
-            }
         }
-    }
 
-    Ok(paths)
+        Ok(paths)
+    })
 }
 
 static RECYCLE_OP_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -1173,5 +1310,93 @@ mod tests {
         );
         assert!((cached.duration_secs - 148.75).abs() < 1e-6);
         assert_eq!(cached.audio_track_labels, vec!["Game/System", "Mic"]);
+    }
+
+    #[test]
+    fn test_prune_stale_cache_respects_grace_and_active_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join(".quickclipping_cache");
+        fs::create_dir_all(&cache).unwrap();
+
+        let now = SystemTime::now();
+        let two_hours = Duration::from_secs(2 * 3600);
+        let twenty_five_hours = Duration::from_secs(25 * 3600);
+        let two_min = Duration::from_secs(2 * 60);
+        let ten_min = Duration::from_secs(10 * 60);
+
+        let write_aged = |name: &str, mtime: SystemTime| -> PathBuf {
+            let p = cache.join(name);
+            let f = fs::File::create(&p).unwrap();
+            f.set_modified(mtime).unwrap();
+            p
+        };
+
+        let active_id = "0123456789abcdef";
+        let stale_id = "fedcba9876543210";
+
+        let keep_active = write_aged(&format!("{active_id}.probe.json"), now - twenty_five_hours);
+        let keep_recent_stale = write_aged(&format!("{stale_id}_hd.jpg"), now - two_hours);
+        let drop_old_stale = write_aged(&format!("{stale_id}_strip_20_v2.jpg"), now - twenty_five_hours);
+        let drop_old_track = write_aged(&format!("{stale_id}_track_0_v2.m4a"), now - twenty_five_hours);
+        let keep_fresh_tmp = write_aged(".work.cache_1.tmp.jpg", now - two_min);
+        let drop_old_tmp = write_aged(".work.cache_2.tmp.jpg", now - ten_min);
+        let keep_future = write_aged(&format!("{stale_id}.probe.json"), now + two_hours);
+        let keep_unknown = write_aged("custom_notes.txt", now - twenty_five_hours);
+        let keep_dir = cache.join("subdir");
+        fs::create_dir_all(&keep_dir).unwrap();
+
+        let mut active = HashSet::new();
+        active.insert(active_id.to_string());
+        let removed = prune_stale_cache(&cache, &active, now);
+
+        assert_eq!(removed, 3);
+        assert!(keep_active.exists());
+        assert!(keep_recent_stale.exists());
+        assert!(!drop_old_stale.exists());
+        assert!(!drop_old_track.exists());
+        assert!(keep_fresh_tmp.exists());
+        assert!(!drop_old_tmp.exists());
+        assert!(keep_future.exists());
+        assert!(keep_unknown.exists());
+        assert!(keep_dir.exists());
+    }
+
+    #[test]
+    fn test_singleflight_guard_serializes_same_key() {
+        use std::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let key = format!("test_singleflight_{}", std::process::id());
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let active = Arc::clone(&active);
+                let max_seen = Arc::clone(&max_seen);
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    with_artifact_flight(&key, || {
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_seen.fetch_max(cur, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(25));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+        assert!(
+            !ARTIFACT_FLIGHT
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .contains_key(&key),
+            "singleflight map entry must be removed after all callers finish"
+        );
     }
 }

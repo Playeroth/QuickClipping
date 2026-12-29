@@ -61,6 +61,77 @@ pub fn hidden_command_normal_priority<S: AsRef<OsStr>>(program: S) -> Command {
     hidden_command_with_priority(program, true)
 }
 
+#[cfg(windows)]
+fn kill_on_close_job() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    // Store raw HANDLE as `isize` because `*mut c_void` is `!Sync`.
+    static JOB_HANDLE: OnceLock<Option<isize>> = OnceLock::new();
+    let raw = *JOB_HANDLE.get_or_init(|| unsafe {
+        let Ok(job) = CreateJobObjectW(None, None) else {
+            eprintln!("[QuickClipping] CreateJobObjectW failed; child FFmpeg cleanup disabled");
+            return None;
+        };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Err(e) = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) {
+            eprintln!("[QuickClipping] SetInformationJobObject failed: {e}");
+            let _ = windows::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+        Some(job.0 as isize)
+    });
+    raw.map(|ptr| HANDLE(ptr as *mut std::ffi::c_void))
+}
+
+/// Assigns a spawned child process (FFmpeg/FFprobe) to QuickClipping's kill-on-close Job Object
+/// so helper processes never leak if the app crashes or is force-terminated.
+pub fn assign_child_to_kill_job(child: &std::process::Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        if let Some(job) = kill_on_close_job() {
+            let proc_handle = HANDLE(child.as_raw_handle());
+            if let Err(e) = unsafe { AssignProcessToJobObject(job, proc_handle) } {
+                eprintln!("[QuickClipping] AssignProcessToJobObject failed: {e}");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = child;
+}
+
+/// Spawns `cmd` and attaches the child to the kill-on-close Job Object.
+pub fn spawn_managed(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let child = cmd.spawn()?;
+    assign_child_to_kill_job(&child);
+    Ok(child)
+}
+
+/// Spawns `cmd`, attaches it to the kill-on-close Job Object, and waits for buffered output.
+pub fn output_managed(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    let child = spawn_managed(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+    child.wait_with_output()
+}
+
+/// Spawns `cmd`, attaches it to the kill-on-close Job Object, and returns its exit status.
+pub fn status_managed(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    let mut child = spawn_managed(cmd)?;
+    child.wait()
+}
+
 /// Strips Windows extended-length verbatim prefixes (`\\?\UNC\` -> `\\`, `\\?\` -> ``)
 /// so File Explorer, `CF_HDROP` clipboard, and shell commands accept the path cleanly.
 pub fn strip_verbatim_prefix(path: &Path) -> String {
@@ -398,5 +469,18 @@ mod tests {
         assert!(validate_path_in_roots(&inside_file, &[root.clone()], true).is_ok());
         assert!(validate_path_in_roots(&outside_file, &[root.clone()], true).is_err());
         assert!(validate_path_in_roots(&root, &[root.clone()], true).is_err());
+    }
+
+    #[test]
+    fn test_spawn_managed_runs_command() {
+        #[cfg(windows)]
+        let mut cmd = hidden_command("cmd.exe");
+        #[cfg(windows)]
+        cmd.args(["/C", "exit", "0"]);
+        #[cfg(not(windows))]
+        let mut cmd = Command::new("true");
+
+        let out = output_managed(&mut cmd).unwrap();
+        assert!(out.status.success());
     }
 }

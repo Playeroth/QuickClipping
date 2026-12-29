@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -177,6 +177,8 @@ pub struct AudioSlotState {
     pub active_in_manual: AtomicBool,
     /// Assigned application metadata (for app slots; `None` if unassigned).
     pub app: Mutex<Option<AssignedApp>>,
+    /// Generation counter + condvar waking idle WASAPI ring writers on PID change or shutdown.
+    wake: (Mutex<u64>, Condvar),
 }
 
 impl AudioSlotState {
@@ -186,6 +188,7 @@ impl AudioSlotState {
             last_active_ms: AtomicU64::new(0),
             active_in_manual: AtomicBool::new(false),
             app: Mutex::new(None),
+            wake: (Mutex::new(0), Condvar::new()),
         }
     }
 
@@ -198,7 +201,49 @@ impl AudioSlotState {
                 exe_lower: exe_lower.to_string(),
                 display_name: display_name.to_string(),
             })),
+            wake: (Mutex::new(0), Condvar::new()),
         }
+    }
+
+    pub fn wake_gen(&self) -> u64 {
+        *self.wake.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn notify_wake(&self) {
+        let mut guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = guard.wrapping_add(1);
+        self.wake.1.notify_all();
+    }
+
+    /// Waits until `wake_gen` advances, `stop_flag` turns true, or `timeout` elapses.
+    /// Returns `true` if the wait timed out.
+    pub fn wait_for_wake(
+        &self,
+        seen_gen: u64,
+        timeout: Duration,
+        stop_flag: &AtomicBool,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *guard == seen_gen && !stop_flag.load(Ordering::Acquire) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return true;
+            }
+            let (next, _) = self
+                .wake
+                .1
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+        false
+    }
+}
+
+fn set_slot_pid(slot: &AudioSlotState, next_pid: u32) {
+    if slot.pid.swap(next_pid, Ordering::Release) != next_pid {
+        slot.notify_wake();
     }
 }
 
@@ -272,17 +317,17 @@ pub fn assign_audio_slots(
     for slot in slots {
         let exe_opt = slot.app.lock().unwrap().as_ref().map(|a| a.exe_lower.clone());
         let Some(exe_lower) = exe_opt else {
-            slot.pid.store(0, Ordering::Relaxed);
+            set_slot_pid(slot, 0);
             continue;
         };
         if let Some(d) = discovered_by_exe.get(exe_lower.as_str()) {
-            slot.pid.store(d.root_pid, Ordering::Relaxed);
+            set_slot_pid(slot, d.root_pid);
         } else if let Some(pid) = resolve_root_ancestor_pid(running_procs, &exe_lower) {
             // App still running even if its audio session went temporarily dormant
-            slot.pid.store(pid, Ordering::Relaxed);
+            set_slot_pid(slot, pid);
         } else {
             // App exited: stop loopback immediately, keep label until outside replay window
-            slot.pid.store(0, Ordering::Relaxed);
+            set_slot_pid(slot, 0);
             let last_ms = slot.last_active_ms.load(Ordering::Relaxed);
             let protected_by_manual =
                 is_manual_recording && slot.active_in_manual.load(Ordering::Relaxed);
@@ -374,7 +419,7 @@ pub fn assign_audio_slots(
                 display_name: app.display_name.clone(),
             });
             slot.last_active_ms.store(0, Ordering::Relaxed);
-            slot.pid.store(app.root_pid, Ordering::Relaxed);
+            set_slot_pid(slot, app.root_pid);
         }
     }
 }
@@ -805,6 +850,7 @@ pub fn run_wasapi_pipe_writer(
     let mut last_retry = Instant::now();
 
     let mut chunk_index: u64 = 0;
+    let timer = super::HighResTimer::new();
     while !stop_flag.load(Ordering::Relaxed) {
         // Re-initialize loopback whenever the slot's target PID changes
         if matches!(
@@ -838,7 +884,7 @@ pub fn run_wasapi_pipe_writer(
         let target_time = start_instant + Duration::from_millis((chunk_index + 1) * CHUNK_MS);
         let now = Instant::now();
         if target_time > now {
-            std::thread::sleep((target_time - now).min(Duration::from_millis(CHUNK_MS)));
+            timer.sleep_for((target_time - now).min(Duration::from_millis(CHUNK_MS)));
         }
 
         // Drain available WASAPI packets into pcm_buf
@@ -913,12 +959,20 @@ pub fn run_wasapi_ring_writer(
     let mut last_retry = Instant::now();
 
     let mut chunk_index: u64 = 0;
-    while !stop_flag.load(Ordering::Relaxed) {
+    let timer = super::HighResTimer::new();
+    while !stop_flag.load(Ordering::Acquire) {
+        // Capture wake generation BEFORE checking `slot.pid` and `stop_flag` so concurrent
+        // updates can never be missed by the idle Condvar wait below.
+        let seen_gen = slot.wake_gen();
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+
         if matches!(
             mode,
             WasapiMode::SystemLoopbackExclude | WasapiMode::IsolatedAppInclude
         ) {
-            let latest_pid = slot.pid.load(Ordering::Relaxed);
+            let latest_pid = slot.pid.load(Ordering::Acquire);
             if latest_pid != active_pid {
                 active_pid = latest_pid;
                 let latest_exe = slot
@@ -938,64 +992,111 @@ pub fn run_wasapi_ring_writer(
             }
         }
 
-        if client.is_none() && last_retry.elapsed() >= Duration::from_secs(2) {
+        // Sleep completely idle when no audio client is active (0 wakeups/sec for unassigned slots)
+        if client.is_none() {
             let should_retry = match mode {
                 WasapiMode::Microphone => mic_enabled,
                 WasapiMode::IsolatedAppInclude => active_pid != 0,
                 WasapiMode::SystemLoopbackExclude => true,
             };
-            if should_retry {
-                client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
+            let wait_timeout = if should_retry {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(30)
+            };
+            let timed_out = slot.wait_for_wake(seen_gen, wait_timeout, &stop_flag);
+            let now_chunk = (start_instant.elapsed().as_millis() as u64) / CHUNK_MS;
+            if now_chunk > chunk_index {
+                chunk_index = now_chunk;
+                pcm_buf = PcmChunkBuffer::new();
+                ring.lock().unwrap().advance_clock(chunk_index);
             }
-            last_retry = Instant::now();
+            if !stop_flag.load(Ordering::Acquire)
+                && should_retry
+                && (timed_out || last_retry.elapsed() >= Duration::from_secs(2))
+            {
+                client = open_wasapi_client(mode, mic_enabled, mic_device_id.as_deref(), active_pid);
+                last_retry = Instant::now();
+            }
+            continue;
         }
 
-        let expected_chunk = (start_instant.elapsed().as_millis() as u64) / CHUNK_MS;
-        if expected_chunk > chunk_index.saturating_add(10) {
-            chunk_index = expected_chunk;
+        let expected_before = (start_instant.elapsed().as_millis() as u64) / CHUNK_MS;
+        if expected_before > chunk_index.saturating_add(10) {
+            chunk_index = expected_before;
             pcm_buf = PcmChunkBuffer::new();
         }
         let target_time = start_instant + Duration::from_millis((chunk_index + 1) * CHUNK_MS);
         let now = Instant::now();
         if target_time > now {
-            std::thread::sleep((target_time - now).min(Duration::from_millis(CHUNK_MS)));
+            let wait_dur = (target_time - now).min(Duration::from_millis(CHUNK_MS));
+            if let Some(ref cap) = client {
+                if let Some(ref evt) = cap.event {
+                    unsafe {
+                        let _ = windows::Win32::System::Threading::WaitForSingleObject(
+                            evt.0,
+                            wait_dur.as_millis().max(1) as u32,
+                        );
+                    }
+                } else {
+                    timer.sleep_for(wait_dur);
+                }
+            }
         }
 
         if let Some(ref mut cap) = client {
             if cap.drain_into(pcm_buf.queue_mut()).is_err() {
                 client = None;
+                last_retry = Instant::now();
+                continue;
             }
         }
 
-        if let Some(peak) = pcm_buf.pop_chunk(&mut out_bytes) {
-            if peak > AUDIBLE_PEAK_THRESHOLD {
-                let elapsed_ms = (start_instant.elapsed().as_millis() as u64).max(1);
-                slot.last_active_ms.store(elapsed_ms, Ordering::Relaxed);
-                slot.active_in_manual.store(true, Ordering::Relaxed);
-                ring.lock().unwrap().push_chunk(chunk_index, &out_bytes);
-                let mut sink_guard = manual_sink.lock().unwrap();
-                if let Some(ref mut sink) = *sink_guard {
-                    if sink.write_error.is_none() {
-                        match super::pcm_ring::append_framed_pcm_chunk(
-                            &mut sink.file,
-                            chunk_index,
-                            &out_bytes,
-                        ) {
-                            Ok(()) => sink.has_audio = true,
-                            Err(e) => {
-                                sink.write_error = Some(format!("Manual audio write failed: {e}"));
+        // Gate chunk emission strictly on QPC elapsed time so 10 ms EVENTCALLBACK wakeups
+        // never advance `chunk_index` at 2x speed.
+        let ready_chunk = (start_instant.elapsed().as_millis() as u64) / CHUNK_MS;
+        while chunk_index < ready_chunk {
+            if let Some(peak) = pcm_buf.pop_chunk(&mut out_bytes) {
+                if peak > AUDIBLE_PEAK_THRESHOLD {
+                    let elapsed_ms = (start_instant.elapsed().as_millis() as u64).max(1);
+                    slot.last_active_ms.store(elapsed_ms, Ordering::Relaxed);
+                    slot.active_in_manual.store(true, Ordering::Relaxed);
+                    ring.lock().unwrap().push_chunk(chunk_index, &out_bytes);
+                    let mut sink_guard = manual_sink.lock().unwrap();
+                    if let Some(ref mut sink) = *sink_guard {
+                        if sink.write_error.is_none() {
+                            match super::pcm_ring::append_framed_pcm_chunk(
+                                &mut sink.file,
+                                chunk_index,
+                                &out_bytes,
+                            ) {
+                                Ok(()) => sink.has_audio = true,
+                                Err(e) => {
+                                    sink.write_error = Some(format!("Manual audio write failed: {e}"));
+                                }
                             }
                         }
                     }
+                } else {
+                    ring.lock().unwrap().advance_clock(chunk_index);
                 }
             } else {
                 ring.lock().unwrap().advance_clock(chunk_index);
             }
-        } else {
-            ring.lock().unwrap().advance_clock(chunk_index);
+            chunk_index += 1;
         }
+    }
+}
 
-        chunk_index += 1;
+#[cfg(windows)]
+struct EventHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
     }
 }
 
@@ -1003,9 +1104,21 @@ pub fn run_wasapi_ring_writer(
 struct ActiveWasapiCapture {
     _client: windows::Win32::Media::Audio::IAudioClient,
     capture: windows::Win32::Media::Audio::IAudioCaptureClient,
+    // Declared AFTER `_client`/`capture` so Rust stops the client and releases references
+    // before `EventHandle::drop` closes the event handle.
+    event: Option<EventHandle>,
     channels: u16,
     sample_rate: u32,
     is_float: bool,
+}
+
+#[cfg(windows)]
+impl Drop for ActiveWasapiCapture {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self._client.Stop();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1064,6 +1177,63 @@ impl ActiveWasapiCapture {
 }
 
 #[cfg(windows)]
+unsafe fn start_wasapi_client_with_event_fallback(
+    make_client: impl Fn() -> Option<windows::Win32::Media::Audio::IAudioClient>,
+    base_flags: u32,
+    fmt: &windows::Win32::Media::Audio::WAVEFORMATEX,
+) -> Option<ActiveWasapiCapture> {
+    use windows::Win32::Media::Audio::{
+        IAudioCaptureClient, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+    };
+    use windows::Win32::System::Threading::CreateEventW;
+
+    // Attempt event-driven wakeup first. Because `IAudioClient::Initialize` succeeds only once
+    // per COM instance, fall back by activating a fresh client if EVENTCALLBACK setup fails.
+    if let Some(client) = make_client() {
+        let ev_flags = base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        if client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, ev_flags, 1_000_000, 0, fmt, None)
+            .is_ok()
+        {
+            if let Ok(raw_ev) = CreateEventW(None, false, false, None) {
+                let evt = EventHandle(raw_ev);
+                if client.SetEventHandle(evt.0).is_ok() {
+                    if let Ok(capture) = client.GetService::<IAudioCaptureClient>() {
+                        if client.Start().is_ok() {
+                            return Some(ActiveWasapiCapture {
+                                _client: client,
+                                capture,
+                                event: Some(evt),
+                                channels: AUDIO_CHANNELS,
+                                sample_rate: AUDIO_SAMPLE_RATE,
+                                is_float: false,
+                            });
+                        }
+                    }
+                }
+                // Release `client` before `evt` drops so Audio Engine never sees a closed event handle.
+                drop(client);
+            }
+        }
+    }
+
+    let client = make_client()?;
+    client
+        .Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, 1_000_000, 0, fmt, None)
+        .ok()?;
+    let capture: IAudioCaptureClient = client.GetService().ok()?;
+    client.Start().ok()?;
+    Some(ActiveWasapiCapture {
+        _client: client,
+        capture,
+        event: None,
+        channels: AUDIO_CHANNELS,
+        sample_rate: AUDIO_SAMPLE_RATE,
+        is_float: false,
+    })
+}
+
+#[cfg(windows)]
 fn open_wasapi_client(
     mode: WasapiMode,
     mic_enabled: bool,
@@ -1071,10 +1241,9 @@ fn open_wasapi_client(
     isolated_pid: u32,
 ) -> Option<ActiveWasapiCapture> {
     use windows::Win32::Media::Audio::{
-        eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
-        WAVE_FORMAT_PCM,
+        eCapture, eConsole, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
     };
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
@@ -1096,23 +1265,15 @@ fn open_wasapi_client(
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
                 let fmt = canonical_s16_waveformat();
                 let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)
-                    .ok()?;
-                let capture: IAudioCaptureClient = client.GetService().ok()?;
-                client.Start().ok()?;
-                Some(ActiveWasapiCapture {
-                    _client: client,
-                    capture,
-                    channels: AUDIO_CHANNELS,
-                    sample_rate: AUDIO_SAMPLE_RATE,
-                    is_float: false,
-                })
+                start_wasapi_client_with_event_fallback(
+                    || device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok(),
+                    flags,
+                    &fmt,
+                )
             }
             WasapiMode::Microphone => {
                 if !mic_enabled {
@@ -1129,24 +1290,16 @@ fn open_wasapi_client(
                 } else {
                     enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?
                 };
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
                 let fmt = canonical_s16_waveformat();
                 let flags =
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)
-                    .ok()?;
-                let capture: IAudioCaptureClient = client.GetService().ok()?;
-                client.Start().ok()?;
                 let _ = WAVE_FORMAT_PCM;
                 let _ = std::mem::size_of::<WAVEFORMATEX>();
-                Some(ActiveWasapiCapture {
-                    _client: client,
-                    capture,
-                    channels: AUDIO_CHANNELS,
-                    sample_rate: AUDIO_SAMPLE_RATE,
-                    is_float: false,
-                })
+                start_wasapi_client_with_event_fallback(
+                    || device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok(),
+                    flags,
+                    &fmt,
+                )
             }
         }
     }
@@ -1175,16 +1328,36 @@ unsafe fn activate_process_loopback(
     target_pid: u32,
     include: bool,
 ) -> Option<ActiveWasapiCapture> {
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+    };
+
+    let fmt = canonical_s16_waveformat();
+    // Explicit WAVEFORMATEX + AUTOCONVERTPCM (GetMixFormat returns E_NOTIMPL on process loopback)
+    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    start_wasapi_client_with_event_fallback(
+        || activate_process_loopback_client(target_pid, include),
+        flags,
+        &fmt,
+    )
+}
+
+#[cfg(windows)]
+unsafe fn activate_process_loopback_client(
+    target_pid: u32,
+    include: bool,
+) -> Option<windows::Win32::Media::Audio::IAudioClient> {
     use std::sync::{Condvar, Mutex};
     use windows::core::{implement, IUnknown, Interface, HRESULT, PROPVARIANT};
     use windows::Win32::Media::Audio::{
         ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
         IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-        IAudioCaptureClient, IAudioClient, AUDIOCLIENT_ACTIVATION_PARAMS,
-        AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-        AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+        IAudioClient, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+        AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+        PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
         PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     };
     use windows::Win32::System::Variant::VT_BLOB;
@@ -1220,14 +1393,12 @@ unsafe fn activate_process_loopback(
             },
         },
     };
-
-    // Wrap PROPVARIANT in ManuallyDrop so Drop NEVER calls PropVariantClear/CoTaskMemFree on stack `params`
     let mut prop = std::mem::ManuallyDrop::new(PROPVARIANT::default());
     let raw_ptr = (&mut *prop as *mut PROPVARIANT) as *mut u8;
-    // PROPVARIANT layout on x64: vt (u16 @ 0), reserved (6 bytes), blob.cbSize (u32 @ 8), pad (4), blob.pBlobData (*mut u8 @ 16)
     *(raw_ptr as *mut u16) = VT_BLOB.0;
     *(raw_ptr.add(8) as *mut u32) = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
-    *(raw_ptr.add(16) as *mut *mut u8) = (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS) as *mut u8;
+    *(raw_ptr.add(16) as *mut *mut u8) =
+        (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS) as *mut u8;
 
     let done = Arc::new((Mutex::new(false), Condvar::new()));
     let handler: IActivateAudioInterfaceCompletionHandler = CompletionHandler {
@@ -1262,26 +1433,7 @@ unsafe fn activate_process_loopback(
     if activate_hr.is_err() {
         return None;
     }
-
-    let client: IAudioClient = iface?.cast().ok()?;
-    let fmt = canonical_s16_waveformat();
-    // Explicit WAVEFORMATEX + AUTOCONVERTPCM (GetMixFormat returns E_NOTIMPL on process loopback)
-    let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    client
-        .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)
-        .ok()?;
-    let capture: IAudioCaptureClient = client.GetService().ok()?;
-    client.Start().ok()?;
-
-    Some(ActiveWasapiCapture {
-        _client: client,
-        capture,
-        channels: AUDIO_CHANNELS,
-        sample_rate: AUDIO_SAMPLE_RATE,
-        is_float: false,
-    })
+    iface?.cast().ok()
 }
 
 #[cfg(test)]
@@ -1510,5 +1662,24 @@ mod tests {
             };
             assert_eq!(w[1], expected, "PCM stream must remain contiguous without drops");
         }
+    }
+
+    #[test]
+    fn test_audio_slot_wake_interrupts_wait() {
+        let slot = Arc::new(AudioSlotState::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = slot.wake_gen();
+
+        let slot_tx = Arc::clone(&slot);
+        let start = Instant::now();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            set_slot_pid(&slot_tx, 12345);
+        });
+
+        let timed_out = slot.wait_for_wake(seen, Duration::from_secs(5), &stop);
+        t.join().unwrap();
+        assert!(!timed_out);
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }
