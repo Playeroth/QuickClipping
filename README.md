@@ -1,3 +1,9 @@
+## Requirements (Windows x64)
+
+- Windows 10 (version 2004+) or Windows 11
+- NVIDIA GPU with NVENC API 12.1+ driver (used for hardware replay buffering and default exports)
+- Microsoft Edge WebView2 Runtime (pre-installed on Windows 11 and most Windows 10 systems)
+
 ## Build
 
 ### Prerequisites (Windows x64)
@@ -29,7 +35,10 @@ pnpm build:exe
 ```
 
 Outputs:
-- Standalone folder: `release/QuickClipping.exe` (includes `ffmpeg.exe` and `ffprobe.exe` alongside it)
+- Standalone folder: `release/` containing `QuickClipping.exe`, `ffmpeg.exe`, `ffprobe.exe`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`
+- Portable archive: `release/QuickClipping-win64-portable.zip` (unzip anywhere and double-click `QuickClipping.exe`)
+
+Release builds strip symbols and remap local source/Cargo paths so builder usernames and directories are not embedded in `QuickClipping.exe`.
 
 For the optional Windows installer (NSIS):
 
@@ -46,3 +55,7 @@ Output:
 pnpm test
 cargo test --manifest-path src-tauri/Cargo.toml --lib
 ```
+
+## License
+
+QuickClipping is released under the [MIT License](LICENSE). Portable builds bundle unmodified FFmpeg/FFprobe sidecar executables licensed under GPLv3; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

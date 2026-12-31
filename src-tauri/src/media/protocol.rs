@@ -113,13 +113,45 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
+/// Returns the allowlisted CORS origin for `http://media.localhost` requests.
+/// Rejects arbitrary origins instead of replying with wildcard `*`.
+pub fn allowed_cors_origin(origin_header: Option<&str>) -> Option<&'static str> {
+    match origin_header.map(str::trim) {
+        Some("http://tauri.localhost") => Some("http://tauri.localhost"),
+        Some("https://tauri.localhost") => Some("https://tauri.localhost"),
+        #[cfg(debug_assertions)]
+        Some("http://localhost:1420") => Some("http://localhost:1420"),
+        _ => None,
+    }
+}
+
+fn apply_cors_headers(
+    mut builder: http::response::Builder,
+    allow_origin: Option<&'static str>,
+    include_range_headers: bool,
+) -> http::response::Builder {
+    builder = builder.header(header::VARY, "Origin");
+    if let Some(origin) = allow_origin {
+        builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+    }
+    if include_range_headers {
+        builder = builder
+            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
+            .header(
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Content-Range, Content-Length, Accept-Ranges",
+            );
+    }
+    builder
+}
+
 /// Builds a `200 OK` or `206 Partial Content` response for a `media://` / `http://media.localhost/` request.
 pub fn serve_media_request(
     uri_path_and_query: &str,
     range_header: Option<&str>,
     allowed_roots: &[PathBuf],
 ) -> Response<Vec<u8>> {
-    serve_media_request_with_method(false, uri_path_and_query, range_header, allowed_roots)
+    serve_media_request_full(false, uri_path_and_query, range_header, None, allowed_roots)
 }
 
 /// Like `serve_media_request`, but skips disk reads and returns an empty body for `HEAD` requests.
@@ -129,12 +161,24 @@ pub fn serve_media_request_with_method(
     range_header: Option<&str>,
     allowed_roots: &[PathBuf],
 ) -> Response<Vec<u8>> {
+    serve_media_request_full(is_head, uri_path_and_query, range_header, None, allowed_roots)
+}
+
+/// Full handler for `http://media.localhost/` requests with strict origin-based CORS headers.
+pub fn serve_media_request_full(
+    is_head: bool,
+    uri_path_and_query: &str,
+    range_header: Option<&str>,
+    origin_header: Option<&str>,
+    allowed_roots: &[PathBuf],
+) -> Response<Vec<u8>> {
+    let allow_origin = allowed_cors_origin(origin_header);
     // Expected query format: /file?path=<percent-encoded-absolute-path>
     let (route, query) = uri_path_and_query
         .split_once('?')
         .unwrap_or((uri_path_and_query, ""));
     if route != "/file" {
-        return error_response(StatusCode::NOT_FOUND, "not found");
+        return error_response(StatusCode::NOT_FOUND, "not found", allow_origin);
     }
     let encoded_path = query
         .split('&')
@@ -143,109 +187,113 @@ pub fn serve_media_request_with_method(
 
     let decoded = percent_decode_str(encoded_path).decode_utf8_lossy().to_string();
     if decoded.is_empty() {
-        return error_response(StatusCode::BAD_REQUEST, "missing path query param");
+        return error_response(StatusCode::BAD_REQUEST, "missing path query param", allow_origin);
     }
 
     let path = match validate_media_path(Path::new(&decoded), allowed_roots) {
         Ok(p) => p,
         Err(ProtocolError::AccessDenied) => {
-            return error_response(StatusCode::FORBIDDEN, "access denied");
+            return error_response(StatusCode::FORBIDDEN, "access denied", allow_origin);
         }
         Err(_) => {
-            return error_response(StatusCode::NOT_FOUND, "file not found");
+            return error_response(StatusCode::NOT_FOUND, "file not found", allow_origin);
         }
     };
 
     let Ok(mut file) = File::open(&path) else {
-        return error_response(StatusCode::NOT_FOUND, "failed to open file");
+        return error_response(StatusCode::NOT_FOUND, "failed to open file", allow_origin);
     };
     let Ok(meta) = file.metadata() else {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "stat failed");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "stat failed", allow_origin);
     };
     let file_size = meta.len();
     let content_type = mime_for_path(&path);
 
     if is_head {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, content_type)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, file_size.to_string())
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
-            .header(
-                header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                "Content-Range, Content-Length, Accept-Ranges",
-            )
-            .body(Vec::new())
-            .unwrap();
+        return apply_cors_headers(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, file_size.to_string()),
+            allow_origin,
+            true,
+        )
+        .body(Vec::new())
+        .unwrap();
     }
 
     if let Some(range_val) = range_header {
         let Some((start, end)) = parse_range_header(range_val, file_size, MAX_RANGE_CHUNK_BYTES)
         else {
-            return Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(header::CONTENT_RANGE, format!("bytes */{file_size}"))
-                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(Vec::new())
-                .unwrap();
+            return apply_cors_headers(
+                Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{file_size}")),
+                allow_origin,
+                false,
+            )
+            .body(Vec::new())
+            .unwrap();
         };
 
         let len = (end - start + 1) as usize;
         let mut buf = vec![0u8; len];
         if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "read failed");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "read failed", allow_origin);
         }
 
-        return Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_TYPE, content_type)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, len.to_string())
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{end}/{file_size}"),
-            )
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
-            .header(
-                header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                "Content-Range, Content-Length, Accept-Ranges",
-            )
-            .body(buf)
-            .unwrap();
+        return apply_cors_headers(
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, content_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .header(
+                    header::CONTENT_RANGE,
+                    format!("bytes {start}-{end}/{file_size}"),
+                ),
+            allow_origin,
+            true,
+        )
+        .body(buf)
+        .unwrap();
     }
 
     // Non-range request (e.g. JPEG thumbnails or small audio files)
     let read_len = file_size.min(MAX_RANGE_CHUNK_BYTES * 8) as usize;
     let mut buf = vec![0u8; read_len];
     if file.read_exact(&mut buf).is_err() {
-        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "read failed");
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "read failed", allow_origin);
     }
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, buf.len().to_string())
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
-        .header(
-            header::ACCESS_CONTROL_EXPOSE_HEADERS,
-            "Content-Range, Content-Length, Accept-Ranges",
-        )
-        .body(buf)
-        .unwrap()
+    apply_cors_headers(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, buf.len().to_string()),
+        allow_origin,
+        true,
+    )
+    .body(buf)
+    .unwrap()
 }
 
-fn error_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(msg.as_bytes().to_vec())
-        .unwrap()
+fn error_response(
+    status: StatusCode,
+    msg: &str,
+    allow_origin: Option<&'static str>,
+) -> Response<Vec<u8>> {
+    apply_cors_headers(
+        Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/plain"),
+        allow_origin,
+        false,
+    )
+    .body(msg.as_bytes().to_vec())
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -325,5 +373,61 @@ mod tests {
             &[base.path().to_path_buf()],
         );
         assert_eq!(bad_route.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn test_cors_allows_only_app_origins() {
+        assert_eq!(
+            allowed_cors_origin(Some("http://tauri.localhost")),
+            Some("http://tauri.localhost")
+        );
+        assert_eq!(
+            allowed_cors_origin(Some("https://tauri.localhost")),
+            Some("https://tauri.localhost")
+        );
+        assert_eq!(allowed_cors_origin(Some("https://evil.example")), None);
+        assert_eq!(allowed_cors_origin(None), None);
+
+        let base = tempdir().unwrap();
+        let clip = base.path().join("sample.mp4");
+        std::fs::write(&clip, vec![7u8; 64]).unwrap();
+        let enc = percent_encoding::utf8_percent_encode(
+            &clip.to_string_lossy(),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+
+        let allowed = serve_media_request_full(
+            true,
+            &format!("/file?path={enc}"),
+            None,
+            Some("http://tauri.localhost"),
+            &[base.path().to_path_buf()],
+        );
+        assert_eq!(
+            allowed
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://tauri.localhost")
+        );
+
+        let evil = serve_media_request_full(
+            true,
+            &format!("/file?path={enc}"),
+            None,
+            Some("https://evil.example"),
+            &[base.path().to_path_buf()],
+        );
+        assert!(evil
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+        assert_eq!(
+            evil.headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
     }
 }

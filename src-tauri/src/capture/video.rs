@@ -24,6 +24,19 @@ impl Drop for AliveGuard {
     }
 }
 
+/// Exponential backoff (capped at 1000 ms) for transient DXGI Desktop Duplication init failures
+/// (lock screen, UAC, RDP, unsupported GPU) so the capture thread stays near 0% CPU while recovering automatically.
+pub(crate) fn dxgi_retry_backoff_ms(consecutive_failures: u32) -> u64 {
+    match consecutive_failures {
+        0 | 1 => 25,
+        2 => 50,
+        3 => 100,
+        4 => 250,
+        5 => 500,
+        _ => 1000,
+    }
+}
+
 /// Zero-copy GPU capture loop: DXGI Desktop Duplication -> VRAM `desktop_bgra_tex` ->
 /// `ID3D11VideoProcessor` (BT.709 Studio NV12 + GPU substream cursor) -> direct `NvencSession`
 /// (`nvEncodeAPI64.dll`) -> `H264GopRingBuffer`. Zero raw-frame RAM copies and zero FFmpeg processes.
@@ -63,6 +76,7 @@ pub fn run_video_nvenc_loop(
     let mut force_idr_next = true;
     let mut dirty_render = true;
     let mut consecutive_init_failures: u32 = 0;
+    let mut consecutive_dxgi_failures: u32 = 0;
     let timer = super::HighResTimer::new();
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -87,6 +101,7 @@ pub fn run_video_nvenc_loop(
                             force_idr_next = true;
                             dirty_render = true;
                             consecutive_init_failures = 0;
+                            consecutive_dxgi_failures = 0;
                             video_alive.store(true, Ordering::Release);
                         }
                         Err(e) => {
@@ -101,8 +116,15 @@ pub fn run_video_nvenc_loop(
                     }
                 }
                 Err(_) => {
-                    // Transient DXGI desktop duplication unavailability (e.g. UAC / mode switch)
-                    std::thread::sleep(Duration::from_millis(25));
+                    // Transient DXGI desktop duplication unavailability (e.g. UAC / lock screen / RDP)
+                    consecutive_dxgi_failures = consecutive_dxgi_failures.saturating_add(1);
+                    let mut remaining_ms = dxgi_retry_backoff_ms(consecutive_dxgi_failures);
+                    while remaining_ms > 0 && !stop_flag.load(Ordering::Relaxed) {
+                        let step = remaining_ms.min(50);
+                        std::thread::sleep(Duration::from_millis(step));
+                        remaining_ms -= step;
+                    }
+                    continue;
                 }
             }
         }
@@ -1460,5 +1482,16 @@ mod tests {
             choose_primary_output(&[(100, 0, 2020, 1080), (2020, 0, 3940, 1080)]),
             Some(0)
         );
+    }
+
+    #[test]
+    fn test_dxgi_retry_backoff_caps_at_1000ms() {
+        assert_eq!(dxgi_retry_backoff_ms(1), 25);
+        assert_eq!(dxgi_retry_backoff_ms(2), 50);
+        assert_eq!(dxgi_retry_backoff_ms(3), 100);
+        assert_eq!(dxgi_retry_backoff_ms(4), 250);
+        assert_eq!(dxgi_retry_backoff_ms(5), 500);
+        assert_eq!(dxgi_retry_backoff_ms(6), 1000);
+        assert_eq!(dxgi_retry_backoff_ms(100), 1000);
     }
 }

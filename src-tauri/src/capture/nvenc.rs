@@ -559,7 +559,7 @@ mod tests {
 
     #[test]
     fn test_nvenc_d3d11_session_encodes_solid_frame() {
-        assert!(is_available(), "Expected nvEncodeAPI64.dll on RTX 5060");
+        assert!(is_available(), "Expected nvEncodeAPI64.dll on NVIDIA GPU");
         let (device, tex) = create_test_d3d11_nv12(1920, 1080);
         let mut sess = NvencSession::new(&device, &tex, 1920, 1080, 60, 10_000, 30)
             .expect("NvencSession::new failed");

@@ -31,6 +31,50 @@ struct PendingRemux {
 
 static PENDING_REMUXES: OnceLock<Mutex<HashMap<String, Arc<PendingRemux>>>> = OnceLock::new();
 static ACTIVE_SAVE: OnceLock<Mutex<Option<(String, ClipInfo)>>> = OnceLock::new();
+static PREWARM_SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+const MAX_CONCURRENT_PREWARMS: usize = 2;
+
+struct PrewarmPermit;
+
+impl PrewarmPermit {
+    fn acquire() -> Self {
+        let (lock, cvar) = PREWARM_SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()));
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_PREWARMS {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for PrewarmPermit {
+    fn drop(&mut self) {
+        let (lock, cvar) = PREWARM_SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()));
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
+    }
+}
+
+fn validate_export_paths(
+    input_path: &str,
+    output_path: &str,
+    clip_folder: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let roots = [clip_folder.to_path_buf()];
+    let orig_input = validate_path_in_roots(Path::new(input_path), &roots, true)
+        .map_err(|e| e.to_string())?;
+    let orig_output = validate_path_in_roots(Path::new(output_path), &roots, false)
+        .map_err(|e| e.to_string())?;
+    if !crate::sys::is_valid_clip_filename(&orig_output) {
+        return Err("Export output must be a valid .mp4 or .mkv clip filename".to_string());
+    }
+    Ok((
+        PathBuf::from(crate::sys::strip_verbatim_prefix(&orig_input)),
+        PathBuf::from(crate::sys::strip_verbatim_prefix(&orig_output)),
+    ))
+}
 
 fn active_save_slot() -> &'static Mutex<Option<(String, ClipInfo)>> {
     ACTIVE_SAVE.get_or_init(|| Mutex::new(None))
@@ -66,7 +110,7 @@ fn normalize_clip_key(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_clip_key;
+    use super::{normalize_clip_key, validate_export_paths};
     use std::path::Path;
 
     #[test]
@@ -74,6 +118,41 @@ mod tests {
         let a = Path::new(r"\\?\C:\Vídeos\ÁLBUM\Clip.MP4");
         let b = Path::new(r"C:\vídeos\álbum\clip.mp4");
         assert_eq!(normalize_clip_key(a), normalize_clip_key(b));
+    }
+
+    #[test]
+    fn test_validate_export_paths_blocks_output_outside_clip_folder() {
+        let base = tempfile::tempdir().unwrap();
+        let clips = base.path().join("clips");
+        let outside = base.path().join("outside");
+        std::fs::create_dir_all(&clips).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let input = clips.join("in.mp4");
+        let ok_out = clips.join("out.mp4");
+        let bad_out = outside.join("evil.mp4");
+        let bad_ext = clips.join("notes.txt");
+        std::fs::write(&input, b"mp4").unwrap();
+
+        let (valid_in, valid_out) = validate_export_paths(
+            &input.to_string_lossy(),
+            &ok_out.to_string_lossy(),
+            &clips,
+        )
+        .unwrap();
+        assert!(!valid_in.to_string_lossy().starts_with(r"\\?\"));
+        assert!(!valid_out.to_string_lossy().starts_with(r"\\?\"));
+        assert!(validate_export_paths(
+            &input.to_string_lossy(),
+            &bad_out.to_string_lossy(),
+            &clips
+        )
+        .is_err());
+        assert!(validate_export_paths(
+            &input.to_string_lossy(),
+            &bad_ext.to_string_lossy(),
+            &clips
+        )
+        .is_err());
     }
 }
 
@@ -644,6 +723,7 @@ pub async fn stop_capture(app: AppHandle) -> Result<CaptureStatus, String> {
 
 pub fn spawn_prewarm_clip_cache(clip_path: PathBuf, clip_folder: PathBuf) {
     std::thread::spawn(move || {
+        let _permit = PrewarmPermit::acquire();
         prewarm_clip_cache(&clip_path, &clip_folder, ffprobe_exe(), ffmpeg_exe());
     });
 }
@@ -654,6 +734,7 @@ pub fn spawn_prewarm_clip_cache_with_event(
     clip_folder: PathBuf,
 ) {
     std::thread::spawn(move || {
+        let _permit = PrewarmPermit::acquire();
         let clip_path_str = clip_path.to_string_lossy().to_string();
         prewarm_clip_cache_with_thumb_cb(
             &clip_path,
@@ -969,6 +1050,7 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
                 },
             );
             let _ = app_bg.emit("clips-changed", &clip_path_str);
+            let _permit = PrewarmPermit::acquire();
             prewarm_clip_cache_with_thumb_cb(
                 &remux_path,
                 &clip_folder,
@@ -1216,10 +1298,9 @@ pub async fn prebake_export(
     signature: String,
 ) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
-    let Ok(orig_input) = validate_path_in_roots(Path::new(&req.input_path), &[clip_folder.clone()], true) else {
-        return Ok(());
-    };
-    let Ok(orig_output) = validate_path_in_roots(Path::new(&req.output_path), &[clip_folder], false) else {
+    let Ok((orig_input, orig_output)) =
+        validate_export_paths(&req.input_path, &req.output_path, &clip_folder)
+    else {
         return Ok(());
     };
     if normalize_path_key(&orig_input) != normalize_path_key(&orig_output) || !orig_input.exists() {
@@ -1348,11 +1429,11 @@ pub async fn export_clip(
     state.export_cancel.store(false, Ordering::SeqCst);
     let cancel_flag = Arc::clone(&state.export_cancel);
 
-    let orig_input = validate_path_in_roots(Path::new(&req.input_path), &[clip_folder.clone()], true)
-        .map_err(|e| e.to_string())?;
-    let orig_output = PathBuf::from(&req.output_path);
+    let (orig_input, orig_output) =
+        validate_export_paths(&req.input_path, &req.output_path, &clip_folder)?;
     let in_place = normalize_path_key(&orig_input) == normalize_path_key(&orig_output);
     req.input_path = orig_input.to_string_lossy().to_string();
+    req.output_path = orig_output.to_string_lossy().to_string();
 
     // Fast path: check if an exact matching background pre-bake is ready or in-flight!
     if in_place {

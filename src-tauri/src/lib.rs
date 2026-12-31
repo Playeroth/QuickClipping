@@ -9,7 +9,7 @@ use capture::CaptureEngine;
 use commands::AppState;
 use config::{AppSettings, WindowState, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -19,6 +19,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 struct SavedWindowState {
     state: Mutex<WindowState>,
     save_gen: AtomicU64,
+    saver_running: AtomicBool,
 }
 
 pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
@@ -88,6 +89,7 @@ pub fn run() {
     let initial_window_state = Arc::new(SavedWindowState {
         state: Mutex::new(WindowState::load_default()),
         save_gen: AtomicU64::new(0),
+        saver_running: AtomicBool::new(false),
     });
 
     tauri::Builder::default()
@@ -99,19 +101,30 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
+            let origin_header = req
+                .headers()
+                .get(http::header::ORIGIN)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
             if req.method() == http::Method::OPTIONS {
-                let resp = http::Response::builder()
-                    .status(http::StatusCode::NO_CONTENT)
-                    .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                    .header(http::header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-                    .header(http::header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
-                    .header(
-                        http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                        "Content-Range, Content-Length, Accept-Ranges",
-                    )
-                    .body(Vec::new())
-                    .unwrap();
-                responder.respond(resp);
+                let mut builder = http::Response::builder()
+                    .header(http::header::VARY, "Origin");
+                if let Some(origin) =
+                    crate::media::protocol::allowed_cors_origin(origin_header.as_deref())
+                {
+                    builder = builder
+                        .status(http::StatusCode::NO_CONTENT)
+                        .header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin)
+                        .header(http::header::ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+                        .header(http::header::ACCESS_CONTROL_ALLOW_HEADERS, "Range, Content-Type")
+                        .header(
+                            http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                            "Content-Range, Content-Length, Accept-Ranges",
+                        );
+                } else {
+                    builder = builder.status(http::StatusCode::FORBIDDEN);
+                }
+                responder.respond(builder.body(Vec::new()).unwrap());
                 return;
             }
             let app = ctx.app_handle().clone();
@@ -134,10 +147,11 @@ pub fn run() {
                     PathBuf::from(folder)
                 };
                 let roots = vec![clip_folder];
-                let resp = crate::media::protocol::serve_media_request_with_method(
+                let resp = crate::media::protocol::serve_media_request_full(
                     is_head,
                     &uri_pq,
                     range_header.as_deref(),
+                    origin_header.as_deref(),
                     &roots,
                 );
                 responder.respond(resp);
@@ -270,14 +284,24 @@ pub fn run() {
                             }
                         }
                         if changed {
-                            let my_gen = win_state.save_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                            std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(400));
-                                if win_state.save_gen.load(Ordering::SeqCst) == my_gen {
-                                    let snapshot = *win_state.state.lock().unwrap();
-                                    let _ = snapshot.save_default();
-                                }
-                            });
+                            win_state.save_gen.fetch_add(1, Ordering::SeqCst);
+                            if !win_state.saver_running.swap(true, Ordering::SeqCst) {
+                                std::thread::spawn(move || loop {
+                                    let target_gen = win_state.save_gen.load(Ordering::SeqCst);
+                                    std::thread::sleep(std::time::Duration::from_millis(400));
+                                    if win_state.save_gen.load(Ordering::SeqCst) == target_gen {
+                                        let snapshot = *win_state.state.lock().unwrap();
+                                        let _ = snapshot.save_default();
+                                        win_state.saver_running.store(false, Ordering::SeqCst);
+                                        if win_state.save_gen.load(Ordering::SeqCst) != target_gen
+                                            && !win_state.saver_running.swap(true, Ordering::SeqCst)
+                                        {
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                });
+                            }
                         }
                     }
                     tauri::WindowEvent::CloseRequested { api, .. } => {

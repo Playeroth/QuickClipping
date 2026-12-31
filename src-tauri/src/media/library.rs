@@ -176,7 +176,7 @@ struct ProbeCacheEntry {
 
 pub fn clip_cache_key(path: &Path, size_bytes: u64, modified_ms: u64) -> String {
     let mut h = DefaultHasher::new();
-    path.to_string_lossy().to_ascii_lowercase().hash(&mut h);
+    strip_verbatim_prefix(path).to_ascii_lowercase().hash(&mut h);
     size_bytes.hash(&mut h);
     modified_ms.hash(&mut h);
     format!("{:016x}", h.finish())

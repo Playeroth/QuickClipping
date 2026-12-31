@@ -16,7 +16,7 @@ fn default_back_hotkey() -> String {
 }
 
 fn default_launch_on_startup() -> bool {
-    true
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -67,7 +67,7 @@ impl Default for AppSettings {
             mic_enabled: true,
             mic_device_id: None,
             buffer_on_startup: true,
-            launch_on_startup: true,
+            launch_on_startup: false,
         }
     }
 }
@@ -267,12 +267,16 @@ pub fn resolve_sidecar_binary(base_name: &str) -> PathBuf {
         }
     }
 
-    // Dev / cargo test fallback relative to CARGO_MANIFEST_DIR
-    let manifest_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("binaries")
-        .join(&target_name);
-    if manifest_bin.exists() {
-        return manifest_bin;
+    // Dev / cargo test fallback relative to CARGO_MANIFEST_DIR (excluded from release builds
+    // so the builder's local filesystem path is never embedded in distributed binaries).
+    #[cfg(any(debug_assertions, test))]
+    {
+        let manifest_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(&target_name);
+        if manifest_bin.exists() {
+            return manifest_bin;
+        }
     }
 
     PathBuf::from(plain_name)
@@ -343,5 +347,17 @@ mod tests {
         let ffprobe = resolve_sidecar_binary("ffprobe");
         assert!(ffmpeg.exists(), "expected ffmpeg sidecar at {:?}", ffmpeg);
         assert!(ffprobe.exists(), "expected ffprobe sidecar at {:?}", ffprobe);
+    }
+
+    #[test]
+    fn test_default_launch_on_startup_is_disabled() {
+        assert!(!AppSettings::default().launch_on_startup);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("no_startup_field.json");
+        let mut val = serde_json::to_value(AppSettings::default()).unwrap();
+        val.as_object_mut().unwrap().remove("launchOnStartup");
+        fs::write(&path, serde_json::to_string(&val).unwrap()).unwrap();
+        let loaded = AppSettings::load_from_path(&path).unwrap();
+        assert!(!loaded.launch_on_startup);
     }
 }
