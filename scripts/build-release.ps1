@@ -81,7 +81,177 @@ New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 $OutExe = Join-Path $ReleaseDir "QuickClipping.exe"
 Copy-Item -Path $BuiltExe -Destination $OutExe -Force
 
-foreach ($doc in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+# Determine whether the repo defines a custom Windows .ico (matching build.rs / tauri-build).
+$TauriConfPath = Join-Path $RepoRoot "src-tauri\tauri.conf.json"
+$IconRel = "icons/icon.ico"
+if (Test-Path $TauriConfPath) {
+    $TauriConf = Get-Content -Path $TauriConfPath -Raw | ConvertFrom-Json
+    if ($TauriConf.bundle -and $TauriConf.bundle.icon) {
+        $FirstIco = @($TauriConf.bundle.icon) | Where-Object { ($_ -is [string]) -and $_.EndsWith(".ico") } | Select-Object -First 1
+        if ($FirstIco) {
+            $IconRel = $FirstIco
+        }
+    }
+}
+$CustomIconPath = if ([System.IO.Path]::IsPathRooted($IconRel)) {
+    $IconRel
+} else {
+    Join-Path (Join-Path $RepoRoot "src-tauri") $IconRel
+}
+if (-not (Test-Path -Path $CustomIconPath -PathType Leaf)) {
+    Write-Host "No custom app icon configured; stripping placeholder RT_ICON/RT_GROUP_ICON resources from QuickClipping.exe..."
+    if (-not ("QcPeResourceStripper" -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class QcPeResourceStripper {
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    private const uint LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x00000020;
+    private const int ERROR_RESOURCE_DATA_NOT_FOUND = 1812;
+    private const int ERROR_RESOURCE_TYPE_NOT_FOUND = 1813;
+    private const int ERROR_RESOURCE_NAME_NOT_FOUND = 1814;
+    private const int ERROR_RESOURCE_LANG_NOT_FOUND = 1815;
+    private static readonly IntPtr RT_ICON = new IntPtr(3);
+    private static readonly IntPtr RT_GROUP_ICON = new IntPtr(14);
+
+    private delegate bool EnumResNameDelegate(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, IntPtr lParam);
+    private delegate bool EnumResLangDelegate(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, ushort wIDLanguage, IntPtr lParam);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeLibrary(IntPtr hModule);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool EnumResourceNamesW(IntPtr hModule, IntPtr lpszType, EnumResNameDelegate lpEnumFunc, IntPtr lParam);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool EnumResourceLanguagesW(IntPtr hModule, IntPtr lpszType, IntPtr lpszName, EnumResLangDelegate lpEnumFunc, IntPtr lParam);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern IntPtr BeginUpdateResourceW(string pFileName, bool bDeleteExistingResources);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern bool UpdateResourceW(IntPtr hUpdate, IntPtr lpType, IntPtr lpName, ushort wLanguage, IntPtr lpData, uint cbData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool EndUpdateResourceW(IntPtr hUpdate, bool fDiscard);
+
+    private sealed class ResEntry {
+        public IntPtr Type;
+        public string NameStr;
+        public IntPtr NameId;
+        public ushort Lang;
+    }
+
+    private static bool IsIntResource(IntPtr ptr) {
+        return ((ulong)ptr.ToInt64() >> 16) == 0;
+    }
+
+    private static List<ResEntry> ListEntries(string path, IntPtr type) {
+        List<ResEntry> entries = new List<ResEntry>();
+        IntPtr hMod = LoadLibraryExW(path, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        if (hMod == IntPtr.Zero) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadLibraryExW failed");
+        }
+        try {
+            int langEnumError = 0;
+            EnumResNameDelegate nameCb = delegate(IntPtr mod, IntPtr t, IntPtr name, IntPtr param) {
+                bool isInt = IsIntResource(name);
+                string nameStr = isInt ? null : Marshal.PtrToStringUni(name);
+                EnumResLangDelegate langCb = delegate(IntPtr mod2, IntPtr t2, IntPtr n2, ushort lang, IntPtr p2) {
+                    ResEntry e = new ResEntry();
+                    e.Type = t;
+                    e.NameStr = nameStr;
+                    e.NameId = isInt ? name : IntPtr.Zero;
+                    e.Lang = lang;
+                    entries.Add(e);
+                    return true;
+                };
+                if (!EnumResourceLanguagesW(mod, t, name, langCb, IntPtr.Zero)) {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err != ERROR_RESOURCE_DATA_NOT_FOUND && err != ERROR_RESOURCE_NAME_NOT_FOUND && err != ERROR_RESOURCE_LANG_NOT_FOUND) {
+                        langEnumError = err;
+                        return false;
+                    }
+                }
+                return true;
+            };
+            bool ok = EnumResourceNamesW(hMod, type, nameCb, IntPtr.Zero);
+            if (langEnumError != 0) {
+                throw new Win32Exception(langEnumError, "EnumResourceLanguagesW failed");
+            }
+            if (!ok) {
+                int err = Marshal.GetLastWin32Error();
+                if (err != ERROR_RESOURCE_DATA_NOT_FOUND && err != ERROR_RESOURCE_TYPE_NOT_FOUND && err != ERROR_RESOURCE_NAME_NOT_FOUND) {
+                    throw new Win32Exception(err, "EnumResourceNamesW failed");
+                }
+            }
+        } finally {
+            FreeLibrary(hMod);
+        }
+        return entries;
+    }
+
+    public static int StripIcons(string exePath) {
+        List<ResEntry> targets = new List<ResEntry>();
+        targets.AddRange(ListEntries(exePath, RT_ICON));
+        targets.AddRange(ListEntries(exePath, RT_GROUP_ICON));
+        if (targets.Count == 0) {
+            return 0;
+        }
+        IntPtr hUpd = BeginUpdateResourceW(exePath, false);
+        if (hUpd == IntPtr.Zero) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "BeginUpdateResourceW failed");
+        }
+        bool finalized = false;
+        try {
+            foreach (ResEntry e in targets) {
+                IntPtr namePtr = IntPtr.Zero;
+                bool alloc = false;
+                try {
+                    if (e.NameStr != null) {
+                        namePtr = Marshal.StringToHGlobalUni(e.NameStr);
+                        alloc = true;
+                    } else {
+                        namePtr = e.NameId;
+                    }
+                    if (!UpdateResourceW(hUpd, e.Type, namePtr, e.Lang, IntPtr.Zero, 0)) {
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "UpdateResourceW failed");
+                    }
+                } finally {
+                    if (alloc && namePtr != IntPtr.Zero) {
+                        Marshal.FreeHGlobal(namePtr);
+                    }
+                }
+            }
+            finalized = true;
+            if (!EndUpdateResourceW(hUpd, false)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "EndUpdateResourceW failed");
+            }
+        } finally {
+            if (!finalized) {
+                EndUpdateResourceW(hUpd, true);
+            }
+        }
+        int remaining = ListEntries(exePath, RT_ICON).Count + ListEntries(exePath, RT_GROUP_ICON).Count;
+        if (remaining != 0) {
+            throw new InvalidOperationException("Expected 0 icon resources after stripping, found " + remaining);
+        }
+        return targets.Count;
+    }
+}
+"@
+    }
+    $StrippedCount = [QcPeResourceStripper]::StripIcons($OutExe)
+    Write-Host "Stripped $StrippedCount placeholder icon resource(s); verified 0 remaining."
+}
+
+foreach ($doc in @("LICENSE", "THIRD_PARTY_NOTICES.md", "GPL-3.0.txt")) {
     $DocPath = Join-Path $RepoRoot $doc
     if (-not (Test-Path $DocPath)) {
         throw "Required release documentation file missing: $DocPath"
@@ -129,7 +299,8 @@ $ZipItems = @(
     (Join-Path $ReleaseDir "ffmpeg.exe"),
     (Join-Path $ReleaseDir "ffprobe.exe"),
     (Join-Path $ReleaseDir "LICENSE"),
-    (Join-Path $ReleaseDir "THIRD_PARTY_NOTICES.md")
+    (Join-Path $ReleaseDir "THIRD_PARTY_NOTICES.md"),
+    (Join-Path $ReleaseDir "GPL-3.0.txt")
 )
 Compress-Archive -Path $ZipItems -DestinationPath $ZipPath -Force
 

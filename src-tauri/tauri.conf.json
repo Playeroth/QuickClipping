@@ -33,7 +33,11 @@
     "active": true,
     "publisher": "Playeroth",
     "targets": ["nsis"],
-    "icon": ["icons/icon.png", "icons/icon.ico"],
-    "externalBin": ["binaries/ffmpeg", "binaries/ffprobe"]
+    "externalBin": ["binaries/ffmpeg", "binaries/ffprobe"],
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../GPL-3.0.txt": "GPL-3.0.txt"
+    }
   }
 }

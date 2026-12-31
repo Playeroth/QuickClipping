@@ -432,6 +432,168 @@ pub fn focus_main_window(app: &AppHandle) {
     }
 }
 
+/// Loads Windows' built-in generic default application icon (`IDI_APPLICATION`) as RGBA pixels.
+/// Used when no custom app icon is bundled so the tray and window never show generated art or an
+/// invisible blank placeholder.
+pub fn load_windows_default_app_icon() -> Option<tauri::image::Image<'static>> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetIconInfo, GetSystemMetrics, LoadImageW, HICON, ICONINFO, IDI_APPLICATION,
+            IMAGE_ICON, LR_SHARED, SM_CXICON, SM_CYICON,
+        };
+
+        struct BitmapGuard(HBITMAP);
+        impl Drop for BitmapGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(self.0 .0));
+                    }
+                }
+            }
+        }
+
+        struct DcGuard(windows::Win32::Graphics::Gdi::HDC);
+        impl Drop for DcGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = DeleteDC(self.0);
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            let cx = GetSystemMetrics(SM_CXICON);
+            let cy = GetSystemMetrics(SM_CYICON);
+            let req_w = if cx > 0 { cx } else { 32 };
+            let req_h = if cy > 0 { cy } else { 32 };
+
+            let handle = LoadImageW(
+                None,
+                IDI_APPLICATION,
+                IMAGE_ICON,
+                req_w,
+                req_h,
+                LR_SHARED,
+            )
+            .ok()?;
+            let hicon = HICON(handle.0);
+
+            let mut info = ICONINFO::default();
+            GetIconInfo(hicon, &mut info).ok()?;
+            let mask_guard = BitmapGuard(info.hbmMask);
+            let color_guard = BitmapGuard(info.hbmColor);
+            if color_guard.0.is_invalid() {
+                return None;
+            }
+
+            let mut bm = BITMAP::default();
+            if GetObjectW(
+                HGDIOBJ(color_guard.0 .0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some(&mut bm as *mut _ as *mut std::ffi::c_void),
+            ) == 0
+            {
+                return None;
+            }
+            let width = bm.bmWidth;
+            let height_u32 = bm.bmHeight.unsigned_abs();
+            if width <= 0 || height_u32 == 0 || height_u32 > i32::MAX as u32 {
+                return None;
+            }
+            let height = height_u32 as i32;
+            let byte_len = (width as usize)
+                .checked_mul(height_u32 as usize)
+                .and_then(|n| n.checked_mul(4))?;
+
+            let dc = DcGuard(CreateCompatibleDC(None));
+            if dc.0.is_invalid() {
+                return None;
+            }
+
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height; // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+
+            let mut bgra = vec![0u8; byte_len];
+            let copied = GetDIBits(
+                dc.0,
+                color_guard.0,
+                0,
+                height as u32,
+                Some(bgra.as_mut_ptr() as *mut std::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            if copied != height {
+                return None;
+            }
+
+            if !mask_guard.0.is_invalid()
+                && bgra.chunks_exact(4).all(|px| px[3] == 0)
+            {
+                let mut mask_bm = BITMAP::default();
+                let mask_dims_ok = GetObjectW(
+                    HGDIOBJ(mask_guard.0 .0),
+                    std::mem::size_of::<BITMAP>() as i32,
+                    Some(&mut mask_bm as *mut _ as *mut std::ffi::c_void),
+                ) != 0
+                    && mask_bm.bmWidth == width
+                    && mask_bm.bmHeight.unsigned_abs() == height_u32;
+                if mask_dims_ok {
+                    let mut mask_bmi = BITMAPINFO::default();
+                    mask_bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+                    mask_bmi.bmiHeader.biWidth = width;
+                    mask_bmi.bmiHeader.biHeight = -height; // top-down
+                    mask_bmi.bmiHeader.biPlanes = 1;
+                    mask_bmi.bmiHeader.biBitCount = 32;
+                    mask_bmi.bmiHeader.biCompression = BI_RGB.0;
+
+                    let mut mask_bgra = vec![0u8; byte_len];
+                    let mask_copied = GetDIBits(
+                        dc.0,
+                        mask_guard.0,
+                        0,
+                        height_u32,
+                        Some(mask_bgra.as_mut_ptr() as *mut std::ffi::c_void),
+                        &mut mask_bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    if mask_copied == height {
+                        for (px, mask_px) in bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
+                            px[3] = if mask_px[0] == 0 { 0xFF } else { 0 };
+                        }
+                    }
+                }
+            }
+
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Some(tauri::image::Image::new_owned(
+                bgra,
+                width as u32,
+                height as u32,
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -482,5 +644,14 @@ mod tests {
 
         let out = output_managed(&mut cmd).unwrap();
         assert!(out.status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_load_windows_default_app_icon_returns_rgba() {
+        let icon = load_windows_default_app_icon().expect("IDI_APPLICATION should load");
+        assert!(icon.width() > 0 && icon.height() > 0);
+        assert_eq!(icon.rgba().len(), (icon.width() * icon.height() * 4) as usize);
+        assert!(icon.rgba().chunks_exact(4).any(|px| px[3] > 0));
     }
 }

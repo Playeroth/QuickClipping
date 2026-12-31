@@ -20,6 +20,18 @@ struct SavedWindowState {
     state: Mutex<WindowState>,
     save_gen: AtomicU64,
     saver_running: AtomicBool,
+    tray_available: AtomicBool,
+}
+
+fn shutdown_app_cleanup(app_handle: &AppHandle) {
+    let win_st = app_handle.state::<Arc<SavedWindowState>>();
+    let snapshot = *win_st.state.lock().unwrap();
+    let _ = snapshot.save_default();
+    let st = app_handle.state::<AppState>();
+    st.export_cancel.store(true, Ordering::SeqCst);
+    st.prebake.lock().unwrap().clear();
+    st.capture.lock().unwrap().stop();
+    commands::drain_pending_remuxes_on_exit();
 }
 
 pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
@@ -90,6 +102,7 @@ pub fn run() {
         state: Mutex::new(WindowState::load_default()),
         save_gen: AtomicU64::new(0),
         saver_running: AtomicBool::new(false),
+        tray_available: AtomicBool::new(false),
     });
 
     tauri::Builder::default()
@@ -168,8 +181,18 @@ pub fn run() {
             let exit_item = MenuItem::with_id(handle, "exit", "Exit", true, None::<&str>)?;
             let menu = Menu::with_items(handle, &[&open_item, &clip_item, &exit_item])?;
 
-            if let Some(icon) = app.default_window_icon().cloned() {
-                let _ = TrayIconBuilder::new()
+            // When no custom icon is bundled, fall back to Windows' built-in generic app icon
+            // so close-to-tray keeps working without any generated artwork.
+            #[cfg(has_app_icon)]
+            let tray_icon = app
+                .default_window_icon()
+                .cloned()
+                .or_else(sys::load_windows_default_app_icon);
+            #[cfg(not(has_app_icon))]
+            let tray_icon = sys::load_windows_default_app_icon();
+
+            if let Some(icon) = tray_icon.clone() {
+                let tray_res = TrayIconBuilder::new()
                     .icon(icon)
                     .menu(&menu)
                     .show_menu_on_left_click(false)
@@ -186,14 +209,7 @@ pub fn run() {
                         "exit" => {
                             let app_clone = app_handle.clone();
                             std::thread::spawn(move || {
-                                let win_st = app_clone.state::<Arc<SavedWindowState>>();
-                                let snapshot = *win_st.state.lock().unwrap();
-                                let _ = snapshot.save_default();
-                                let st = app_clone.state::<AppState>();
-                                st.export_cancel.store(true, Ordering::SeqCst);
-                                st.prebake.lock().unwrap().clear();
-                                st.capture.lock().unwrap().stop();
-                                commands::drain_pending_remuxes_on_exit();
+                                shutdown_app_cleanup(&app_clone);
                                 app_clone.exit(0);
                             });
                         }
@@ -210,13 +226,33 @@ pub fn run() {
                         }
                     })
                     .build(app);
+                let ok = tray_res.is_ok();
+                if !ok {
+                    eprintln!("[QuickClipping] System tray unavailable; closing window will exit");
+                }
+                handle
+                    .state::<Arc<SavedWindowState>>()
+                    .tray_available
+                    .store(ok, Ordering::SeqCst);
+            } else {
+                eprintln!("[QuickClipping] No icon available for system tray; closing window will exit");
             }
 
             let _ = register_hotkeys(handle, &settings);
             config::sync_windows_startup_entry(settings.launch_on_startup);
 
             let start_minimized = std::env::args().any(|a| a == "--minimized");
+            let tray_available = handle
+                .state::<Arc<SavedWindowState>>()
+                .tray_available
+                .load(Ordering::SeqCst);
             if let Some(w) = handle.get_webview_window("main") {
+                // Ensure the window/taskbar always displays Windows' built-in generic app icon
+                // when no custom icon is bundled (avoiding any transparent placeholder in dev).
+                #[cfg(not(has_app_icon))]
+                if let Some(icon) = tray_icon {
+                    let _ = w.set_icon(icon);
+                }
                 // Restore persisted window size (clamped to current monitor logical bounds)
                 let saved = *handle.state::<Arc<SavedWindowState>>().state.lock().unwrap();
                 let mut target_w = saved.width as f64;
@@ -232,7 +268,7 @@ pub fn run() {
                     }
                 }
                 let _ = w.set_size(Size::Logical(LogicalSize::new(target_w, target_h)));
-                if start_minimized {
+                if start_minimized && tray_available {
                     // When auto-launched by Windows at login (`--minimized`), stay hidden in the System Tray
                     let _ = w.hide();
                 } else if saved.maximized {
@@ -306,11 +342,15 @@ pub fn run() {
                     }
                     tauri::WindowEvent::CloseRequested { api, .. } => {
                         let win_state = window.state::<Arc<SavedWindowState>>();
-                        let snapshot = *win_state.state.lock().unwrap();
-                        let _ = snapshot.save_default();
-                        let _ = window.emit("window-hidden-to-tray", ());
-                        api.prevent_close();
-                        let _ = window.hide();
+                        if win_state.tray_available.load(Ordering::SeqCst) {
+                            let snapshot = *win_state.state.lock().unwrap();
+                            let _ = snapshot.save_default();
+                            let _ = window.emit("window-hidden-to-tray", ());
+                            api.prevent_close();
+                            let _ = window.hide();
+                        } else {
+                            shutdown_app_cleanup(window.app_handle());
+                        }
                     }
                     _ => {}
                 }
