@@ -12,7 +12,7 @@ pub enum ConfigError {
 }
 
 fn default_back_hotkey() -> String {
-    "Shift".to_string()
+    "Escape".to_string()
 }
 
 fn default_launch_on_startup() -> bool {
@@ -359,5 +359,17 @@ mod tests {
         fs::write(&path, serde_json::to_string(&val).unwrap()).unwrap();
         let loaded = AppSettings::load_from_path(&path).unwrap();
         assert!(!loaded.launch_on_startup);
+    }
+
+    #[test]
+    fn test_default_back_hotkey_is_escape() {
+        assert_eq!(AppSettings::default().back_hotkey, "Escape");
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("no_back_hotkey_field.json");
+        let mut val = serde_json::to_value(AppSettings::default()).unwrap();
+        val.as_object_mut().unwrap().remove("backHotkey");
+        fs::write(&path, serde_json::to_string(&val).unwrap()).unwrap();
+        let loaded = AppSettings::load_from_path(&path).unwrap();
+        assert_eq!(loaded.back_hotkey, "Escape");
     }
 }

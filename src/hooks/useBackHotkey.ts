@@ -8,8 +8,9 @@ interface UseBackHotkeyOptions {
 }
 
 /**
- * Shared Backwards-navigation hotkey hook (default `Shift`, solo tap on keyup,
- * or any configured single key on keydown) used by Editor and Settings.
+ * Shared Backwards-navigation hotkey hook (default `Escape` on keydown,
+ * optional solo `Shift` tap on keyup, or any configured single key on keydown)
+ * used by Editor and Settings.
  */
 export function useBackHotkey({
   hotkey,
@@ -38,7 +39,7 @@ export function useBackHotkey({
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (isEditableTarget(e.target)) return;
-      if (allowEscape && e.key === "Escape") {
+      if (allowEscape && e.key === "Escape" && !e.repeat) {
         e.preventDefault();
         e.stopImmediatePropagation();
         onTriggerRef.current();
@@ -55,6 +56,7 @@ export function useBackHotkey({
       if (
         normalizedBack &&
         e.key.toLowerCase() === normalizedBack &&
+        !e.repeat &&
         !e.ctrlKey &&
         !e.altKey &&
         !e.metaKey

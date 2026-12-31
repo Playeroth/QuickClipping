@@ -57,7 +57,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   clip,
   isPending = false,
   pendingError = null,
-  backHotkey = "Shift",
+  backHotkey = "Escape",
   initialPoster = null,
   initialTime = 0,
   initialExportResult = null,
@@ -361,8 +361,16 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
   }, [pause]);
 
-  // Backwards hotkey (default Shift) returns to Clips view
-  useBackHotkey({ hotkey: backHotkey, onTrigger: onBack });
+  // Backwards hotkey (default Escape) returns to Clips view; let local Escape handlers win first
+  const escapeHandledLocally =
+    (dragState !== null && dragState.kind !== "playhead") ||
+    zoomedPreview ||
+    overlayMode !== "none";
+  useBackHotkey({
+    hotkey: backHotkey,
+    onTrigger: onBack,
+    enabled: !(backHotkey.trim().toLowerCase() === "escape" && escapeHandledLocally),
+  });
 
   // Editor keyboard shortcuts: Space (Play/Pause), W (Split), S (Delete all blanks), Q/E (Trim), D/Del (Delete), Ctrl+Z (Undo)
   const latestKeyStateRef = useRef({

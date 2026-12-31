@@ -87,7 +87,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
     };
   }, [recordingField]);
 
-  // Support Backwards hotkey (default Shift) to close Settings when not typing or recording a bind
+  // Support Backwards hotkey (default Escape) to close Settings when not typing or recording a bind
   useBackHotkey({
     hotkey: draft.backHotkey,
     onTrigger: onClose,

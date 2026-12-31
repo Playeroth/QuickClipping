@@ -363,7 +363,7 @@ export const App: React.FC = () => {
         clip={editingContext.clip}
         isPending={Boolean(editingContext.isPending)}
         pendingError={editingContext.pendingError ?? null}
-        backHotkey={settings?.backHotkey ?? "Shift"}
+        backHotkey={settings?.backHotkey ?? "Escape"}
         initialPoster={editingContext.poster ?? null}
         initialTime={editingContext.initialTime ?? 0}
         initialExportResult={editingContext.initialExportResult ?? null}
