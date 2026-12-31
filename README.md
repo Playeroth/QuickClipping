@@ -5,7 +5,7 @@ However Medal is bloated, has network i dont want, and its slow. I clip, takes 6
 **QuickClipping** aims for speed, ease and efficiency. On Clipping, it instantly loads the clip, you can press another bind to open the editor immediatelly. Editing is meant to be quick, and once you want to export, it simply re-edits the own clip, instead of exporting the whole clip again. That way, you have basically instant clip & edit. Are you in middle of a gameplay and want to clip & edit? you can and should be able with this tool.
 
 ### Disclaimer:
-LLM is used as assist on the coding backend. Hud was initially created by LLM but i designed to change its obvious nonsenses and include shift the UI for better UX. ICON is created by me based on the visual of Clip & edit.
+LLM is used as assist on the coding backend. Hud was initially created by LLM but i designed to change its obvious nonsenses and include shift the UI for better UX. ICON(WIP) will be created by me based on the visual of Clip & edit.
 
 ## Requirements (Windows x64)
 
