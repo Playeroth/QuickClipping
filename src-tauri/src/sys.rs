@@ -424,8 +424,39 @@ pub fn replace_file_atomically_cancellable(
 }
 
 /// Unminimizes, shows, and focuses the main application window.
+/// Tells WebView2 to release caches while the UI is out of sight, and to go back to normal when it
+/// returns. Scripts and events keep running, so clip events are never missed in the tray.
+/// `visible` also stops rendering and flips `document.hidden`; older runtimes ignore the hint.
+pub fn set_webview_background(w: &tauri::WebviewWindow, background: bool, visible: bool) {
+    #[cfg(windows)]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use webview2_windows_core::Interface;
+        let _ = w.with_webview(move |wv| unsafe {
+            let controller = wv.controller();
+            let _ = controller.SetIsVisible(visible);
+            if let Ok(core) = controller
+                .CoreWebView2()
+                .and_then(|c| c.cast::<ICoreWebView2_19>())
+            {
+                let _ = core.SetMemoryUsageTargetLevel(if background {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+                } else {
+                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                });
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (w, background, visible);
+}
+
 pub fn focus_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        set_webview_background(&w, false, true);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();

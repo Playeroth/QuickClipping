@@ -10,6 +10,8 @@ import {
   Settings,
   Square,
   Trash2,
+  TriangleAlert,
+  X,
 } from "lucide-react";
 import {
   getClipPosterUrl,
@@ -46,6 +48,8 @@ interface ClipLibraryProps {
   pendingClips: PendingClip[];
   loading: boolean;
   status: CaptureStatus | null;
+  notice: string | null;
+  onDismissNotice: () => void;
   settings: AppSettings | null;
   hasCaptureBind: boolean;
   onRefresh: () => void | Promise<unknown>;
@@ -101,6 +105,8 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
   pendingClips,
   loading,
   status,
+  notice,
+  onDismissNotice,
   settings,
   hasCaptureBind,
   onRefresh,
@@ -360,6 +366,11 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
 
   const isBuffering = status?.state === "buffering" || status?.state === "recording";
   const isRecording = status?.state === "recording";
+  const captureWarning = !isBuffering
+    ? null
+    : status?.noVideoSignal
+      ? "No image from your display. Clips saved now will be black. Wake or unlock the screen."
+      : (status?.lastError ?? null);
   // Keep cacheVersion referenced so React re-renders saved preview frames on hover-out
   void cacheVersion;
 
@@ -380,7 +391,9 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                       : isRecording
                         ? "animate-pulse bg-red-500"
                         : isBuffering
-                          ? "bg-emerald-500"
+                          ? captureWarning
+                            ? "bg-amber-400"
+                            : "bg-emerald-500"
                           : "bg-zinc-600"
                   )}
                 />
@@ -452,6 +465,22 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
         </div>
       </header>
 
+      {captureWarning && (
+        <div role="alert" className={ui.banner.warning}>
+          <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1">{captureWarning}</span>
+        </div>
+      )}
+      {notice && (
+        <div role="alert" className={ui.banner.error}>
+          <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+          <span className="min-w-0 flex-1">{notice}</span>
+          <button onClick={onDismissNotice} className={ui.button.iconGhost} aria-label="Dismiss">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Search & Folder Toolbar */}
       <div className="flex items-center justify-between gap-3 px-5 py-3">
         <div className="relative max-w-sm flex-1">
@@ -486,9 +515,11 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
         {filtered.length === 0 && pendingClips.length === 0 ? (
           <div className="flex h-64 flex-col items-center justify-center rounded-panel border border-dashed border-zinc-800 bg-zinc-900/40 text-center">
             <Scissors className="h-8 w-8 text-zinc-600" />
-            <p className="mt-3 text-sm font-medium text-zinc-300">No clips yet</p>
+            <p className="mt-3 text-sm font-medium text-zinc-300">{query.trim() ? "No clips match your filter" : "No clips yet"}</p>
             <p className="mt-1 text-xs text-zinc-500">
-              {settings?.clipHotkey ? (
+              {query.trim() ? (
+                <>Try another name or clear the filter.</>
+              ) : settings?.clipHotkey ? (
                 <>
                   Press <Kbd>{settings.clipHotkey}</Kbd> anytime to save your last{" "}
                   {settings.replayBufferSecs}s from RAM, or click Record.

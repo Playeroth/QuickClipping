@@ -258,6 +258,8 @@ pub struct CaptureStatus {
     pub buffered_mb: f64,
     pub manual_recording_secs: f64,
     pub last_error: Option<String>,
+    /// Capture is running but Windows is not delivering desktop images (clips would be black).
+    pub no_video_signal: bool,
 }
 
 fn unique_clip_path(clip_dir: &std::path::Path, prefix: &str) -> PathBuf {
@@ -496,6 +498,7 @@ pub struct CaptureEngine {
     app_slots: Vec<Arc<AudioSlotState>>,
     session_start: Option<Instant>,
     last_error: Arc<Mutex<Option<String>>>,
+    no_video_signal: Arc<AtomicBool>,
     session: Option<RunningSession>,
 }
 
@@ -546,6 +549,7 @@ impl CaptureEngine {
             app_slots,
             session_start: None,
             last_error: Arc::new(Mutex::new(None)),
+            no_video_signal: Arc::new(AtomicBool::new(false)),
             session: None,
         }
     }
@@ -604,6 +608,8 @@ impl CaptureEngine {
             buffered_mb: (buffered_bytes as f64) / 1_000_000.0,
             manual_recording_secs: manual_secs,
             last_error: self.last_error.lock().unwrap().clone(),
+            no_video_signal: self.state != CaptureState::Idle
+                && self.no_video_signal.load(Ordering::Relaxed),
         }
     }
 
@@ -719,6 +725,8 @@ impl CaptureEngine {
                 let manual_sink = Arc::clone(&self.manual_video_sink);
                 let force_idr = Arc::clone(&self.force_manual_idr);
                 let alive = Arc::clone(&video_alive);
+                let no_signal = Arc::clone(&self.no_video_signal);
+                no_signal.store(false, Ordering::Relaxed);
                 let err_arc = Arc::clone(&self.last_error);
                 let (w, h, fps, bitrate, capture_cursor) = (
                     settings.width,
@@ -739,6 +747,7 @@ impl CaptureEngine {
                         force_idr,
                         alive,
                         err_arc,
+                        no_signal,
                         sf,
                         start_instant,
                     );
@@ -847,6 +856,7 @@ impl CaptureEngine {
                 let _ = h.join();
             }
             *self.last_error.lock().unwrap() = None;
+            self.no_video_signal.store(false, Ordering::Relaxed);
         }
 
         let id = Uuid::new_v4().simple().to_string();

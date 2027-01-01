@@ -271,6 +271,7 @@ pub fn run() {
                 if start_minimized && tray_available {
                     // When auto-launched by Windows at login (`--minimized`), stay hidden in the System Tray
                     let _ = w.hide();
+                    sys::set_webview_background(&w, true, false);
                 } else if saved.maximized {
                     let _ = w.maximize();
                 }
@@ -348,6 +349,9 @@ pub fn run() {
                             let _ = window.emit("window-hidden-to-tray", ());
                             api.prevent_close();
                             let _ = window.hide();
+                            if let Some(w) = window.app_handle().get_webview_window("main") {
+                                sys::set_webview_background(&w, true, false);
+                            }
                         } else {
                             shutdown_app_cleanup(window.app_handle());
                         }

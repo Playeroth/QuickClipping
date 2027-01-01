@@ -29,6 +29,9 @@ percent-encoding = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.58"
+# Must match the versions used by wry so `with_webview` COM types line up.
+webview2-com = "0.39"
+webview2-windows-core = { package = "windows-core", version = "0.62" }
 windows = { version = "0.58", features = [
     "implement",
     "Win32_Foundation",
@@ -63,3 +66,5 @@ tempfile = "3"
 [profile.release]
 strip = "symbols"
 debug = false
+lto = "fat"
+codegen-units = 1

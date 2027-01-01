@@ -12,11 +12,16 @@ import {
 import { ClipLibrary, type PendingClip } from "./components/ClipLibrary";
 import { QuickEditor } from "./components/QuickEditor";
 import { SettingsModal } from "./components/SettingsModal";
+import { isSameVisibleStatus } from "./utils/format";
 import { evictAudioBlob, prefetchClipAudioPreviews } from "./utils/audioPreviewCache";
 
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [status, setStatus] = useState<CaptureStatus | null>(null);
+  const applyStatus = useCallback((next: CaptureStatus) => {
+    setStatus((prev) => (isSameVisibleStatus(prev, next) ? prev : next));
+  }, []);
+  const [notice, setNotice] = useState<string | null>(null);
   const [clips, setClips] = useState<ClipInfo[]>([]);
   const [pendingClips, setPendingClips] = useState<PendingClip[]>([]);
   const [loading, setLoading] = useState(false);
@@ -64,17 +69,17 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     api.getSettings().then(setSettings).catch(() => {});
-    api.getCaptureStatus().then(setStatus).catch(() => {});
+    api.getCaptureStatus().then(applyStatus).catch(() => {});
     refreshClips().catch(() => {});
 
     const poll = setInterval(() => {
       if (document.hidden || editingOpenRef.current) return;
-      api.getCaptureStatus().then(setStatus).catch(() => {});
+      api.getCaptureStatus().then(applyStatus).catch(() => {});
     }, 1000);
 
     const onVisibilityChange = () => {
       if (!document.hidden && !editingOpenRef.current) {
-        api.getCaptureStatus().then(setStatus).catch(() => {});
+        api.getCaptureStatus().then(applyStatus).catch(() => {});
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -169,6 +174,7 @@ export const App: React.FC = () => {
           const oldest = failedByPendingIdRef.current.keys().next().value;
           if (oldest) failedByPendingIdRef.current.delete(oldest);
         }
+        setNotice(`Clip not saved: ${msg}`);
         setPendingClips((prev) => prev.filter((p) => p.id !== id));
         setEditingContext((prev) =>
           prev && prev.isPending && prev.pendingId === id
@@ -286,7 +292,7 @@ export const App: React.FC = () => {
       safeUnlisten(unlistenClips);
       safeUnlisten(unlistenOpenEditor);
     };
-  }, [refreshClips]);
+  }, [refreshClips, applyStatus]);
 
   // Ctrl+Z in main Clips library restores the most recently recycled clip
   useEffect(() => {
@@ -333,8 +339,9 @@ export const App: React.FC = () => {
       try {
         const next = await api.startBuffering();
         setStatus(next);
-      } catch {
-        setShowSettings(true);
+        setNotice(null);
+      } catch (e) {
+        setNotice(`Could not start the buffer: ${String(e)}`);
       }
     } else {
       try {
@@ -351,8 +358,8 @@ export const App: React.FC = () => {
       const next = await api.toggleManualRecording();
       setStatus(next);
       refreshClips().catch(() => {});
-    } catch {
-      // ignore; capture status updates via poll/error events
+    } catch (e) {
+      setNotice(`Recording failed: ${String(e)}`);
     }
   };
 
@@ -400,6 +407,8 @@ export const App: React.FC = () => {
         pendingClips={pendingClips}
         loading={loading}
         status={status}
+        notice={notice}
+        onDismissNotice={() => setNotice(null)}
         settings={settings}
         hasCaptureBind={hasCaptureBind}
         onRefresh={() => refreshClips().catch(() => {})}
@@ -456,7 +465,7 @@ export const App: React.FC = () => {
           onSave={async (next) => {
             const saved = await api.saveSettings(next);
             setSettings(saved);
-            api.getCaptureStatus().then(setStatus).catch(() => {});
+            api.getCaptureStatus().then(applyStatus).catch(() => {});
             await refreshClips();
           }}
           onClose={() => setShowSettings(false)}

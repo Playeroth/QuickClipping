@@ -27,6 +27,8 @@ export interface CaptureStatus {
   bufferedMb: number;
   manualRecordingSecs: number;
   lastError: string | null;
+  /** Capture runs but Windows delivers no desktop image, so clips would be black. */
+  noVideoSignal: boolean;
 }
 
 export interface AudioTrackInfo {

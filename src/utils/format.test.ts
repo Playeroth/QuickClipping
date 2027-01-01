@@ -3,6 +3,7 @@ import {
   evaluateMathExpression,
   formatDecimalMb,
   formatTime,
+  isSameVisibleStatus,
   matchesClipQuery,
 } from "./format";
 
@@ -21,6 +22,22 @@ describe("format utilities", () => {
     expect(matchesClipQuery(name, "18-12")).toBe(true);
     expect(matchesClipQuery(name, "clip 0139")).toBe(true);
     expect(matchesClipQuery(name, "99")).toBe(false);
+  });
+
+  it("skips status updates that would render the same", () => {
+    const base = {
+      state: "buffering" as const,
+      bufferedSecs: 150.1,
+      bufferedMb: 180.2,
+      manualRecordingSecs: 0,
+      lastError: null,
+      noVideoSignal: false,
+    };
+    expect(isSameVisibleStatus(null, base)).toBe(false);
+    expect(isSameVisibleStatus(base, { ...base, bufferedSecs: 150.3, bufferedMb: 180.4 })).toBe(true);
+    expect(isSameVisibleStatus(base, { ...base, bufferedSecs: 151 })).toBe(false);
+    expect(isSameVisibleStatus(base, { ...base, noVideoSignal: true })).toBe(false);
+    expect(isSameVisibleStatus(base, { ...base, lastError: "x" })).toBe(false);
   });
 
   it("evaluates math expressions safely", () => {

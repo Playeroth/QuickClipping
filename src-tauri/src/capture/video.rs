@@ -37,6 +37,29 @@ pub(crate) fn dxgi_retry_backoff_ms(consecutive_failures: u32) -> u64 {
     }
 }
 
+/// How long capture may run without a single desktop frame before it is reported to the user.
+/// DXGI normally delivers the full desktop on the first acquire, even when nothing moves.
+const NO_SIGNAL_GRACE: Duration = Duration::from_secs(3);
+
+/// Tracks whether the encoder is being fed real desktop frames or only the blank startup texture
+/// (display asleep, lock screen, duplication unavailable).
+#[derive(Default)]
+struct SignalMonitor {
+    waiting_since: Option<Instant>,
+}
+
+impl SignalMonitor {
+    /// Returns `true` when no desktop frame has arrived for at least `NO_SIGNAL_GRACE`.
+    fn update(&mut self, has_frame: bool, now: Instant) -> bool {
+        if has_frame {
+            self.waiting_since = None;
+            return false;
+        }
+        let since = *self.waiting_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= NO_SIGNAL_GRACE
+    }
+}
+
 /// Zero-copy GPU capture loop: DXGI Desktop Duplication -> VRAM `desktop_bgra_tex` ->
 /// `ID3D11VideoProcessor` (BT.709 Studio NV12 + GPU substream cursor) -> direct `NvencSession`
 /// (`nvEncodeAPI64.dll`) -> `H264GopRingBuffer`. Zero raw-frame RAM copies and zero FFmpeg processes.
@@ -53,6 +76,7 @@ pub fn run_video_nvenc_loop(
     force_manual_idr: Arc<AtomicBool>,
     video_alive: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    no_video_signal: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     start_instant: Instant,
 ) {
@@ -79,7 +103,12 @@ pub fn run_video_nvenc_loop(
     let mut consecutive_dxgi_failures: u32 = 0;
     let timer = super::HighResTimer::new();
 
+    let mut signal = SignalMonitor::default();
+
     while !stop_flag.load(Ordering::Relaxed) {
+        let has_frame = capturer.as_ref().is_some_and(|c| c.has_desktop_frame);
+        no_video_signal.store(signal.update(has_frame, Instant::now()), Ordering::Relaxed);
+
         // Initialize or recover D3D11 capturer + zero-copy NVENC session together
         if capturer.is_none() || encoder.is_none() {
             encoder = None;
@@ -358,6 +387,8 @@ struct D3d11DuplicationCapturer {
     target_width: u32,
     target_height: u32,
     cursor: CursorState,
+    /// Set once a presented desktop image has been copied into `desktop_bgra_tex`.
+    has_desktop_frame: bool,
 }
 
 /// Picks the primary desktop output using half-open coordinates (`left <= 0 < right`, `top <= 0 < bottom`),
@@ -630,6 +661,7 @@ impl D3d11DuplicationCapturer {
                 target_width,
                 target_height,
                 cursor: CursorState::default(),
+                has_desktop_frame: false,
             })
         }
     }
@@ -1122,6 +1154,7 @@ impl D3d11DuplicationCapturer {
                     if let Ok(bgra_tex) = res.cast::<ID3D11Texture2D>() {
                         if let Some(ref dst) = self.desktop_bgra_tex {
                             self.context.CopyResource(dst, &bgra_tex);
+                            self.has_desktop_frame = true;
                             changed = true;
                         }
                     }
@@ -1447,6 +1480,19 @@ mod tests {
             context.Unmap(&staging_tex, 0);
             y
         }
+    }
+
+    #[test]
+    fn test_signal_monitor_reports_only_after_grace_and_recovers() {
+        let t0 = Instant::now();
+        let mut m = SignalMonitor::default();
+        assert!(!m.update(false, t0));
+        assert!(!m.update(false, t0 + NO_SIGNAL_GRACE - Duration::from_millis(1)));
+        assert!(m.update(false, t0 + NO_SIGNAL_GRACE));
+        assert!(!m.update(true, t0 + NO_SIGNAL_GRACE * 2));
+        // A later outage gets its own full grace period
+        assert!(!m.update(false, t0 + NO_SIGNAL_GRACE * 3));
+        assert!(m.update(false, t0 + NO_SIGNAL_GRACE * 4));
     }
 
     #[test]

@@ -1,3 +1,5 @@
+import type { CaptureStatus } from "../types/ipc";
+
 export function formatTime(secs: number): string {
   if (!Number.isFinite(secs) || secs < 0) return "0:00.0";
   const totalTenths = Math.round(secs * 10);
@@ -46,6 +48,19 @@ export function formatRelativeDate(ms: number): string {
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+/** True when two statuses render identically, so the 1 s poll can skip a re-render. */
+export function isSameVisibleStatus(a: CaptureStatus | null, b: CaptureStatus): boolean {
+  return (
+    a !== null &&
+    a.state === b.state &&
+    a.lastError === b.lastError &&
+    a.noVideoSignal === b.noVideoSignal &&
+    Math.round(a.bufferedSecs) === Math.round(b.bufferedSecs) &&
+    a.bufferedMb.toFixed(0) === b.bufferedMb.toFixed(0) &&
+    Math.floor(a.manualRecordingSecs) === Math.floor(b.manualRecordingSecs)
+  );
 }
 
 /**
