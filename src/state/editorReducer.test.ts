@@ -10,7 +10,6 @@ import {
   getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
-  windowAround,
 } from "./editorReducer";
 
 describe("editorReducer", () => {
@@ -211,16 +210,9 @@ describe("editorReducer", () => {
   });
 });
 
-describe("one-key keep window", () => {
+describe("kept piece moved along the clip", () => {
   const keep = (s: ReturnType<typeof createInitialEditorState>, start: number, end: number) =>
     editorReducer(s, { type: "KEEP_WINDOW", start, end });
-
-  it("places two thirds before the playhead and stays inside the clip", () => {
-    expect(windowAround(60, 15, 120)).toEqual({ start: 50, end: 65 });
-    expect(windowAround(2, 15, 120)).toEqual({ start: 0, end: 15 });
-    expect(windowAround(119, 15, 120)).toEqual({ start: 105, end: 120 });
-    expect(windowAround(3, 15, 8)).toEqual({ start: 0, end: 8 });
-  });
 
   it("keeps only the window, can move or grow, and undoes in one step", () => {
     const initial = createInitialEditorState(120);

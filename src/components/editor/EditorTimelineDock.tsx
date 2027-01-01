@@ -49,7 +49,6 @@ interface EditorTimelineDockProps {
   onClearZoomOverlays: () => void;
   onToggleCutoutMode: () => void;
   onClearCutouts: () => void;
-  onKeepAround: (seconds: number) => void;
   waveformPath: string | null;
   /** The single kept piece can be dragged along the clip. */
   canSlide: boolean;
@@ -101,9 +100,6 @@ const RulerTicks = React.memo(({ ticks }: { ticks: RulerTick[] }) => (
   </>
 ));
 RulerTicks.displayName = "RulerTicks";
-
-/** Lengths offered by the one-key cut, in the order of the keys 1, 2 and 3. */
-export const KEEP_LENGTHS = [10, 15, 30] as const;
 
 interface WaveformProps {
   path: string;
@@ -185,7 +181,6 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
   onClearZoomOverlays,
   onToggleCutoutMode,
   onClearCutouts,
-  onKeepAround,
   waveformPath,
   canSlide,
   onStartSlide,
@@ -260,25 +255,6 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
         </div>
 
         <div className="flex items-center justify-end gap-1.5">
-          <div
-            role="group"
-            aria-label="Keep only this much around the playhead"
-            className="mr-1.5 flex shrink-0 items-center gap-px overflow-hidden rounded-control bg-accent text-xs font-medium"
-          >
-            <span className="whitespace-nowrap pl-2.5 pr-1 text-zinc-100">Keep only</span>
-            {KEEP_LENGTHS.map((secs, i) => (
-              <button
-                key={secs}
-                onClick={() => onKeepAround(secs)}
-                disabled={totalDur <= secs}
-                className="px-2 py-1.5 text-zinc-100 transition hover:bg-accent-hover disabled:opacity-40"
-                title={`Cut everything except ${secs} seconds around the playhead (${i + 1})`}
-                aria-label={`Keep ${secs} seconds around the playhead`}
-              >
-                {secs}s
-              </button>
-            ))}
-          </div>
           <button
             onClick={onToggleZoomMode}
             className={cx(

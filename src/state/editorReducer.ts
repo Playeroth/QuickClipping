@@ -287,20 +287,6 @@ function pushHistory(state: EditorState): EditorSnapshot[] {
   return next.slice(-40);
 }
 
-/**
- * Window of `length` seconds around `time`. Two thirds go before it, because people stop the
- * playhead right after the moment they want. Shifts to stay inside the clip.
- */
-export function windowAround(
-  time: number,
-  length: number,
-  totalDuration: number
-): { start: number; end: number } {
-  const len = Math.min(length, totalDuration);
-  const start = Math.max(0, Math.min(totalDuration - len, time - (len * 2) / 3));
-  return { start, end: start + len };
-}
-
 function subtractCutFromClips(clips: TimelineItem[], cut: TimeRange): TimelineItem[] {
   const out: TimelineItem[] = [];
   for (const c of clips) {

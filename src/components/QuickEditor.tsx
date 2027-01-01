@@ -25,14 +25,13 @@ import {
   getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
-  windowAround,
 } from "../state/editorReducer";
 import { isTextEntry, useBackHotkey } from "../hooks/useBackHotkey";
 import { useMultiTrackPlayer } from "../hooks/useMultiTrackPlayer";
 import { useRegionDrag } from "../hooks/useRegionDrag";
 import { EditorConfigSidebar } from "./editor/EditorConfigSidebar";
 import { EditorHeader } from "./editor/EditorHeader";
-import { EditorTimelineDock, KEEP_LENGTHS } from "./editor/EditorTimelineDock";
+import { EditorTimelineDock } from "./editor/EditorTimelineDock";
 import { RegionOverlayLayer, type OverlayMode } from "./editor/RegionOverlayLayer";
 import { evaluateMathExpression, formatDecimalMb, formatShortDuration, isSamePath } from "../utils/format";
 import { COPY_SIZE_KEY, DEFAULT_COPY_MB, MAX_COPY_SECS } from "../utils/copyLimits";
@@ -364,14 +363,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const keepAround = useCallback(
-    (seconds: number) => {
-      if (seconds >= state.totalDuration) return;
-      const { start, end } = windowAround(currentTime, seconds, state.totalDuration);
-      dispatch({ type: "KEEP_WINDOW", start, end });
-    },
-    [currentTime, state.totalDuration]
-  );
   const slideMovedRef = useRef(false);
 
   // Auto-select the clip under the playhead when selection is active and the playhead moves.
@@ -483,7 +474,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   };
   // Assigned further down, once the export handlers exist
   const keyActionsRef = useRef({
-    keepAround,
     exportPrimary: () => {},
     saveAs: () => {},
     toggleZoom: () => {},
@@ -517,7 +507,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         e.preventDefault();
         if (!e.repeat) run();
       };
-      const keepLength = KEEP_LENGTHS[Number(key) - 1];
 
       if ((key === "enter" && plain && !onButton) || (key === "c" && ctrl && !e.altKey && !e.shiftKey)) {
         once(actions.exportPrimary);
@@ -525,8 +514,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         once(actions.saveAs);
       } else if (e.key === "Delete" && e.shiftKey && !ctrl && !e.altKey) {
         once(actions.deleteClip);
-      } else if (plain && keepLength !== undefined) {
-        once(() => actions.keepAround(keepLength));
       } else if (plain && key === "z") {
         once(actions.toggleZoom);
       } else if (plain && key === "x") {
@@ -1239,7 +1226,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     setOverlayMode((m) => (m === mode ? "none" : mode));
   };
   keyActionsRef.current = {
-    keepAround,
     exportPrimary: handlePrimaryExportOrCopy,
     saveAs: handleSaveAs,
     toggleZoom: () => toggleOverlayMode("zoom"),
@@ -1543,7 +1529,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             }}
             onToggleCutoutMode={() => toggleOverlayMode("cutout")}
             onClearCutouts={() => setCutouts([])}
-            onKeepAround={keepAround}
             waveformPath={waveformPath}
             canSlide={canSlide}
             onStartSlide={(e) => {

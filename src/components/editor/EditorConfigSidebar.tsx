@@ -464,7 +464,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                   <p className="text-[11px] leading-snug text-zinc-400">
                     {canCopy
                       ? "Your original clip is kept."
-                      : "Over 2 minutes is too long to paste. Click the moment you want and press 2 to keep 15 seconds, or save it all as a file."}
+                      : "Over 2 minutes is too long to paste. Press Q where it should start and E where it should end, or save it all as a file."}
                   </p>
                 )}
                 <button

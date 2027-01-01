@@ -49,9 +49,6 @@ export const EditorHeader: React.FC<EditorHeaderProps> = React.memo(
               <Kbd>Space</Kbd> Play
             </span>
             <span>
-              <Kbd>1</Kbd> <Kbd>2</Kbd> <Kbd>3</Kbd> Keep 10/15/30s
-            </span>
-            <span>
               <Kbd>Q</Kbd>/<Kbd>E</Kbd> Trim
             </span>
             <span>
