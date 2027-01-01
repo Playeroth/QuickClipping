@@ -317,6 +317,7 @@ pub fn run() {
             let clip_folder = PathBuf::from(&settings.clip_folder);
             std::thread::spawn(move || {
                 media::library::remove_stale_clip_temps(&clip_folder, std::time::SystemTime::now());
+                media::library::remove_old_shares(&clip_folder, std::time::SystemTime::now());
                 // The first FFmpeg launch is slow (disk load + antivirus scan). Pay for it now
                 // instead of on the first saved clip.
                 std::thread::sleep(std::time::Duration::from_secs(3));
@@ -424,6 +425,7 @@ pub fn run() {
             commands::list_clips,
             commands::prepare_audio_previews,
             commands::get_timeline_filmstrip,
+            commands::get_timeline_waveform,
             commands::preview_compression_plan,
             commands::prebake_export,
             commands::clear_prebake,

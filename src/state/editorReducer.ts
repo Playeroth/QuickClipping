@@ -28,6 +28,8 @@ export type EditorAction =
   | { type: "DELETE_ALL_BLANKS" }
   | { type: "SPLIT_AT"; time: number }
   | { type: "ADD_CUT"; range: TimeRange }
+  /** Keeps only `[start, end]`. `record: false` skips the undo step (live drag updates). */
+  | { type: "KEEP_WINDOW"; start: number; end: number; record?: boolean }
   | { type: "SYNC_DURATION"; totalDuration: number }
   | { type: "RESET_CLIP"; totalDuration: number }
   | { type: "UNDO" };
@@ -285,6 +287,20 @@ function pushHistory(state: EditorState): EditorSnapshot[] {
   return next.slice(-40);
 }
 
+/**
+ * Window of `length` seconds around `time`. Two thirds go before it, because people stop the
+ * playhead right after the moment they want. Shifts to stay inside the clip.
+ */
+export function windowAround(
+  time: number,
+  length: number,
+  totalDuration: number
+): { start: number; end: number } {
+  const len = Math.min(length, totalDuration);
+  const start = Math.max(0, Math.min(totalDuration - len, time - (len * 2) / 3));
+  return { start, end: start + len };
+}
+
 function subtractCutFromClips(clips: TimelineItem[], cut: TimeRange): TimelineItem[] {
   const out: TimelineItem[] = [];
   for (const c of clips) {
@@ -471,6 +487,30 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
         state.selectedIndex !== null ? Math.min(state.selectedIndex, nextClips.length - 1) : null,
         pushHistory(state)
       );
+    }
+
+    case "KEEP_WINDOW": {
+      const dur = state.totalDuration;
+      const start = Math.max(0, Math.min(dur, action.start));
+      const end = Math.max(0, Math.min(dur, action.end));
+      if (end - start < MIN_SPAN) return state;
+      const history = action.record === false ? state.history : pushHistory(state);
+
+      // Cuts the user already made inside the window stay. With a single piece the window is taken
+      // from the whole clip, so it can also grow or move to another moment.
+      let next: TimelineItem[] = [];
+      if (state.clips.filter((c) => c.kind === "clip").length > 1) {
+        next = subtractCutFromClips(state.clips, { start: 0, end: start });
+        next = subtractCutFromClips(next, { start: end, end: dur });
+      }
+      if (!next.some((c) => c.kind === "clip")) {
+        next = [
+          { kind: "blank" as const, start: 0, end: start },
+          { kind: "clip" as const, start, end },
+          { kind: "blank" as const, start: end, end: dur },
+        ].filter((c) => c.end - c.start >= 0.02);
+      }
+      return withDerived(dur, next, next.findIndex((c) => c.kind === "clip"), history);
     }
 
     case "UNDO": {

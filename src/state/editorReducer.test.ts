@@ -10,6 +10,7 @@ import {
   getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
+  windowAround,
 } from "./editorReducer";
 
 describe("editorReducer", () => {
@@ -207,5 +208,44 @@ describe("editorReducer", () => {
     expect(startBounds.min).toBeLessThanOrEqual(startBounds.max);
     expect(endBounds.min).toBeLessThanOrEqual(endBounds.max);
     expect(endBounds.max).toBeCloseTo(10.05, 5);
+  });
+});
+
+describe("one-key keep window", () => {
+  const keep = (s: ReturnType<typeof createInitialEditorState>, start: number, end: number) =>
+    editorReducer(s, { type: "KEEP_WINDOW", start, end });
+
+  it("places two thirds before the playhead and stays inside the clip", () => {
+    expect(windowAround(60, 15, 120)).toEqual({ start: 50, end: 65 });
+    expect(windowAround(2, 15, 120)).toEqual({ start: 0, end: 15 });
+    expect(windowAround(119, 15, 120)).toEqual({ start: 105, end: 120 });
+    expect(windowAround(3, 15, 8)).toEqual({ start: 0, end: 8 });
+  });
+
+  it("keeps only the window, can move or grow, and undoes in one step", () => {
+    const initial = createInitialEditorState(120);
+    const first = keep(initial, 50, 65);
+    expect(getKeptDuration(first.timeline)).toBeCloseTo(15);
+    expect(first.clips[first.selectedIndex ?? -1].kind).toBe("clip");
+
+    const moved = keep(first, 80, 110);
+    expect([moved.timeline.trimStart, moved.timeline.trimEnd]).toEqual([80, 110]);
+    expect(editorReducer(moved, { type: "UNDO" }).timeline).toEqual(first.timeline);
+  });
+
+  it("keeps cuts already made inside the window", () => {
+    let s = createInitialEditorState(120);
+    s = editorReducer(s, { type: "ADD_CUT", range: { start: 55, end: 58 } });
+    s = keep(s, 50, 65);
+    expect(s.timeline.cuts).toEqual([{ start: 55, end: 58 }]);
+    expect(getKeptDuration(s.timeline)).toBeCloseTo(12);
+  });
+
+  it("records a whole drag as a single undo step", () => {
+    const start = keep(createInitialEditorState(120), 50, 65);
+    let s = editorReducer(start, { type: "KEEP_WINDOW", start: 51, end: 66 });
+    s = editorReducer(s, { type: "KEEP_WINDOW", start: 70, end: 85, record: false });
+    expect(s.timeline.trimStart).toBe(70);
+    expect(editorReducer(s, { type: "UNDO" }).timeline).toEqual(start.timeline);
   });
 });

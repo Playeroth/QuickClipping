@@ -12,6 +12,7 @@ use crate::media::compress::{
 };
 use crate::media::library::{
     cache_dir_for_clips, delete_clip, ensure_preview_audio_tracks, ensure_timeline_filmstrip,
+    ensure_timeline_waveform, share_dir_for_clips,
     prewarm_clip_cache, prewarm_clip_cache_with_thumb_cb,
     restore_deleted_clip, reveal_in_explorer, seed_clip_info_fast, ClipInfo,
 };
@@ -111,16 +112,23 @@ fn commit_export(tmp: &Path, target: &Path, attempts: usize) -> Result<PathBuf, 
     Err(err.to_string())
 }
 
-/// Replaces the original with the export and optionally copies it. A clipboard failure is reported
-/// in the result, never as an export failure: the original has already been replaced by then.
-async fn finish_in_place_export(
+/// Puts a finished export where it was asked to go. A clipboard failure is reported in the result,
+/// never as an export failure: the file is already in place by then.
+async fn deliver_export(
     tmp: PathBuf,
-    target: PathBuf,
-    copy: bool,
+    delivery: Delivery,
     mut result: ExportResult,
 ) -> Result<ExportResult, String> {
     tokio::task::spawn_blocking(move || {
-        let saved = commit_export(&tmp, &target, 40)?;
+        let (saved, copy) = match delivery {
+            Delivery::Replace(original) => (commit_export(&tmp, &original, 40)?, true),
+            Delivery::Share(target) => (move_export(&tmp, &target)?, true),
+            Delivery::File(target) => {
+                let saved = move_export(&tmp, &target)?;
+                *LAST_SAVED_AS.lock().unwrap() = Some(saved.clone());
+                (saved, false)
+            }
+        };
         if copy {
             result.copy_error = copy_file_to_clipboard(&saved).err().map(|e| e.to_string());
         }
@@ -129,6 +137,121 @@ async fn finish_in_place_export(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Where the editor asked an export to go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportDestination {
+    /// A copy ready to paste. The original clip is not touched.
+    Clipboard,
+    /// A file the user picks in the native save dialog. The original clip is not touched.
+    SaveAs,
+    /// Overwrites the original clip and copies it.
+    Replace,
+}
+
+enum Delivery {
+    Replace(PathBuf),
+    Share(PathBuf),
+    File(PathBuf),
+}
+
+/// Moves a finished export to `target`, copying when it is on another drive. The target only ever
+/// appears complete, and the temp file never outlives a failure.
+fn move_export(tmp: &Path, target: &Path) -> Result<PathBuf, String> {
+    let moved = target
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| crate::sys::replace_file_atomically(tmp, target))
+        .or_else(|err| {
+            if err.kind() != std::io::ErrorKind::CrossesDevices {
+                return Err(err);
+            }
+            let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+            let staged = unique_temp_path(target, "export", 2, ext);
+            let res = std::fs::copy(tmp, &staged)
+                .and_then(|_| crate::sys::replace_file_atomically(&staged, target));
+            let _ = std::fs::remove_file(if res.is_ok() { tmp } else { &staged });
+            res
+        });
+    match moved {
+        Ok(()) => Ok(target.to_path_buf()),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(format!("Could not save the export: {e}"))
+        }
+    }
+}
+
+/// Picks an unused `<clip>_cut.mp4` name. Names are never reused while the file exists, because an
+/// earlier copy may still be uploading.
+fn next_share_path(clip_folder: &Path, clip: &Path) -> PathBuf {
+    let dir = share_dir_for_clips(clip_folder);
+    let stem = clip.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = clip.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    (1..10_000)
+        .map(|n| {
+            let suffix = if n == 1 { String::new() } else { format!("_{n}") };
+            dir.join(format!("{stem}_cut{suffix}.{ext}"))
+        })
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(format!("{stem}_cut.{ext}")))
+}
+
+/// Last file written through the save dialog: its folder is offered next time, and the editor may
+/// show it in Explorer although it is outside the clip folder.
+static LAST_SAVED_AS: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Asks where to save with the native dialog. The path never comes from the web page.
+async fn pick_export_path(app: &AppHandle, clip: &Path) -> Result<PathBuf, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let stem = clip.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = clip
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp4")
+        .to_ascii_lowercase();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Save clip as")
+        .set_file_name(format!("{stem}_cut.{ext}"))
+        .add_filter("Video", &[ext.as_str()]);
+    // Windows would suggest Documents, which OneDrive often uploads
+    let last_dir = LAST_SAVED_AS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|d| d.is_dir());
+    if let Some(dir) = last_dir.or_else(|| app.path().video_dir().ok()) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    let picked = tokio::task::spawn_blocking(move || dialog.blocking_save_file())
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Save cancelled.")?
+        .into_path()
+        .map_err(|e| e.to_string())?;
+    let picked = with_extension(picked, &ext);
+    if normalize_path_key(&picked) == normalize_path_key(clip) {
+        return Err("Pick another name, or use Replace Original to overwrite this clip.".into());
+    }
+    Ok(picked)
+}
+
+/// Appends `ext` when the typed name does not end with it ("v1.2" becomes "v1.2.mp4").
+fn with_extension(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(format!(".{ext}"));
+    PathBuf::from(name)
 }
 
 fn active_save_slot() -> &'static Mutex<Option<(String, ClipInfo)>> {
@@ -165,8 +288,51 @@ fn normalize_clip_key(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{commit_export, normalize_clip_key, validate_clip_path, validate_export_paths};
-    use std::path::Path;
+    use super::{
+        commit_export, move_export, next_share_path, normalize_clip_key, validate_clip_path,
+        validate_export_paths, with_extension,
+    };
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn test_share_exports_never_touch_the_original_or_reuse_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("Clip_1.mp4");
+        std::fs::write(&clip, b"original").unwrap();
+
+        let first = next_share_path(dir.path(), &clip);
+        assert_eq!(first.file_name().unwrap(), "Clip_1_cut.mp4");
+        let tmp = dir.path().join(".Clip_1.edit.tmp.mp4");
+        std::fs::write(&tmp, b"cut").unwrap();
+        assert_eq!(move_export(&tmp, &first).unwrap(), first);
+
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&first).unwrap(), b"cut");
+        assert_eq!(std::fs::read(&clip).unwrap(), b"original");
+        let second = next_share_path(dir.path(), &clip);
+        assert_eq!(second.file_name().unwrap(), "Clip_1_cut_2.mp4");
+        // Pasting again later must be allowed by the same path check used for clips
+        assert!(validate_clip_path(first.to_str().unwrap(), dir.path(), true).is_ok());
+    }
+
+    #[test]
+    fn test_failed_move_removes_the_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("t.mp4");
+        std::fs::write(&tmp, b"cut").unwrap();
+        let blocked = dir.path().join("taken");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(move_export(&tmp, &blocked).is_err());
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn test_save_as_always_gets_the_video_extension() {
+        let ext = |p: &str| with_extension(PathBuf::from(p), "mp4").to_string_lossy().to_string();
+        assert_eq!(ext("funny"), "funny.mp4");
+        assert_eq!(ext("v1.2"), "v1.2.mp4");
+        assert_eq!(ext("a.MP4"), "a.MP4");
+    }
 
     #[test]
     fn test_normalize_clip_key_is_unicode_case_insensitive() {
@@ -1481,6 +1647,33 @@ pub async fn get_timeline_filmstrip(
 }
 
 #[tauri::command]
+pub async fn get_timeline_waveform(
+    state: State<'_, AppState>,
+    clip_path: String,
+    clip_id: String,
+    track_count: usize,
+) -> Result<String, String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
+    let cache_dir = cache_dir_for_clips(&clip_folder);
+    tokio::task::spawn_blocking(move || {
+        let validated = validate_path_in_roots(Path::new(&clip_path), &[clip_folder], true)
+            .map_err(|e| e.to_string())?;
+        wait_for_pending_remux(&validated);
+        ensure_timeline_waveform(
+            &validated,
+            &clip_id,
+            &cache_dir,
+            ffmpeg_exe(),
+            track_count.min(16),
+        )
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn preview_compression_plan(
     timeline: EditTimeline,
     audio_tracks: Vec<AudioTrackMix>,
@@ -1640,7 +1833,7 @@ pub async fn export_clip(
     app: AppHandle,
     state: State<'_, AppState>,
     mut req: ExportRequest,
-    copy_to_clipboard: bool,
+    destination: ExportDestination,
     signature: Option<String>,
 ) -> Result<ExportResult, String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
@@ -1650,12 +1843,19 @@ pub async fn export_clip(
 
     let (orig_input, orig_output) =
         validate_export_paths(&req.input_path, &req.output_path, &clip_folder)?;
-    let in_place = normalize_path_key(&orig_input) == normalize_path_key(&orig_output);
     req.input_path = orig_input.to_string_lossy().to_string();
-    req.output_path = orig_output.to_string_lossy().to_string();
+    let delivery = match destination {
+        ExportDestination::Replace => Delivery::Replace(orig_output.clone()),
+        ExportDestination::Clipboard => {
+            Delivery::Share(next_share_path(&clip_folder, &orig_input))
+        }
+        // The background pre-bake keeps running while the user picks a place
+        ExportDestination::SaveAs => Delivery::File(pick_export_path(&app, &orig_input).await?),
+    };
+    let replaces_original = destination == ExportDestination::Replace;
 
     // Fast path: check if an exact matching background pre-bake is ready or in-flight!
-    if in_place {
+    {
         if let Some(ref sig) = signature {
             let mut ready_hit: Option<ReadyPrebake> = None;
             let mut inflight_rx: Option<
@@ -1715,16 +1915,12 @@ pub async fn export_clip(
 
             if let Some(hit) = ready_hit {
                 if is_non_empty_file(&hit.temp_path) {
-                    let result = finish_in_place_export(
-                        hit.temp_path,
-                        orig_output,
-                        copy_to_clipboard,
-                        hit.result,
-                    )
-                    .await?;
-                    spawn_prewarm_clip_cache(PathBuf::from(&result.output_path), clip_folder);
+                    let result = deliver_export(hit.temp_path, delivery, hit.result).await?;
                     let _ = app.emit("export-progress", 1.0_f32);
-                    let _ = app.emit("clips-changed", &result.output_path);
+                    if replaces_original {
+                        spawn_prewarm_clip_cache(PathBuf::from(&result.output_path), clip_folder);
+                        let _ = app.emit("clips-changed", &result.output_path);
+                    }
                     return Ok(result);
                 }
             }
@@ -1733,18 +1929,13 @@ pub async fn export_clip(
         state.prebake.lock().unwrap().clear();
     }
 
-    let temp_output = if in_place {
-        let ext = orig_output
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4");
-        let seq = PENDING_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = unique_temp_path(&orig_output, "edit", seq, ext);
-        req.output_path = tmp.to_string_lossy().to_string();
-        Some(tmp)
-    } else {
-        None
-    };
+    let ext = orig_output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4");
+    let seq = PENDING_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_output = unique_temp_path(&orig_output, "edit", seq, ext);
+    req.output_path = temp_output.to_string_lossy().to_string();
 
     let result_res = tokio::task::spawn_blocking(move || {
         wait_for_pending_remux(&orig_input);
@@ -1761,28 +1952,19 @@ pub async fn export_clip(
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut result = match result_res {
+    let result = match result_res {
         Ok(r) => r,
         Err(e) => {
-            if let Some(tmp) = temp_output {
-                let _ = std::fs::remove_file(tmp);
-            }
+            let _ = std::fs::remove_file(temp_output);
             return Err(e.to_string());
         }
     };
 
-    if let Some(tmp) = temp_output {
-        result = finish_in_place_export(tmp, orig_output, copy_to_clipboard, result).await?;
+    let result = deliver_export(temp_output, delivery, result).await?;
+    if replaces_original {
         spawn_prewarm_clip_cache(PathBuf::from(&result.output_path), clip_folder);
-    } else if copy_to_clipboard {
-        let out_copy = PathBuf::from(&result.output_path);
-        result.copy_error = tokio::task::spawn_blocking(move || copy_file_to_clipboard(&out_copy))
-            .await
-            .map_err(|e| e.to_string())?
-            .err()
-            .map(|e| e.to_string());
+        let _ = app.emit("clips-changed", &result.output_path);
     }
-    let _ = app.emit("clips-changed", &result.output_path);
     Ok(result)
 }
 
@@ -1833,7 +2015,11 @@ pub async fn restore_clip_file(state: State<'_, AppState>, path: String) -> Resu
 #[tauri::command]
 pub fn reveal_clip_in_explorer(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
-    let p = validate_clip_path(&path, &clip_folder, true)?;
+    let saved_as = LAST_SAVED_AS.lock().unwrap().clone();
+    let p = match saved_as {
+        Some(saved) if saved == Path::new(&path) && saved.is_file() => saved,
+        _ => validate_clip_path(&path, &clip_folder, true)?,
+    };
     reveal_in_explorer(&p).map_err(|e| e.to_string())
 }
 

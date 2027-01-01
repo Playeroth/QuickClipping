@@ -1,7 +1,8 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   Check,
   Copy,
+  FileDown,
   FolderOpen,
   PanelRightClose,
   PanelRightOpen,
@@ -9,7 +10,12 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import type { AudioTrackMix, CompressionPlan, ExportResult } from "../../types/ipc";
+import type {
+  AudioTrackMix,
+  CompressionPlan,
+  ExportDestination,
+  ExportResult,
+} from "../../types/ipc";
 import { formatDecimalMb, formatReadableDuration } from "../../utils/format";
 import { cx, ui } from "../../styles/ui";
 import { SectionCard } from "../ui/primitives";
@@ -49,7 +55,12 @@ interface EditorConfigSidebarProps {
   exportIsUpToDate: boolean;
   isPending: boolean;
   pendingError: string | null;
+  /** False when the result is too long to paste, which makes Save As the main action. */
+  canCopy: boolean;
+  lastDestination: ExportDestination;
   onPrimaryExportOrCopy: () => void;
+  onSaveAs: () => void;
+  onReplaceOriginal: () => void;
   onCancelExport: () => void;
   onRevealClip: () => void;
 }
@@ -90,11 +101,26 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
     exportIsUpToDate,
     isPending,
     pendingError,
+    canCopy,
+    lastDestination,
     onPrimaryExportOrCopy,
+    onSaveAs,
+    onReplaceOriginal,
     onCancelExport,
     onRevealClip,
   }) => {
     const targetMb: number | null = sizeMbValue <= 0 ? null : sizeMbValue;
+    const canCopyAgain = canCopy && exportIsUpToDate;
+    const PrimaryIcon = canCopy ? Copy : FileDown;
+    const primaryLabel = !canCopy ? "Save As..." : canCopyAgain ? "Copy Again" : "Copy for Discord";
+
+    // Replacing can't be undone, so it takes a second click
+    const [confirmReplace, setConfirmReplace] = useState(false);
+    useEffect(() => {
+      if (!confirmReplace) return;
+      const timer = window.setTimeout(() => setConfirmReplace(false), 4000);
+      return () => window.clearTimeout(timer);
+    }, [confirmReplace]);
 
     if (configCollapsed) {
       return (
@@ -116,14 +142,14 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
               if (!exporting) onPrimaryExportOrCopy();
             }}
             disabled={isPending}
-            title={exportIsUpToDate ? "Copy Export" : "Export & Copy (replaces the original)"}
-            aria-label={exportIsUpToDate ? "Copy Export" : "Export & Copy"}
+            title={`${primaryLabel} (Enter)`}
+            aria-label={primaryLabel}
             className={cx(
-              exportIsUpToDate ? ui.button.success : ui.button.primary,
+              canCopyAgain ? ui.button.success : ui.button.primary,
               "flex h-8 w-8 items-center justify-center"
             )}
           >
-            <Copy className="h-4 w-4" />
+            <PrimaryIcon className="h-4 w-4" />
           </button>
         </div>
       );
@@ -269,7 +295,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                 <span className="text-xs font-semibold text-zinc-200">Output Size</span>
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5">
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
                   onClick={() => onSelectSizeMbPreset(0)}
                   className={cx(
@@ -288,12 +314,24 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                 >
                   20 MB
                 </button>
+                <button
+                  onClick={() => onSelectSizeMbPreset(50)}
+                  className={cx(
+                    "py-1.5 text-[11px] font-medium",
+                    sizeMbValue === 50 ? ui.button.primary : ui.button.subtle
+                  )}
+                >
+                  50 MB
+                </button>
               </div>
+              <p className="text-[11px] leading-snug text-zinc-400">
+                Discord accepts up to 20 MB for free and 50 MB with Nitro Basic.
+              </p>
 
               <div
                 className={cx(
                   "mx-auto flex w-36 items-center justify-between gap-1.5 rounded-control border px-2.5 py-1 transition",
-                  sizeMbValue > 0 && sizeMbValue !== 20
+                  sizeMbValue > 0 && sizeMbValue !== 20 && sizeMbValue !== 50
                     ? "border-accent-border bg-zinc-900"
                     : "border-zinc-800 bg-zinc-900/60"
                 )}
@@ -383,10 +421,12 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
             {lastExport && (
               <div className="flex items-start gap-1.5 text-[11px] text-emerald-400">
                 <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>
+                <span className="min-w-0 break-words">
                   {copiedFlash
                     ? "Copied to clipboard"
-                    : `Exported ${formatDecimalMb(lastExport.bytesWritten)} (${formatReadableDuration(lastExport.exportElapsedSecs ?? lastExport.keptDurationSecs)})`}
+                    : lastDestination === "saveAs"
+                      ? `Saved ${formatDecimalMb(lastExport.bytesWritten)} to ${lastExport.outputPath.split(/[\\/]/).slice(-2).join("\\")}`
+                      : `Copied ${formatDecimalMb(lastExport.bytesWritten)} in ${formatReadableDuration(lastExport.exportElapsedSecs ?? 0)}`}
                 </span>
               </div>
             )}
@@ -415,9 +455,9 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
               <>
                 {!isPending && !exportIsUpToDate && (
                   <p className="text-[11px] leading-snug text-zinc-400">
-                    {audioTracks.length > 1
-                      ? "Replaces the original and merges its audio tracks. Can't be undone."
-                      : "Replaces the original clip. Can't be undone."}
+                    {canCopy
+                      ? "Your original clip is kept."
+                      : "Over 2 minutes is too long to paste. Save it as a file, or cut it shorter to copy."}
                   </p>
                 )}
                 <button
@@ -425,28 +465,60 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                   disabled={isPending}
                   className={cx(
                     "flex w-full items-center justify-center gap-1.5 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-60",
-                    exportIsUpToDate ? ui.button.success : ui.button.primary
+                    canCopyAgain ? ui.button.success : ui.button.primary
                   )}
+                  title={`${primaryLabel} (Enter)`}
                 >
-                  <Copy className="h-3.5 w-3.5" />
+                  <PrimaryIcon className="h-3.5 w-3.5" />
                   {isPending
                     ? pendingError
                       ? "Save Failed"
                       : "Saving clip..."
-                    : exportIsUpToDate
-                      ? "Copy Export"
-                      : "Export & Copy"}
+                    : primaryLabel}
                 </button>
+                <div className="flex gap-1.5">
+                  {canCopy && (
+                    <button
+                      onClick={onSaveAs}
+                      disabled={isPending}
+                      title="Save to a folder you pick (Ctrl+S)"
+                      className={cx(
+                        ui.button.secondary,
+                        "flex flex-1 items-center justify-center gap-1.5 py-1.5 text-xs font-medium"
+                      )}
+                    >
+                      <FileDown className="h-3.5 w-3.5" />
+                      Save As...
+                    </button>
+                  )}
+                  <button
+                    onClick={onRevealClip}
+                    disabled={isPending}
+                    title="Show the file in its folder"
+                    className={cx(
+                      ui.button.secondary,
+                      "flex flex-1 items-center justify-center gap-1.5 py-1.5 text-xs font-medium"
+                    )}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Folder
+                  </button>
+                </div>
                 <button
-                  onClick={onRevealClip}
+                  onClick={() => {
+                    if (confirmReplace) onReplaceOriginal();
+                    setConfirmReplace(!confirmReplace);
+                  }}
                   disabled={isPending}
                   className={cx(
-                    ui.button.secondary,
-                    "flex w-full items-center justify-center gap-1.5 py-1.5 text-xs font-medium disabled:cursor-not-allowed disabled:opacity-50"
+                    "w-full rounded-control py-1 text-[11px] transition disabled:opacity-50",
+                    confirmReplace
+                      ? "bg-red-950/80 text-red-200 hover:bg-red-900/90"
+                      : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                   )}
+                  title="Overwrites the original clip and merges its audio tracks"
                 >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  Folder Location
+                  {confirmReplace ? "Can't be undone. Click again to replace" : "Replace Original"}
                 </button>
               </>
             )}

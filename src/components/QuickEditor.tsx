@@ -9,6 +9,7 @@ import {
   type ClipInfo,
   type CompressionPlan,
   type CutoutRect,
+  type ExportDestination,
   type ExportRequest,
   type ExportResult,
   type ZoomOverlay,
@@ -19,19 +20,22 @@ import {
   editorReducer,
   findPlayheadTargetIndex,
   findTrimTargetIndex,
+  getKeptDuration,
   getPlayableBounds,
   getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
+  windowAround,
 } from "../state/editorReducer";
 import { isTextEntry, useBackHotkey } from "../hooks/useBackHotkey";
 import { useMultiTrackPlayer } from "../hooks/useMultiTrackPlayer";
 import { useRegionDrag } from "../hooks/useRegionDrag";
 import { EditorConfigSidebar } from "./editor/EditorConfigSidebar";
 import { EditorHeader } from "./editor/EditorHeader";
-import { EditorTimelineDock } from "./editor/EditorTimelineDock";
+import { EditorTimelineDock, KEEP_LENGTHS } from "./editor/EditorTimelineDock";
 import { RegionOverlayLayer, type OverlayMode } from "./editor/RegionOverlayLayer";
-import { evaluateMathExpression, formatShortDuration } from "../utils/format";
+import { evaluateMathExpression, formatDecimalMb, formatShortDuration } from "../utils/format";
+import { magnifiedRect } from "../utils/regionGeometry";
 import { readStoredBoolean, readStoredNumber, writeStoredValue } from "../utils/storage";
 
 interface QuickEditorProps {
@@ -42,6 +46,12 @@ interface QuickEditorProps {
   initialPoster?: string | null;
   initialTime?: number;
   initialExportResult?: ExportResult | null;
+  startNearEnd?: boolean;
+  /** Index in the clip list (newest first), or -1 while the clip is still being saved. */
+  position: number;
+  clipCount: number;
+  onGoToClip: (index: number) => void;
+  onDeleteClip: () => void;
   onBack: () => void;
   onExportComplete: (result: ExportResult) => void;
 }
@@ -52,6 +62,13 @@ const EDITOR_VOLUME_KEY = "quickclipping.editorPreviewVolumeV2";
 const DEFAULT_TOOLS_WIDTH = 320;
 const MIN_TOOLS_WIDTH = 240;
 const MAX_TOOLS_WIDTH = 520;
+const COPY_SIZE_KEY = "quickclipping.copySizeMb";
+/** Discord's upload limit for free accounts. */
+const DEFAULT_COPY_MB = 20;
+/** Longer results can't be pasted in Discord, so they are saved as a file (1 s of tolerance). */
+const MAX_COPY_SECS = 121;
+/** A clip opened right after saving starts this close to its end. */
+const START_BEFORE_END_SECS = 20;
 
 
 export const QuickEditor: React.FC<QuickEditorProps> = ({
@@ -62,6 +79,11 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   initialPoster = null,
   initialTime = 0,
   initialExportResult = null,
+  startNearEnd = false,
+  position,
+  clipCount: libraryCount,
+  onGoToClip,
+  onDeleteClip,
   onBack,
   onExportComplete,
 }) => {
@@ -86,14 +108,33 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   });
   const [audioPreviewFailed, setAudioPreviewFailed] = useState(false);
   const [filmstripPath, setFilmstripPath] = useState<string | null>(null);
+  const [waveformPath, setWaveformPath] = useState<string | null>(null);
   const [videoReady, setVideoReady] = useState(false);
   const didAutoPlayRef = useRef(false);
   const didApplyInitialTimeRef = useRef(false);
   const videoReadyRafRef = useRef<number | null>(null);
   const mountedWithExportRef = useRef(initialExportResult !== null);
 
-  const [sizeMbValue, setSizeMbValue] = useState<number>(0);
-  const [sizeMbInput, setSizeMbInput] = useState<string>("0");
+  // Copies must fit in Discord, saved files keep the original quality: each has its own size
+  const canCopy = getKeptDuration(state.timeline) <= MAX_COPY_SECS;
+  const [sizes, setSizes] = useState(() => ({
+    copy: readStoredNumber(COPY_SIZE_KEY, DEFAULT_COPY_MB, 0, 500),
+    file: 0,
+  }));
+  const sizeMbValue = canCopy ? sizes.copy : sizes.file;
+  const setSizeMbValue = useCallback(
+    (value: number) => {
+      setSizes((prev) => (canCopy ? { ...prev, copy: value } : { ...prev, file: value }));
+      if (canCopy) writeStoredValue(COPY_SIZE_KEY, value);
+    },
+    [canCopy]
+  );
+  const [sizeMbInput, setSizeMbInput] = useState<string>(String(sizeMbValue));
+  useEffect(() => {
+    setSizeMbInput(String(canCopy ? sizes.copy : sizes.file));
+    // Only when switching between the two, never while the user is typing
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canCopy]);
   const targetMb: number | null = sizeMbValue <= 0 ? null : sizeMbValue;
   const [allowAutoDownscale, setAllowAutoDownscale] = useState(true);
   const [useCpuTwoPass, setUseCpuTwoPass] = useState(false);
@@ -103,6 +144,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   const [exportProgress, setExportProgress] = useState(0);
   const [lastExport, setLastExport] = useState<ExportResult | null>(initialExportResult);
   const [lastExportSignature, setLastExportSignature] = useState<string | null>(null);
+  const [lastDestination, setLastDestination] = useState<ExportDestination>("replace");
   const [copiedFlash, setCopiedFlash] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
 
@@ -118,6 +160,13 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
   const [dragState, setDragState] = useState<
     | { kind: "playhead"; wasPlaying: boolean }
+    | {
+        kind: "slide";
+        startX: number;
+        start: number;
+        length: number;
+        pxPerSec: number;
+      }
     | {
         kind: "trim-start" | "trim-end";
         clipIndex: number;
@@ -252,6 +301,22 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
   }, [isPending, clip.id, clip.path, clip.durationSecs]);
 
+  // Loudness graph, so the loud moments can be found by looking
+  useEffect(() => {
+    if (isPending || clip.audioTracks.length === 0) return;
+    let active = true;
+    setWaveformPath(null);
+    api
+      .getTimelineWaveform(clip.path, clip.id, clip.audioTracks.length)
+      .then((path) => {
+        if (active) setWaveformPath(path);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isPending, clip.id, clip.path, clip.audioTracks.length]);
+
   const blanks = useMemo(
     () =>
       state.clips
@@ -278,6 +343,23 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       previewVolume,
       previewMuted,
     });
+
+  // A clip being saved has no video yet: place the playhead now so cuts already work there
+  useEffect(() => {
+    if (isPending && startNearEnd && clip.durationSecs > START_BEFORE_END_SECS * 1.5) {
+      seekTo(clip.durationSecs - START_BEFORE_END_SECS);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const keepAround = useCallback(
+    (seconds: number) => {
+      const { start, end } = windowAround(currentTime, seconds, state.totalDuration);
+      dispatch({ type: "KEEP_WINDOW", start, end });
+    },
+    [currentTime, state.totalDuration]
+  );
+  const slideMovedRef = useRef(false);
 
   // Auto-select the clip under the playhead when selection is active and the playhead moves.
   // Blank spaces are only targeted after the user explicitly clicks a blank space.
@@ -384,6 +466,16 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     clips: state.clips,
     selectedIndex: state.selectedIndex,
   };
+  // Assigned further down, once the export handlers exist
+  const keyActionsRef = useRef({
+    keepAround,
+    exportPrimary: () => {},
+    saveAs: () => {},
+    toggleZoom: () => {},
+    toggleHide: () => {},
+    goTo: (_step: number) => {},
+    deleteClip: () => {},
+  });
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTextEntry(e.target)) return;
@@ -394,8 +486,36 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       // Edits made during an export would be lost when the timeline resets to the exported clip
       if (dragState !== null || exporting) return;
       const { currentTime: curTime, clips: curClips, selectedIndex: curSel } = latestKeyStateRef.current;
+      const actions = keyActionsRef.current;
+      const key = e.key.toLowerCase();
+      const ctrl = e.ctrlKey || e.metaKey;
+      const plain = !ctrl && !e.altKey && !e.shiftKey;
+      const onButton = Boolean((e.target as HTMLElement | null)?.closest?.("button"));
+      // One press, one action: holding these must not export twice or skip through clips
+      const once = (run: () => void) => {
+        e.preventDefault();
+        if (!e.repeat) run();
+      };
+      const keepLength = KEEP_LENGTHS[Number(key) - 1];
 
-      if (e.code === "Space") {
+      if ((key === "enter" && plain && !onButton) || (key === "c" && ctrl && !e.altKey && !e.shiftKey)) {
+        once(actions.exportPrimary);
+      } else if (key === "s" && ctrl && !e.altKey && !e.shiftKey) {
+        once(actions.saveAs);
+      } else if (e.key === "Delete" && e.shiftKey && !ctrl && !e.altKey) {
+        once(actions.deleteClip);
+      } else if (plain && keepLength !== undefined) {
+        once(() => actions.keepAround(keepLength));
+      } else if (plain && key === "z") {
+        once(actions.toggleZoom);
+      } else if (plain && key === "x") {
+        once(actions.toggleHide);
+      } else if (plain && (key === "n" || key === "p")) {
+        once(() => actions.goTo(key === "n" ? 1 : -1));
+      } else if (plain && (e.key === "Home" || e.key === "End") && inputType !== "range") {
+        e.preventDefault();
+        seekTo(e.key === "Home" ? 0 : Number.MAX_SAFE_INTEGER);
+      } else if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
       } else if (isArrow && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -415,7 +535,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         e.preventDefault();
         allowBlankTargetRef.current = false;
         dispatch({ type: "DELETE_ALL_BLANKS" });
-      } else if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      } else if (plain && (key === "q" || key === "i")) {
         e.preventDefault();
         const clipIdx = findTrimTargetIndex(
           curClips,
@@ -426,7 +546,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         if (clipIdx >= 0) {
           dispatch({ type: "TRIM_CLIP_START", index: clipIdx, value: curTime });
         }
-      } else if (e.key.toLowerCase() === "e" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      } else if (plain && (key === "e" || key === "o")) {
         e.preventDefault();
         const clipIdx = findTrimTargetIndex(
           curClips,
@@ -493,7 +613,8 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   // Timeline mouse drag handling (live trim preview committed on release + smooth playhead scrub)
   useEffect(() => {
     if (!dragState) return;
-    let latestPreview = dragState.kind === "playhead" ? 0 : dragState.initialValue;
+    let latestPreview =
+      dragState.kind === "trim-start" || dragState.kind === "trim-end" ? dragState.initialValue : 0;
     let cancelled = false;
 
     const onMove = (e: MouseEvent) => {
@@ -504,6 +625,24 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
         const sourceT = visualToSourceTime(ratio * totalVisualDur, ripple);
         seekTo(sourceT);
+      } else if (dragState.kind === "slide") {
+        // A few pixels of slack, so a plain click never moves the piece
+        if (!slideMovedRef.current && Math.abs(e.clientX - dragState.startX) < 4) return;
+        const start = Math.max(
+          0,
+          Math.min(
+            totalDur - dragState.length,
+            dragState.start + (e.clientX - dragState.startX) / dragState.pxPerSec
+          )
+        );
+        dispatch({
+          type: "KEEP_WINDOW",
+          start,
+          end: start + dragState.length,
+          record: !slideMovedRef.current,
+        });
+        slideMovedRef.current = true;
+        seekTo(start, true);
       } else {
         const deltaSec = (e.clientX - dragState.startX) / Math.max(1, dragState.pxPerSec);
         const clamped = Math.max(
@@ -524,7 +663,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         if (dragState.wasPlaying && e.type !== "blur") {
           play();
         }
-      } else if (!cancelled) {
+      } else if (dragState.kind !== "slide" && !cancelled) {
         if (Math.abs(latestPreview - dragState.initialValue) >= 0.02) {
           dispatch({
             type: dragState.kind === "trim-start" ? "TRIM_CLIP_START" : "TRIM_CLIP_END",
@@ -542,7 +681,12 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         cancelled = true;
         setTrimPreview(null);
         setDragState(null);
-        seekTo(dragState.initialValue);
+        if (dragState.kind === "slide") {
+          if (slideMovedRef.current) dispatch({ type: "UNDO" });
+          seekTo(dragState.start, true);
+        } else {
+          seekTo(dragState.initialValue);
+        }
       }
     };
     window.addEventListener("mousemove", onMove);
@@ -555,7 +699,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       window.removeEventListener("blur", onUp);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [dragState, totalVisualDur, ripple, seekTo, play]);
+  }, [dragState, totalVisualDur, totalDur, ripple, seekTo, play]);
 
   // Resizable Tools sidebar drag handling + preference persistence
   useEffect(() => {
@@ -604,7 +748,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     } else {
       setSizeMbInput(String(sizeMbValue));
     }
-  }, [sizeMbValue]);
+  }, [sizeMbValue, setSizeMbValue]);
 
   const handleCollapseConfig = useCallback(() => setConfigCollapsed(true), []);
   const handleExpandConfig = useCallback(() => setConfigCollapsed(false), []);
@@ -647,7 +791,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   const handleSelectSizeMbPreset = useCallback((value: number) => {
     setSizeMbValue(value);
     setSizeMbInput(String(value));
-  }, []);
+  }, [setSizeMbValue]);
   const handleChangeSizeMbInput = useCallback((raw: string) => {
     setSizeMbInput(raw);
     if (raw.trim() === "") {
@@ -662,7 +806,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         setSizeMbValue(Math.round(parsed * 10) / 10);
       }
     }
-  }, []);
+  }, [setSizeMbValue]);
   const handleWheelSizeMb = useCallback(
     (deltaY: number) => {
       const delta = deltaY < 0 ? 1 : -1;
@@ -670,7 +814,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       setSizeMbValue(next);
       setSizeMbInput(String(next));
     },
-    [sizeMbValue]
+    [sizeMbValue, setSizeMbValue]
   );
   const handleChangeAllowAutoDownscale = useCallback(
     (checked: boolean) => setAllowAutoDownscale(checked),
@@ -684,7 +828,9 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     api.cancelExport();
   }, []);
   const handleRevealClip = useCallback(() => {
-    api.revealClipInExplorer(lastExport?.outputPath ?? clip.path);
+    api
+      .revealClipInExplorer(lastExport?.outputPath ?? clip.path)
+      .catch((e) => setExportError(`Could not open the folder: ${String(e)}`));
   }, [lastExport?.outputPath, clip.path]);
 
   const hasBlanks = state.clips.some((c) => c.kind === "blank");
@@ -829,7 +975,9 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   }, [isPending, clip.id, clip.audioTracks]);
 
   const exportIsUpToDate =
-    lastExport !== null && lastExportSignature === currentExportSignature;
+    lastExport !== null &&
+    lastDestination !== "saveAs" &&
+    lastExportSignature === currentExportSignature;
 
   const getVideoContentRect = () => {
     const box = videoBoxRef.current;
@@ -864,7 +1012,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       if (kind === "cutout") {
         setCutouts((prev) => [...prev, rect]);
       } else {
-        setZoomOverlays((prev) => [...prev, { src: { ...rect }, dst: { ...rect } }]);
+        setZoomOverlays((prev) => [...prev, { src: { ...rect }, dst: magnifiedRect(rect) }]);
       }
     },
     onUpdateRect: (kind, index, rect) => {
@@ -910,19 +1058,29 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     };
   }, []);
 
-  const handlePrimaryExportOrCopy = useCallback(async () => {
-    if (exportIsUpToDate && lastExport) {
+  const flashTimerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(flashTimerRef.current), []);
+  const flashCopied = useCallback(() => {
+    setCopiedFlash(true);
+    window.clearTimeout(flashTimerRef.current);
+    flashTimerRef.current = window.setTimeout(() => setCopiedFlash(false), 3000);
+  }, []);
+
+  const runExport = useCallback(async (destination: ExportDestination) => {
+    // The ref covers a second key press that arrives before React re-renders
+    if (isPending || exportingRef.current) return;
+    if (destination === "clipboard" && exportIsUpToDate && lastExport) {
       setExportError(null);
       try {
         await api.copyClipToClipboard(lastExport.outputPath);
-        setCopiedFlash(true);
-        window.setTimeout(() => setCopiedFlash(false), 2000);
+        flashCopied();
       } catch (err) {
         setExportError(String(err));
       }
       return;
     }
 
+    exportingRef.current = true;
     pause();
     setExporting(true);
     setExportProgress(0);
@@ -934,13 +1092,15 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     const startedAt = performance.now();
 
     try {
-      const rawRes = await api.exportClip(exportRequest, true, sigAtStart);
+      const rawRes = await api.exportClip(exportRequest, destination, sigAtStart);
       const res: ExportResult = {
         ...rawRes,
         exportElapsedSecs: (performance.now() - startedAt) / 1000,
       };
       setLastExport(res);
+      setLastDestination(destination);
       setLastExportSignature(sigAtStart);
+      if (destination !== "saveAs" && !res.copyError) flashCopied();
       // Cleanly reset the editor timeline, cutouts, and zoom overlays to match the newly saved in-place clip
       // without remounting QuickEditor (keeps UI instant and avoids blank-only timeline clamping).
       if (res.outputPath === clip.path) {
@@ -971,18 +1131,20 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       }
       if (res.copyError) {
         setExportError(`Exported, but not copied: ${res.copyError}`);
-      } else if (res.outputPath !== clip.path) {
+      } else if (destination === "replace" && res.outputPath !== clip.path) {
         setExportError(
           `The original is in use by another app. Saved as ${res.outputPath.split(/[\\/]/).pop()}`
         );
       }
-      onExportComplete(res);
+      if (destination === "replace") onExportComplete(res);
     } catch (err) {
       setExportError(String(err));
     } finally {
       setExporting(false);
     }
   }, [
+    isPending,
+    flashCopied,
     exportIsUpToDate,
     lastExport,
     pause,
@@ -997,6 +1159,33 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     seekTo,
     onExportComplete,
   ]);
+
+  const handlePrimaryExportOrCopy = useCallback(
+    () => runExport(canCopy ? "clipboard" : "saveAs"),
+    [runExport, canCopy]
+  );
+  const handleSaveAs = useCallback(() => runExport("saveAs"), [runExport]);
+  const handleReplaceOriginal = useCallback(() => runExport("replace"), [runExport]);
+
+  const toggleOverlayMode = (mode: "zoom" | "cutout") => {
+    setCroppingZoomIndex(null);
+    setOverlayMode((m) => (m === mode ? "none" : mode));
+  };
+  keyActionsRef.current = {
+    keepAround,
+    exportPrimary: handlePrimaryExportOrCopy,
+    saveAs: handleSaveAs,
+    toggleZoom: () => toggleOverlayMode("zoom"),
+    toggleHide: () => toggleOverlayMode("cutout"),
+    goTo: (step) => {
+      const next = position + step;
+      if (position >= 0 && next >= 0 && next < libraryCount) onGoToClip(next);
+    },
+    deleteClip: () => {
+      if (position >= 0) onDeleteClip();
+    },
+  };
+  const canSlide = hasBlanks && clipCount === 1;
 
   // Keep the inner video + cutout wrapper sized to the exact object-contain frame bounds
   useEffect(() => {
@@ -1045,7 +1234,16 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   }, [zoomedPreview, overlayMode, croppingZoomIndex, cancelOverlayDrag]);
 
   return (
-    <div className="flex h-full flex-col bg-zinc-950 text-zinc-100">
+    <div
+      className="flex h-full flex-col bg-zinc-950 text-zinc-100"
+      onMouseDown={(e) => {
+        // Clicked buttons must not keep the focus, or Enter would press them again instead of copying
+        if ((e.target as HTMLElement).closest("button")) {
+          e.preventDefault();
+          (document.activeElement as HTMLElement | null)?.blur?.();
+        }
+      }}
+    >
       {/* Header (hidden in zoomed preview mode) */}
       {!zoomedPreview && (
         <EditorHeader
@@ -1056,6 +1254,10 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
           backHotkey={backHotkey}
           onBack={onBack}
           backDisabled={exporting}
+          position={position}
+          clipCount={libraryCount}
+          onGoToClip={onGoToClip}
+          onDeleteClip={onDeleteClip}
         />
       )}
 
@@ -1114,11 +1316,16 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                     muted={!useEmbeddedAudio || previewMuted}
                     playsInline
                     onLoadedMetadata={(e) => {
-                      if (!didApplyInitialTimeRef.current && initialTime > 0 && Number.isFinite(e.currentTarget.duration)) {
-                        didApplyInitialTimeRef.current = true;
-                        const clamped = Math.min(initialTime, Math.max(0, e.currentTarget.duration - 0.05));
-                        seekTo(clamped);
-                      }
+                      const duration = e.currentTarget.duration;
+                      if (didApplyInitialTimeRef.current || !Number.isFinite(duration)) return;
+                      didApplyInitialTimeRef.current = true;
+                      const nearEnd =
+                        startNearEnd && duration > START_BEFORE_END_SECS * 1.5
+                          ? duration - START_BEFORE_END_SECS
+                          : 0;
+                      // currentTime is set when the user already moved around while it was saving
+                      const startAt = currentTime || initialTime || nearEnd;
+                      if (startAt > 0) seekTo(Math.min(startAt, Math.max(0, duration - 0.05)));
                     }}
                     onCanPlay={() => {
                       if (videoReadyRafRef.current !== null) {
@@ -1186,6 +1393,19 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
               </div>
             </div>
 
+            {(exporting || copiedFlash) && (
+              <div
+                role="status"
+                className={`pointer-events-none absolute bottom-4 left-1/2 z-40 -translate-x-1/2 whitespace-nowrap rounded-control px-4 py-2 text-sm font-semibold shadow-lg ${
+                  copiedFlash ? "bg-emerald-800 text-emerald-50" : "bg-zinc-800 text-zinc-100"
+                }`}
+              >
+                {copiedFlash
+                  ? `Copied${lastExport ? ` ${formatDecimalMb(lastExport.bytesWritten)}` : ""}. Paste with Ctrl+V`
+                  : `Exporting ${Math.round(exportProgress * 100)}%`}
+              </div>
+            )}
+
             {overlayMode !== "none" && (
               <div className="pointer-events-none absolute left-1/2 top-2 z-30 -translate-x-1/2 rounded-chip bg-black/80 px-2 py-1 text-[11px] text-zinc-100">
                 {overlayMode === "zoom"
@@ -1225,19 +1445,30 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             cutoutCount={cutouts.length}
             hasBlanks={hasBlanks}
             canUndo={state.history.length > 0}
-            onToggleZoomMode={() => {
-              setCroppingZoomIndex(null);
-              setOverlayMode((m) => (m === "zoom" ? "none" : "zoom"));
-            }}
+            onToggleZoomMode={() => toggleOverlayMode("zoom")}
             onClearZoomOverlays={() => {
               setCroppingZoomIndex(null);
               setZoomOverlays([]);
             }}
-            onToggleCutoutMode={() => {
-              setCroppingZoomIndex(null);
-              setOverlayMode((m) => (m === "cutout" ? "none" : "cutout"));
-            }}
+            onToggleCutoutMode={() => toggleOverlayMode("cutout")}
             onClearCutouts={() => setCutouts([])}
+            onKeepAround={keepAround}
+            waveformPath={waveformPath}
+            canSlide={canSlide}
+            onStartSlide={(e) => {
+              const piece = state.clips.find((c) => c.kind === "clip");
+              const el = timelineRef.current;
+              if (!piece || !el) return;
+              pause();
+              slideMovedRef.current = false;
+              setDragState({
+                kind: "slide",
+                startX: e.clientX,
+                start: piece.start,
+                length: piece.end - piece.start,
+                pxPerSec: Math.max(0.1, el.getBoundingClientRect().width / totalVisualDur),
+              });
+            }}
             onSplitAtPlayhead={() => dispatch({ type: "SPLIT_AT", time: currentTime })}
             onDeleteAllBlanks={() => {
               allowBlankTargetRef.current = false;
@@ -1351,7 +1582,11 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
             exportIsUpToDate={exportIsUpToDate}
             isPending={isPending}
             pendingError={pendingError}
+            canCopy={canCopy}
+            lastDestination={lastDestination}
             onPrimaryExportOrCopy={handlePrimaryExportOrCopy}
+            onSaveAs={handleSaveAs}
+            onReplaceOriginal={handleReplaceOriginal}
             onCancelExport={handleCancelExport}
             onRevealClip={handleRevealClip}
           />

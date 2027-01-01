@@ -1,5 +1,5 @@
 import React from "react";
-import { ArrowLeft } from "lucide-react";
+import { ArrowLeft, ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import { cx, ui } from "../../styles/ui";
 import { Kbd } from "../ui/primitives";
 
@@ -11,10 +11,15 @@ interface EditorHeaderProps {
   backHotkey: string;
   onBack: () => void;
   backDisabled: boolean;
+  /** Index in the clip list (newest first), or -1 while the clip is still being saved. */
+  position: number;
+  clipCount: number;
+  onGoToClip: (index: number) => void;
+  onDeleteClip: () => void;
 }
 
 export const EditorHeader: React.FC<EditorHeaderProps> = React.memo(
-  ({ fileName, width, height, fps, backHotkey, onBack, backDisabled }) => {
+  ({ fileName, width, height, fps, backHotkey, onBack, backDisabled, position, clipCount, onGoToClip, onDeleteClip }) => {
     return (
       <header className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-4 py-2">
         <div className="flex min-w-0 items-center gap-3">
@@ -38,28 +43,58 @@ export const EditorHeader: React.FC<EditorHeaderProps> = React.memo(
           </div>
         </div>
 
-        <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-          <span>
-            <Kbd>Space</Kbd> Play
-          </span>
-          <span>
-            <Kbd>←</Kbd>/<Kbd>→</Kbd> Seek
-          </span>
-          <span>
-            <Kbd>W</Kbd> Split
-          </span>
-          <span>
-            <Kbd>D</Kbd> Delete
-          </span>
-          <span>
-            <Kbd>S</Kbd> Close gaps
-          </span>
-          <span>
-            <Kbd>Q</Kbd>/<Kbd>E</Kbd> Trim
-          </span>
-          <span>
-            <Kbd>Ctrl+Z</Kbd> Undo
-          </span>
+        <div className="flex shrink-0 items-center gap-3 text-[11px] text-zinc-400">
+          <div className="hidden items-center gap-2 min-[1100px]:flex">
+            <span>
+              <Kbd>Space</Kbd> Play
+            </span>
+            <span>
+              <Kbd>1</Kbd> <Kbd>2</Kbd> <Kbd>3</Kbd> Keep 10/15/30s
+            </span>
+            <span>
+              <Kbd>Q</Kbd>/<Kbd>E</Kbd> Trim
+            </span>
+            <span>
+              <Kbd>Enter</Kbd> Copy
+            </span>
+            <span>
+              <Kbd>Ctrl+Z</Kbd> Undo
+            </span>
+          </div>
+          {position >= 0 && (
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => onGoToClip(position - 1)}
+                disabled={backDisabled || position === 0}
+                className={ui.button.icon}
+                title="Newer clip (P)"
+                aria-label="Newer clip"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <span className="min-w-14 text-center font-mono text-zinc-300">
+                {position + 1} / {clipCount}
+              </span>
+              <button
+                onClick={() => onGoToClip(position + 1)}
+                disabled={backDisabled || position >= clipCount - 1}
+                className={ui.button.icon}
+                title="Older clip (N)"
+                aria-label="Older clip"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={onDeleteClip}
+                disabled={backDisabled}
+                className={cx(ui.button.iconDanger, "ml-1")}
+                title="Move this clip to the Recycle Bin and open the next one (Shift+Delete)"
+                aria-label="Delete this clip and open the next one"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       </header>
     );

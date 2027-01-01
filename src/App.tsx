@@ -49,6 +49,8 @@ export const App: React.FC = () => {
     poster?: string | null;
     initialTime?: number;
     initialExportResult?: ExportResult | null;
+    /** Opened right after saving: start near the end, where the moment usually is. */
+    startNearEnd?: boolean;
   } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsField, setSettingsField] = useState<HotkeyField | null>(null);
@@ -271,6 +273,7 @@ export const App: React.FC = () => {
                   isPending: false,
                   pendingId: pid,
                   pendingError: null,
+                  startNearEnd: true,
                 }
           );
           return;
@@ -282,6 +285,7 @@ export const App: React.FC = () => {
           isPending: true,
           pendingId: pid,
           pendingError: alreadyFailed,
+          startNearEnd: true,
         });
         return;
       }
@@ -299,6 +303,7 @@ export const App: React.FC = () => {
                 isPending: false,
                 pendingId: null,
                 pendingError: null,
+                startNearEnd: true,
               }
         );
         return;
@@ -313,6 +318,7 @@ export const App: React.FC = () => {
           isPending: false,
           pendingId: null,
           pendingError: null,
+          startNearEnd: true,
         });
       }
     });
@@ -414,7 +420,48 @@ export const App: React.FC = () => {
     </div>
   );
 
+  const deleteClip = (c: ClipInfo) => {
+    const norm = c.path.toLowerCase();
+    const idx = clipsRef.current.findIndex((item) => item.path.toLowerCase() === norm);
+    deletedStackRef.current.push({ clip: c, index: idx >= 0 ? idx : 0 });
+    if (deletedStackRef.current.length > 25) {
+      deletedStackRef.current.shift();
+    }
+    deletingPathsRef.current.add(norm);
+    for (const trk of c.audioTracks) {
+      if (trk.previewPath) evictAudioBlob(trk.previewPath);
+    }
+    setClips((prev) => prev.filter((item) => item.path.toLowerCase() !== norm));
+    recycleQueueRef.current = recycleQueueRef.current
+      .then(() => api.deleteClipFile(c.path))
+      .then(() => {
+        deletingPathsRef.current.delete(norm);
+      })
+      .catch((e) => {
+        setNotice(`Could not delete clip: ${String(e)}`);
+        deletingPathsRef.current.delete(norm);
+        deletedStackRef.current = deletedStackRef.current.filter(
+          (entry) => entry.clip.path.toLowerCase() !== norm
+        );
+        refreshClips().catch(() => {});
+      });
+  };
+
   if (editingContext) {
+    const editingPath = editingContext.clip.path.toLowerCase();
+    const position = clips.findIndex((c) => c.path.toLowerCase() === editingPath);
+    const openClipAt = (index: number) => {
+      const clip = clips[index];
+      if (clip) {
+        setEditingContext({
+          editorKey: clip.id,
+          clip,
+          isPending: false,
+          pendingId: null,
+          pendingError: null,
+        });
+      }
+    };
     return withNotice(
       <QuickEditor
         key={editingContext.editorKey}
@@ -425,6 +472,17 @@ export const App: React.FC = () => {
         initialPoster={editingContext.poster ?? null}
         initialTime={editingContext.initialTime ?? 0}
         initialExportResult={editingContext.initialExportResult ?? null}
+        startNearEnd={editingContext.startNearEnd ?? false}
+        position={position}
+        clipCount={clips.length}
+        onGoToClip={openClipAt}
+        onDeleteClip={() => {
+          if (position < 0) return;
+          deleteClip(clips[position]);
+          // Keep going through the list: the next older clip, or the previous one at the end
+          if (clips.length > 1) openClipAt(position + 1 < clips.length ? position + 1 : position - 1);
+          else setEditingContext(null);
+        }}
         onBack={() => setEditingContext(null)}
         onExportComplete={async (res) => {
           const list = await refreshClips().catch(() => [] as ClipInfo[]);
@@ -485,32 +543,7 @@ export const App: React.FC = () => {
             }
           )
         }
-        onDeleteClip={(c) => {
-          const norm = c.path.toLowerCase();
-          const idx = clipsRef.current.findIndex((item) => item.path.toLowerCase() === norm);
-          deletedStackRef.current.push({ clip: c, index: idx >= 0 ? idx : 0 });
-          if (deletedStackRef.current.length > 25) {
-            deletedStackRef.current.shift();
-          }
-          deletingPathsRef.current.add(norm);
-          for (const trk of c.audioTracks) {
-            if (trk.previewPath) evictAudioBlob(trk.previewPath);
-          }
-          setClips((prev) => prev.filter((item) => item.path.toLowerCase() !== norm));
-          recycleQueueRef.current = recycleQueueRef.current
-            .then(() => api.deleteClipFile(c.path))
-            .then(() => {
-              deletingPathsRef.current.delete(norm);
-            })
-            .catch((e) => {
-              setNotice(`Could not delete clip: ${String(e)}`);
-              deletingPathsRef.current.delete(norm);
-              deletedStackRef.current = deletedStackRef.current.filter(
-                (entry) => entry.clip.path.toLowerCase() !== norm
-              );
-              refreshClips().catch(() => {});
-            });
-        }}
+        onDeleteClip={deleteClip}
         onDeletePendingClip={(pending) => {
           pendingDeletedIdsRef.current.add(pending.id);
           setPendingClips((prev) => prev.filter((p) => p.id !== pending.id));

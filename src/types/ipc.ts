@@ -118,6 +118,12 @@ export interface ExportRequest {
   zoomOverlays?: ZoomOverlay[];
 }
 
+/**
+ * clipboard: a copy ready to paste. saveAs: a file picked in the native dialog. Both keep the
+ * original clip. replace: overwrites it.
+ */
+export type ExportDestination = "clipboard" | "saveAs" | "replace";
+
 export interface ExportResult {
   outputPath: string;
   bytesWritten: number;
@@ -189,6 +195,8 @@ export const api = {
       durationSecs,
       frameCount,
     }),
+  getTimelineWaveform: (clipPath: string, clipId: string, trackCount: number) =>
+    invoke<string>("get_timeline_waveform", { clipPath, clipId, trackCount }),
   previewCompressionPlan: (params: {
     timeline: EditTimeline;
     audioTracks: AudioTrackMix[];
@@ -201,8 +209,8 @@ export const api = {
   prebakeExport: (req: ExportRequest, signature: string) =>
     invoke<void>("prebake_export", { req, signature }),
   clearPrebake: () => invoke<void>("clear_prebake"),
-  exportClip: (req: ExportRequest, copyToClipboard: boolean, signature?: string) =>
-    invoke<ExportResult>("export_clip", { req, copyToClipboard, signature }),
+  exportClip: (req: ExportRequest, destination: ExportDestination, signature?: string) =>
+    invoke<ExportResult>("export_clip", { req, destination, signature }),
   cancelExport: () => invoke<void>("cancel_export"),
   copyClipToClipboard: (path: string) => invoke<void>("copy_clip_to_clipboard", { path }),
   deleteClipFile: (path: string) => invoke<void>("delete_clip_file", { path }),

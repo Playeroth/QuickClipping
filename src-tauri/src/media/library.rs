@@ -119,6 +119,30 @@ pub fn prune_stale_cache(
     removed
 }
 
+/// Removes pasted exports older than a day from the share folder.
+pub fn remove_old_shares(clip_folder: &Path, now: SystemTime) -> usize {
+    let Ok(entries) = fs::read_dir(share_dir_for_clips(clip_folder)) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mkv"))
+                && entry
+                    .metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age > STALE_CLIP_CACHE_GRACE)
+        })
+        .filter(|entry| fs::remove_file(entry.path()).is_ok())
+        .count()
+}
+
 /// Removes export leftovers (>1 h) that a crash or forced shutdown left hidden in the clip folder.
 /// Raw manual recordings (`.Rec_*.h264.tmp`) are kept because they can still be recovered.
 pub fn remove_stale_clip_temps(clip_folder: &Path, now: SystemTime) -> usize {
@@ -210,6 +234,11 @@ pub fn clip_cache_key(path: &Path, size_bytes: u64, modified_ms: u64) -> String 
 
 pub fn cache_dir_for_clips(clip_folder: &Path) -> PathBuf {
     clip_folder.join(CACHE_DIR_NAME)
+}
+
+/// Exports made for pasting. They only need to live until they are uploaded.
+pub fn share_dir_for_clips(clip_folder: &Path) -> PathBuf {
+    cache_dir_for_clips(clip_folder).join("share")
 }
 
 const SCAN_WORKERS: usize = 4;
@@ -618,6 +647,60 @@ pub fn ensure_timeline_filmstrip(
             }
         }
         Ok(strip_path.clone())
+    })
+}
+
+/// Generates (or returns cached) a white-on-transparent loudness graph of all tracks mixed, so
+/// shouts and laughs can be spotted on the timeline without playing the clip.
+pub fn ensure_timeline_waveform(
+    clip_path: &Path,
+    clip_id: &str,
+    cache_dir: &Path,
+    ffmpeg_exe: &Path,
+    track_count: usize,
+) -> Result<PathBuf, LibraryError> {
+    let safe_id = crate::sys::sanitize_clip_id(clip_id).ok_or_else(|| {
+        LibraryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid clip id",
+        ))
+    })?;
+    if track_count == 0 {
+        return Err(LibraryError::FfmpegFailed("The clip has no audio".into()));
+    }
+    fs::create_dir_all(cache_dir)?;
+    // Named like the filmstrip so cache pruning covers it
+    let stem = format!("{safe_id}_strip_wave_v1");
+    let out = cache_dir.join(format!("{stem}.png"));
+    with_artifact_flight(&crate::sys::normalize_path_key(&out), || {
+        if is_non_empty_file(&out) {
+            return Ok(out.clone());
+        }
+        let inputs: String = (0..track_count).map(|i| format!("[0:a:{i}]")).collect();
+        let graph = format!(
+            "{inputs}amix=inputs={track_count}:duration=longest:normalize=0,aresample=8000,aformat=channel_layouts=mono,showwavespic=s=2400x80:colors=white:scale=sqrt:filter=peak"
+        );
+        let tmp = unique_cache_temp_path(cache_dir, &stem, "png");
+        let output = crate::sys::output_managed(
+            hidden_command(ffmpeg_exe)
+                .args(["-y", "-hide_banner", "-loglevel", "error", "-vn", "-i"])
+                .arg(clip_path)
+                .args(["-filter_complex", &graph, "-frames:v", "1"])
+                .arg(&tmp),
+        )?;
+        if !output.status.success() || !is_non_empty_file(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(LibraryError::FfmpegFailed(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+        if let Err(e) = fs::rename(&tmp, &out) {
+            let _ = fs::remove_file(&tmp);
+            if !is_non_empty_file(&out) {
+                return Err(LibraryError::Io(e));
+            }
+        }
+        Ok(out.clone())
     })
 }
 
@@ -1377,6 +1460,21 @@ mod tests {
         );
         assert!((cached.duration_secs - 148.75).abs() < 1e-6);
         assert_eq!(cached.audio_track_labels, vec!["Game/System", "Mic"]);
+    }
+
+    #[test]
+    fn test_remove_old_shares_keeps_recent_copies_and_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = share_dir_for_clips(dir.path());
+        fs::create_dir_all(&share).unwrap();
+        let cut = share.join("Clip_1_cut.mp4");
+        fs::write(&cut, b"x").unwrap();
+        let clip = dir.path().join("Clip_1.mp4");
+        fs::write(&clip, b"x").unwrap();
+        let now = SystemTime::now();
+        assert_eq!(remove_old_shares(dir.path(), now), 0);
+        assert_eq!(remove_old_shares(dir.path(), now + Duration::from_secs(25 * 3600)), 1);
+        assert!(!cut.exists() && clip.exists());
     }
 
     #[test]

@@ -3,6 +3,7 @@ import {
   computeCroppedZoom,
   computeMovedRect,
   computeResizedRect,
+  magnifiedRect,
   MIN_REGION_SIZE,
   snapEdge,
 } from "./regionGeometry";
@@ -118,5 +119,18 @@ describe("regionGeometry", () => {
     // Zoom scale stays 2.0x (no stretching)
     expect(cropped.dst.w / cropped.src.w).toBeCloseTo(2.0, 6);
     expect(cropped.dst.h / cropped.src.h).toBeCloseTo(2.0, 6);
+  });
+});
+
+describe("magnifiedRect", () => {
+  it("magnifies around the drawn spot, keeps its shape and stays inside the frame", () => {
+    const small = magnifiedRect({ x: 0.4, y: 0.4, w: 0.2, h: 0.2 });
+    expect(small.w).toBeCloseTo(0.5);
+    expect(small.x).toBeCloseTo(0.25);
+    const corner = magnifiedRect({ x: 0.8, y: 0.8, w: 0.2, h: 0.1 });
+    expect(corner.x + corner.w).toBeLessThanOrEqual(1);
+    expect(corner.y + corner.h).toBeLessThanOrEqual(1);
+    expect(corner.w / corner.h).toBeCloseTo(2);
+    expect(magnifiedRect({ x: 0, y: 0, w: 1, h: 1 })).toEqual({ x: 0, y: 0, w: 1, h: 1 });
   });
 });
