@@ -19,14 +19,56 @@ fn default_launch_on_startup() -> bool {
     false
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// How much detail captures keep. The bitrate setting only caps it.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub enum VideoQuality {
+    Compact,
+    #[default]
+    Standard,
+    High,
+    VeryHigh,
+}
+
+impl VideoQuality {
+    /// NVENC constant-quality target: lower keeps more detail and uses more bits.
+    pub fn cq(self) -> u8 {
+        match self {
+            Self::Compact => 28,
+            Self::Standard => 24,
+            Self::High => 20,
+            Self::VeryHigh => 17,
+        }
+    }
+}
+
+/// What ends up in the picture of a clip.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureSource {
+    /// Only the window of the game being played.
+    #[default]
+    Game,
+    /// One monitor, chosen by `capture_monitor`.
+    Monitor,
+    /// Every monitor side by side in the same clip.
+    AllTogether,
+    /// Every monitor in its own clip.
+    AllSeparate,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub clip_folder: String,
+    pub capture_source: CaptureSource,
+    /// Windows device name of the monitor to record; `None` is the main one.
+    pub capture_monitor: Option<String>,
     pub replay_buffer_secs: u32,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    pub video_quality: VideoQuality,
     pub bitrate_kbps: u32,
     pub clip_hotkey: String,
     pub quick_edit_hotkey: String,
@@ -53,10 +95,13 @@ impl Default for AppSettings {
 
         Self {
             clip_folder: default_folder,
+            capture_source: CaptureSource::default(),
+            capture_monitor: None,
             replay_buffer_secs: 150,
             width: 1920,
             height: 1080,
             fps: 60,
+            video_quality: VideoQuality::default(),
             bitrate_kbps: 10_000,
             clip_hotkey: String::new(),
             quick_edit_hotkey: String::new(),
@@ -111,7 +156,7 @@ pub fn sync_windows_startup_entry(enabled: bool) {
 
 impl AppSettings {
     pub fn sanitized(mut self) -> Self {
-        self.replay_buffer_secs = self.replay_buffer_secs.clamp(30, 300);
+        self.replay_buffer_secs = self.replay_buffer_secs.clamp(15, 900);
         self.fps = self.fps.clamp(15, 120);
         self.bitrate_kbps = self.bitrate_kbps.clamp(1_000, 100_000);
         if self.width < 320 || self.height < 240 {
@@ -140,7 +185,19 @@ impl AppSettings {
 
     pub fn load_default() -> Self {
         let path = Self::default_config_path();
-        Self::load_from_path(&path).unwrap_or_default()
+        Self::load_or_reset(&path)
+    }
+
+    /// Loads `path`, falling back to defaults. An unreadable file is kept as `.json.bad` so the
+    /// next save does not destroy it.
+    fn load_or_reset(path: &Path) -> Self {
+        Self::load_from_path(path).unwrap_or_else(|e| {
+            eprintln!("[QuickClipping] Could not load settings: {e}");
+            if matches!(e, ConfigError::Json(_)) {
+                let _ = fs::rename(path, path.with_extension("json.bad"));
+            }
+            Self::default()
+        })
     }
 
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
@@ -160,7 +217,11 @@ impl AppSettings {
         let json = serde_json::to_string_pretty(&clean)?;
         let tmp = crate::sys::unique_temp_path(path, "settings", 1, "json");
         let mut guard = crate::sys::TempFileGuard::from_paths(vec![tmp.clone()]);
-        fs::write(&tmp, json)?;
+        // Flush to disk before the swap so a power loss cannot leave an empty settings file
+        let mut file = fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         crate::sys::replace_file_atomically(&tmp, path)?;
         guard.disarm();
         Ok(())
@@ -293,13 +354,22 @@ mod tests {
         let cfg_path = dir.path().join("settings.json");
 
         let mut s = AppSettings::default();
-        s.replay_buffer_secs = 999; // should clamp to 300
+        s.replay_buffer_secs = 9_999; // should clamp to 15 minutes
         s.width = 1921; // odd -> 1920
         s.save_to_path(&cfg_path).unwrap();
 
         let loaded = AppSettings::load_from_path(&cfg_path).unwrap();
-        assert_eq!(loaded.replay_buffer_secs, 300);
+        assert_eq!(loaded.replay_buffer_secs, 900);
         assert_eq!(loaded.width, 1920);
+
+        // Files written before the quality setting existed keep the quality they had
+        let mut old_val = serde_json::to_value(&loaded).unwrap();
+        old_val.as_object_mut().unwrap().remove("videoQuality");
+        let old_path = dir.path().join("old_settings.json");
+        fs::write(&old_path, old_val.to_string()).unwrap();
+        let loaded_old = AppSettings::load_from_path(&old_path).unwrap();
+        assert_eq!(loaded_old.video_quality.cq(), 24);
+        assert_eq!(loaded_old.replay_buffer_secs, 900);
 
         // Legacy settings.json containing removed "isolatedAppExe" must still load cleanly
         let legacy_path = dir.path().join("legacy_settings.json");
@@ -311,6 +381,16 @@ mod tests {
         fs::write(&legacy_path, serde_json::to_string_pretty(&legacy_val).unwrap()).unwrap();
         let loaded_legacy = AppSettings::load_from_path(&legacy_path).unwrap();
         assert_eq!(loaded_legacy.width, 1920);
+    }
+
+    #[test]
+    fn test_broken_settings_file_is_kept_aside() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, "{ broken").unwrap();
+        assert_eq!(AppSettings::load_or_reset(&path), AppSettings::default());
+        let kept = fs::read_to_string(dir.path().join("settings.json.bad")).unwrap();
+        assert_eq!(kept, "{ broken");
     }
 
     #[test]

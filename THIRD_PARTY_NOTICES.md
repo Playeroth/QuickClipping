@@ -8,10 +8,10 @@ Portable release bundles and Windows installers (NSIS) include unmodified `ffmpe
 `ffprobe.exe` binaries downloaded from the pinned upstream build configured in
 `scripts/fetch-ffmpeg.ps1`:
 
-- **Build:** `ffmpeg-N-130109-g56e11dfd4e-win64-gpl.zip` (`autobuild-2026-12-17-12-44`)
+- **Build:** `ffmpeg-N-131233-gbb18a56c46-win64-gpl.zip` (`autobuild-2026-12-31-12-43`)
 - **Upstream project & builds:** https://github.com/FFmpeg-Builds/FFmpeg-Builds
 - **FFmpeg source code:** https://ffmpeg.org/download.html
-- **SHA-256 (zip):** `d2dc94a644b9f9fbaa443c6eae7672af47ed34c7dfd4d2ec5f1889d83c7a614b`
+- **SHA-256 (zip):** `22992c7e8dc7562ca1e8997ec17be73a4b912dac186246b7f0879ec8d397cf8e`
 - **License:** GNU General Public License v3.0 (GPLv3) — built with `--enable-gpl --enable-version3`.
   Full license text is bundled in `GPL-3.0.txt` (also at https://www.gnu.org/licenses/gpl-3.0.txt).
 

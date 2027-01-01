@@ -119,6 +119,56 @@ pub fn prune_stale_cache(
     removed
 }
 
+/// Removes pasted exports older than a day from the share folder.
+pub fn remove_old_shares(clip_folder: &Path, now: SystemTime) -> usize {
+    let Ok(entries) = fs::read_dir(share_dir_for_clips(clip_folder)) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mkv"))
+                && entry
+                    .metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age > STALE_CLIP_CACHE_GRACE)
+        })
+        .filter(|entry| fs::remove_file(entry.path()).is_ok())
+        .count()
+}
+
+/// Removes export leftovers (>1 h) that a crash or forced shutdown left hidden in the clip folder.
+/// Raw manual recordings (`.Rec_*.h264.tmp`) are kept because they can still be recovered.
+pub fn remove_stale_clip_temps(clip_folder: &Path, now: SystemTime) -> usize {
+    const TAGS: [&str; 6] = [".prebake_", ".edit_", ".export_", ".mux_", ".remux_", ".raw_"];
+    let Ok(entries) = fs::read_dir(clip_folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with('.')
+                && (name.ends_with(".tmp.mp4") || name.ends_with(".tmp.mkv"))
+                && TAGS.iter().any(|t| name.contains(t))
+                && entry
+                    .metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age > Duration::from_secs(3600))
+        })
+        .filter(|entry| fs::remove_file(entry.path()).is_ok())
+        .count()
+}
+
 fn unique_cache_temp_path(cache_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     crate::sys::unique_temp_path_in_dir(cache_dir, stem, "cache", seq, ext)
@@ -186,13 +236,45 @@ pub fn cache_dir_for_clips(clip_folder: &Path) -> PathBuf {
     clip_folder.join(CACHE_DIR_NAME)
 }
 
+/// Exports made for pasting. They only need to live until they are uploaded.
+pub fn share_dir_for_clips(clip_folder: &Path) -> PathBuf {
+    cache_dir_for_clips(clip_folder).join("share")
+}
+
+const SCAN_WORKERS: usize = 4;
+
 /// Scans `clip_folder` for `.mp4`/`.mkv` clips, sorted newest-first, ignoring temp files & cache dir.
 pub fn scan_clip_folder(
     clip_folder: &Path,
     ffprobe_exe: &Path,
     ffmpeg_exe: &Path,
 ) -> Result<Vec<ClipInfo>, LibraryError> {
-    scan_clip_folder_with_pending(clip_folder, ffprobe_exe, ffmpeg_exe, &std::collections::HashMap::new())
+    scan_clip_folder_with_pending(
+        clip_folder,
+        ffprobe_exe,
+        ffmpeg_exe,
+        &std::collections::HashMap::new(),
+        ScanBudget::UNLIMITED,
+    )
+    .map(|scan| scan.clips)
+}
+
+/// How long a scan may spend on clips it never saw, each costing an ffprobe and an ffmpeg launch.
+#[derive(Clone, Copy)]
+pub struct ScanBudget {
+    pub thumbnails: Duration,
+    pub total: Duration,
+}
+
+impl ScanBudget {
+    pub const UNLIMITED: Self = Self { thumbnails: Duration::MAX, total: Duration::MAX };
+}
+
+pub struct ClipScan {
+    /// Newest first.
+    pub clips: Vec<ClipInfo>,
+    /// False when the time ran out with older clips still unread.
+    pub complete: bool,
 }
 
 /// Like `scan_clip_folder`, but skips running `ffprobe` on any raw fMP4 clip currently undergoing
@@ -203,7 +285,9 @@ pub fn scan_clip_folder_with_pending(
     ffprobe_exe: &Path,
     ffmpeg_exe: &Path,
     pending_remux: &std::collections::HashMap<String, Option<ClipInfo>>,
-) -> Result<Vec<ClipInfo>, LibraryError> {
+    budget: ScanBudget,
+) -> Result<ClipScan, LibraryError> {
+    let started = std::time::Instant::now();
     if !clip_folder.exists() {
         fs::create_dir_all(clip_folder)?;
     }
@@ -247,19 +331,24 @@ pub fn scan_clip_folder_with_pending(
         }
     }
 
-    let mut clips = Vec::with_capacity(entries.len());
-    for (path, size_bytes, modified_ms) in entries {
-        let norm_key = strip_verbatim_prefix(&path).to_lowercase();
+    for (path, size_bytes, modified_ms) in &entries {
+        active_ids.insert(clip_cache_key(path, *size_bytes, *modified_ms).to_ascii_lowercase());
+    }
+
+    let describe = |(path, size_bytes, modified_ms): &(PathBuf, u64, u64)| -> Option<ClipInfo> {
+        let (size_bytes, modified_ms) = (*size_bytes, *modified_ms);
+        let norm_key = strip_verbatim_prefix(path).to_lowercase();
         if let Some(maybe_seeded) = pending_remux.get(&norm_key) {
-            if let Some(seeded) = maybe_seeded {
-                clips.push(seeded.clone());
-            }
-            continue;
+            return maybe_seeded.clone();
         }
-        let key = clip_cache_key(&path, size_bytes, modified_ms);
-        active_ids.insert(key.to_ascii_lowercase());
-        let probe = load_or_probe(&path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
-        let thumb_path = ensure_thumbnail(&path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs);
+        let key = clip_cache_key(path, size_bytes, modified_ms);
+        let probe = load_or_probe(path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
+        // Past the budget the list is shown without the missing pictures, see `fill_thumbnails`
+        let thumb_path = if started.elapsed() < budget.thumbnails {
+            ensure_thumbnail(path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs)
+        } else {
+            Some(cache_dir.join(format!("{key}_hd.jpg"))).filter(|p| is_non_empty_file(p))
+        };
 
         let audio_tracks = probe
             .audio_track_labels
@@ -276,7 +365,7 @@ pub fn scan_clip_folder_with_pending(
             })
             .collect();
 
-        clips.push(ClipInfo {
+        Some(ClipInfo {
             id: key,
             file_name: path
                 .file_name()
@@ -291,14 +380,62 @@ pub fn scan_clip_folder_with_pending(
             fps: probe.fps,
             thumbnail_path: thumb_path.map(|p| p.to_string_lossy().to_string()),
             audio_tracks,
-        });
-    }
+        })
+    };
+
+    // Clips not cached yet cost one ffprobe + one ffmpeg launch each, so describe a few at a time.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = || {
+        let mut found = Vec::new();
+        loop {
+            if started.elapsed() > budget.total {
+                return found;
+            }
+            let position = next.fetch_add(1, Ordering::Relaxed);
+            let Some(entry) = entries.get(position) else {
+                return found;
+            };
+            found.push((position, describe(entry)));
+        }
+    };
+    let mut described: Vec<(usize, Option<ClipInfo>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..entries.len().min(SCAN_WORKERS)).map(|_| s.spawn(worker)).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    described.sort_by_key(|(position, _)| *position);
+    let complete = described.len() == entries.len();
+    let clips = described.into_iter().filter_map(|(_, clip)| clip).collect();
 
     if !has_unseeded_pending {
         let _ = prune_stale_cache(&cache_dir, &active_ids, SystemTime::now());
     }
 
-    Ok(clips)
+    Ok(ClipScan { clips, complete })
+}
+
+/// Makes the thumbnails a scan left out, newest clips first, telling about each one as it is ready.
+pub fn fill_thumbnails(
+    clips: &[ClipInfo],
+    clip_folder: &Path,
+    ffmpeg_exe: &Path,
+    on_ready: impl Fn(&ClipInfo, PathBuf) + Sync,
+) {
+    let cache_dir = cache_dir_for_clips(clip_folder);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..SCAN_WORKERS {
+            s.spawn(|| {
+                while let Some(clip) = clips.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let path = Path::new(&clip.path);
+                    if let Some(thumb) =
+                        ensure_thumbnail(path, &clip.id, &cache_dir, ffmpeg_exe, clip.duration_secs)
+                    {
+                        on_ready(clip, thumb);
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn load_or_probe(
@@ -513,7 +650,7 @@ pub fn ensure_timeline_filmstrip(
     };
     fs::create_dir_all(cache_dir)?;
     let count = frame_count.clamp(6, 30);
-    let strip_path = cache_dir.join(format!("{safe_id}_strip_{count}_v2.jpg"));
+    let strip_path = cache_dir.join(format!("{safe_id}_strip_{count}_v3.jpg"));
     if is_non_empty_file(&strip_path) {
         return Ok(strip_path);
     }
@@ -526,9 +663,9 @@ pub fn ensure_timeline_filmstrip(
 
         let dur = duration_secs.max(0.5);
         let fps = (count as f64) / dur;
-        let tmp_path = unique_cache_temp_path(cache_dir, &format!("{safe_id}_strip_{count}_v2"), "jpg");
+        let tmp_path = unique_cache_temp_path(cache_dir, &format!("{safe_id}_strip_{count}_v3"), "jpg");
         let vf = format!(
-            "fps={fps:.5}:round=near,scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={count}x1"
+            "fps={fps:.5}:round=near,tpad=stop={count}:stop_mode=clone,scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={count}x1"
         );
 
         let mut cmd = hidden_command(ffmpeg_exe);
@@ -571,6 +708,60 @@ pub fn ensure_timeline_filmstrip(
             }
         }
         Ok(strip_path.clone())
+    })
+}
+
+/// Generates (or returns cached) a white-on-transparent loudness graph of all tracks mixed, so
+/// shouts and laughs can be spotted on the timeline without playing the clip.
+pub fn ensure_timeline_waveform(
+    clip_path: &Path,
+    clip_id: &str,
+    cache_dir: &Path,
+    ffmpeg_exe: &Path,
+    track_count: usize,
+) -> Result<PathBuf, LibraryError> {
+    let safe_id = crate::sys::sanitize_clip_id(clip_id).ok_or_else(|| {
+        LibraryError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid clip id",
+        ))
+    })?;
+    if track_count == 0 {
+        return Err(LibraryError::FfmpegFailed("The clip has no audio".into()));
+    }
+    fs::create_dir_all(cache_dir)?;
+    // Named like the filmstrip so cache pruning covers it
+    let stem = format!("{safe_id}_strip_wave_v1");
+    let out = cache_dir.join(format!("{stem}.png"));
+    with_artifact_flight(&crate::sys::normalize_path_key(&out), || {
+        if is_non_empty_file(&out) {
+            return Ok(out.clone());
+        }
+        let inputs: String = (0..track_count).map(|i| format!("[0:a:{i}]")).collect();
+        let graph = format!(
+            "{inputs}amix=inputs={track_count}:duration=longest:normalize=0,aresample=8000,aformat=channel_layouts=mono,showwavespic=s=2400x80:colors=white:scale=sqrt:filter=peak"
+        );
+        let tmp = unique_cache_temp_path(cache_dir, &stem, "png");
+        let output = crate::sys::output_managed(
+            hidden_command(ffmpeg_exe)
+                .args(["-y", "-hide_banner", "-loglevel", "error", "-vn", "-i"])
+                .arg(clip_path)
+                .args(["-filter_complex", &graph, "-frames:v", "1"])
+                .arg(&tmp),
+        )?;
+        if !output.status.success() || !is_non_empty_file(&tmp) {
+            let _ = fs::remove_file(&tmp);
+            return Err(LibraryError::FfmpegFailed(
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+        if let Err(e) = fs::rename(&tmp, &out) {
+            let _ = fs::remove_file(&tmp);
+            if !is_non_empty_file(&out) {
+                return Err(LibraryError::Io(e));
+            }
+        }
+        Ok(out.clone())
     })
 }
 
@@ -916,8 +1107,16 @@ pub fn delete_clip(clip_path: &Path) -> Result<(), LibraryError> {
     }
     #[cfg(windows)]
     {
-        move_to_recycle_bin_win32(clip_path)?;
-        return Ok(());
+        // A filmstrip or waveform of a clip opened a moment ago may still be reading the file
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match move_to_recycle_bin_win32(clip_path) {
+                Ok(()) => return Ok(()),
+                Err(e) if std::time::Instant::now() >= deadline => return Err(e),
+                Err(_) if !clip_path.exists() => return Ok(()),
+                Err(_) => std::thread::sleep(Duration::from_millis(150)),
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1175,6 +1374,21 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn test_scan_out_of_time_reports_unread_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp4"), vec![0u8; 4096]).unwrap();
+        let none = std::collections::HashMap::new();
+        let exe = Path::new("missing.exe");
+        let spent = ScanBudget { thumbnails: Duration::ZERO, total: Duration::ZERO };
+        let scan = scan_clip_folder_with_pending(dir.path(), exe, exe, &none, spent).unwrap();
+        assert!(scan.clips.is_empty() && !scan.complete);
+
+        let all = ScanBudget::UNLIMITED;
+        let scan = scan_clip_folder_with_pending(dir.path(), exe, exe, &none, all).unwrap();
+        assert!(scan.clips.len() == 1 && scan.complete);
+    }
+
+    #[test]
     fn test_scan_clip_folder_sorts_newest_first_and_ignores_temp_files() {
         let dir = tempdir().unwrap();
         let ffmpeg = resolve_sidecar_binary("ffmpeg");
@@ -1197,6 +1411,26 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn test_only_old_export_leftovers_are_swept() {
+        let dir = tempdir().unwrap();
+        let names = [
+            ".Clip_a.edit_1.tmp.mp4",
+            ".Rec_a.raw.h264.tmp",
+            "Clip_a.mp4",
+            "my.edit_1.tmp.mp4",
+        ];
+        for name in names {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let now = SystemTime::now();
+        assert_eq!(remove_stale_clip_temps(dir.path(), now), 0);
+        let later = now + Duration::from_secs(2 * 3600);
+        assert_eq!(remove_stale_clip_temps(dir.path(), later), 1);
+        assert!(!dir.path().join(names[0]).exists());
+        assert!(names[1..].iter().all(|n| dir.path().join(n).exists()));
+    }
+
     #[test]
     fn test_normalize_windows_shell_path_strips_verbatim_prefix() {
         let dir = tempdir().unwrap();
@@ -1310,6 +1544,21 @@ mod tests {
         );
         assert!((cached.duration_secs - 148.75).abs() < 1e-6);
         assert_eq!(cached.audio_track_labels, vec!["Game/System", "Mic"]);
+    }
+
+    #[test]
+    fn test_remove_old_shares_keeps_recent_copies_and_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        let share = share_dir_for_clips(dir.path());
+        fs::create_dir_all(&share).unwrap();
+        let cut = share.join("Clip_1_cut.mp4");
+        fs::write(&cut, b"x").unwrap();
+        let clip = dir.path().join("Clip_1.mp4");
+        fs::write(&clip, b"x").unwrap();
+        let now = SystemTime::now();
+        assert_eq!(remove_old_shares(dir.path(), now), 0);
+        assert_eq!(remove_old_shares(dir.path(), now + Duration::from_secs(25 * 3600)), 1);
+        assert!(!cut.exists() && clip.exists());
     }
 
     #[test]

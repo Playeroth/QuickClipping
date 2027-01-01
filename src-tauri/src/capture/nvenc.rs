@@ -229,6 +229,13 @@ pub struct EncodedFrame {
     pub is_idr: bool,
 }
 
+/// Constant-quality target plus the bitrate it may not exceed.
+#[derive(Debug, Clone, Copy)]
+pub struct EncodeQuality {
+    pub cq: u8,
+    pub max_kbps: u32,
+}
+
 /// Zero-copy D3D11 -> NVENC H.264 hardware encoding session.
 pub struct NvencSession {
     api: &'static NvencApi,
@@ -251,7 +258,7 @@ impl NvencSession {
         width: u32,
         height: u32,
         fps: u32,
-        bitrate_kbps: u32,
+        quality: EncodeQuality,
         gop_frames: u32,
     ) -> Result<Self, String> {
         let api = load_api()?;
@@ -273,6 +280,9 @@ impl NvencSession {
         let mut encoder: *mut c_void = std::ptr::null_mut();
         let rc = unsafe { (api.open_session_ex)(open_params.as_mut_ptr(), &mut encoder) };
         if rc != NV_ENC_SUCCESS || encoder.is_null() {
+            if !encoder.is_null() {
+                let _ = unsafe { (api.destroy_encoder)(encoder) };
+            }
             return Err(format!("nvEncOpenEncodeSessionEx failed: status={rc}"));
         }
 
@@ -316,7 +326,7 @@ impl NvencSession {
 
         // Rate control (rcParams at offset 40)
         const RC_OFF: usize = 40;
-        let max_bps = bitrate_kbps.max(1_000).saturating_mul(1_000);
+        let max_bps = quality.max_kbps.max(1_000).saturating_mul(1_000);
         enc_cfg.put_u32(RC_OFF + 4, NV_ENC_PARAMS_RC_VBR);
         enc_cfg.put_u32(RC_OFF + 20, 0); // averageBitRate = 0 (CQ-driven VBR)
         enc_cfg.put_u32(RC_OFF + 24, max_bps); // maxBitRate
@@ -327,7 +337,7 @@ impl NvencSession {
         rc_bits |= 0x0000_0008; // enableAQ = 1
         rc_bits &= !0x0000_0020; // enableLookahead = 0
         enc_cfg.put_u32(RC_OFF + 36, rc_bits);
-        enc_cfg.put_u8(RC_OFF + 88, 24); // targetQuality = 24
+        enc_cfg.put_u8(RC_OFF + 88, quality.cq); // targetQuality
         enc_cfg.put_u8(RC_OFF + 89, 0); // targetQualityLSB = 0
 
         // H.264 codec config (encodeCodecConfig at offset 168)
@@ -561,7 +571,7 @@ mod tests {
     fn test_nvenc_d3d11_session_encodes_solid_frame() {
         assert!(is_available(), "Expected nvEncodeAPI64.dll on NVIDIA GPU");
         let (device, tex) = create_test_d3d11_nv12(1920, 1080);
-        let mut sess = NvencSession::new(&device, &tex, 1920, 1080, 60, 10_000, 30)
+        let mut sess = NvencSession::new(&device, &tex, 1920, 1080, 60, EncodeQuality { cq: 24, max_kbps: 10_000 }, 30)
             .expect("NvencSession::new failed");
 
         let f0 = sess.encode_frame(true, 0, 0).expect("IDR frame encode failed");
@@ -581,10 +591,27 @@ mod tests {
     }
 
     #[test]
+    fn test_nvenc_keeps_up_with_120_fps() {
+        let (device, tex) = create_test_d3d11_nv12(2560, 1440);
+        let quality = EncodeQuality { cq: 17, max_kbps: 90_000 };
+        let mut sess = NvencSession::new(&device, &tex, 2560, 1440, 120, quality, 60)
+            .expect("1440p120 session failed");
+        sess.encode_frame(true, 0, 0).expect("IDR frame encode failed");
+        let started = std::time::Instant::now();
+        for idx in 1..=120u32 {
+            sess.encode_frame(idx % 60 == 0, idx, (idx as u64) * 8_333)
+                .expect("frame encode failed");
+        }
+        let elapsed = started.elapsed();
+        eprintln!("120 frames at 1440p took {elapsed:?}");
+        assert!(elapsed.as_secs_f64() < 1.0, "too slow for 120 fps: {elapsed:?}");
+    }
+
+    #[test]
     fn test_nvenc_recreates_after_reset() {
         for _ in 0..2 {
             let (device, tex) = create_test_d3d11_nv12(1280, 720);
-            let mut sess = NvencSession::new(&device, &tex, 1280, 720, 60, 8_000, 30)
+            let mut sess = NvencSession::new(&device, &tex, 1280, 720, 60, EncodeQuality { cq: 24, max_kbps: 8_000 }, 30)
                 .expect("NvencSession::new failed");
             let f0 = sess.encode_frame(true, 0, 0).expect("IDR encode failed");
             assert!(f0.is_idr && !f0.bytes.is_empty());

@@ -17,6 +17,16 @@ export function snapEdge(v: number): number {
   return v;
 }
 
+/** Where a freshly drawn zoom is shown: magnified up to 2.5x around the same spot, inside the frame. */
+export function magnifiedRect(src: RegionRect): RegionRect {
+  const k = Math.max(1, Math.min(2.5, 1 / Math.max(src.w, src.h)));
+  const w = src.w * k;
+  const h = src.h * k;
+  const x = Math.max(0, Math.min(1 - w, src.x + src.w / 2 - w / 2));
+  const y = Math.max(0, Math.min(1 - h, src.y + src.h / 2 - h / 2));
+  return { x, y, w, h };
+}
+
 export function computeMovedRect(orig: RegionRect, dx: number, dy: number): RegionRect {
   const maxX = Math.max(0, 1 - orig.w);
   const maxY = Math.max(0, 1 - orig.h);

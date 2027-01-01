@@ -1,3 +1,5 @@
+import type { CaptureStatus } from "../types/ipc";
+
 export function formatTime(secs: number): string {
   if (!Number.isFinite(secs) || secs < 0) return "0:00.0";
   const totalTenths = Math.round(secs * 10);
@@ -48,6 +50,20 @@ export function formatRelativeDate(ms: number): string {
   return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+/** True when two statuses render identically, so the 1 s poll can skip a re-render. */
+export function isSameVisibleStatus(a: CaptureStatus | null, b: CaptureStatus): boolean {
+  return (
+    a !== null &&
+    a.state === b.state &&
+    a.lastError === b.lastError &&
+    a.noVideoSignal === b.noVideoSignal &&
+    a.waitingForGame === b.waitingForGame &&
+    Math.round(a.bufferedSecs) === Math.round(b.bufferedSecs) &&
+    a.bufferedMb.toFixed(0) === b.bufferedMb.toFixed(0) &&
+    Math.floor(a.manualRecordingSecs) === Math.floor(b.manualRecordingSecs)
+  );
+}
+
 /**
  * Matches a clip filename against a flexible "any contain" search query:
  * - Splits query by whitespace; all tokens must match.
@@ -64,7 +80,7 @@ export function matchesClipQuery(fileName: string, query: string): boolean {
   return tokens.every((tok) => {
     if (lower.includes(tok)) return true;
     const tokCompact = tok.replace(/[^a-z0-9]/g, "");
-    if (!tokCompact) return true;
+    if (!tokCompact) return false;
     if (compact.includes(tokCompact)) return true;
     if (/^\d+$/.test(tokCompact) && digits.includes(tokCompact)) return true;
     return false;
@@ -139,3 +155,7 @@ export function evaluateMathExpression(raw: string): number | null {
   if (pos !== expr.length || !Number.isFinite(result)) return null;
   return result;
 }
+
+/** Windows paths can differ in case and slash direction and still be the same file. */
+export const isSamePath = (a: string, b: string): boolean =>
+  a.replace(/\//g, "\\").toLowerCase() === b.replace(/\//g, "\\").toLowerCase();

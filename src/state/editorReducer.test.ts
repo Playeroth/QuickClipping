@@ -4,6 +4,7 @@ import {
   createInitialEditorState,
   editorReducer,
   findPlayheadTargetIndex,
+  findTrimTargetIndex,
   getKeptDuration,
   getPlayableBounds,
   getTrimBounds,
@@ -12,6 +13,24 @@ import {
 } from "./editorReducer";
 
 describe("editorReducer", () => {
+  it("keeps undo steps inside the real duration once it is known", () => {
+    let state = createInitialEditorState(30.4);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    state = editorReducer(state, { type: "SYNC_DURATION", totalDuration: 30 });
+    state = editorReducer(state, { type: "UNDO" });
+    expect(state.clips).toEqual([{ kind: "clip", start: 0, end: 30 }]);
+    expect(state.timeline.trimEnd).toBe(30);
+  });
+
+  it("trims the segment on the right side of a split", () => {
+    let state = createInitialEditorState(20);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    expect(findTrimTargetIndex(state.clips, 10, "start", false)).toBe(1);
+    expect(findTrimTargetIndex(state.clips, 10, "end", false)).toBe(0);
+    expect(findTrimTargetIndex(state.clips, 0, "end", false)).toBe(-1);
+    expect(findTrimTargetIndex(state.clips, 20, "end", false)).toBe(1);
+  });
+
   it("turns deleted clips into selectable blank spaces and removes blanks individually or via DELETE_ALL_BLANKS", () => {
     let state = createInitialEditorState(30);
     state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
@@ -188,5 +207,44 @@ describe("editorReducer", () => {
     expect(startBounds.min).toBeLessThanOrEqual(startBounds.max);
     expect(endBounds.min).toBeLessThanOrEqual(endBounds.max);
     expect(endBounds.max).toBeCloseTo(10.05, 5);
+  });
+});
+
+describe("kept piece moved along the clip", () => {
+  const keep = (s: ReturnType<typeof createInitialEditorState>, start: number, end: number) =>
+    editorReducer(s, { type: "KEEP_WINDOW", start, end });
+
+  it("keeps only the window, can move or grow, and undoes in one step", () => {
+    const initial = createInitialEditorState(120);
+    const first = keep(initial, 50, 65);
+    expect(getKeptDuration(first.timeline)).toBeCloseTo(15);
+    expect(first.clips[first.selectedIndex ?? -1].kind).toBe("clip");
+
+    const moved = keep(first, 80, 110);
+    expect([moved.timeline.trimStart, moved.timeline.trimEnd]).toEqual([80, 110]);
+    expect(editorReducer(moved, { type: "UNDO" }).timeline).toEqual(first.timeline);
+  });
+
+  it("keeps cuts already made inside the window", () => {
+    let s = createInitialEditorState(120);
+    s = editorReducer(s, { type: "ADD_CUT", range: { start: 55, end: 58 } });
+    s = keep(s, 50, 65);
+    expect(s.timeline.cuts).toEqual([{ start: 55, end: 58 }]);
+    expect(getKeptDuration(s.timeline)).toBeCloseTo(12);
+  });
+
+  it("grows again after a split, and leaves no empty undo step", () => {
+    let s = editorReducer(createInitialEditorState(120), { type: "SPLIT_AT", time: 60 });
+    s = keep(keep(s, 50, 60), 40, 70);
+    expect(getKeptDuration(s.timeline)).toBeCloseTo(30);
+    expect(keep(s, 40, 70)).toBe(s);
+  });
+
+  it("records a whole drag as a single undo step", () => {
+    const start = keep(createInitialEditorState(120), 50, 65);
+    let s = editorReducer(start, { type: "KEEP_WINDOW", start: 51, end: 66 });
+    s = editorReducer(s, { type: "KEEP_WINDOW", start: 70, end: 85, record: false });
+    expect(s.timeline.trimStart).toBe(70);
+    expect(editorReducer(s, { type: "UNDO" }).timeline).toEqual(start.timeline);
   });
 });

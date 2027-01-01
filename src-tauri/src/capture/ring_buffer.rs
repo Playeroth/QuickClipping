@@ -1242,6 +1242,17 @@ mod tests {
     }
 
     #[test]
+    fn test_h264_gop_ring_keeps_15_minutes_at_120_fps() {
+        let mut rb = H264GopRingBuffer::new(120, 900.0, 64 * 1024 * 1024);
+        for frame in 0..(1_000 * 120u64) {
+            rb.push_frame(frame, &[0u8; 64], frame % 60 == 0);
+        }
+        let snap = rb.snapshot().unwrap();
+        assert!((snap.duration_secs - 900.0).abs() <= 1.0, "{}", snap.duration_secs);
+        assert_eq!(snap.start_frame_index + snap.total_frames, 1_000 * 120);
+    }
+
+    #[test]
     fn test_h264_gop_ring_enforces_max_bytes() {
         let mut rb = H264GopRingBuffer::new(60, 300.0, 64 * 1024);
         let big = vec![0xAAu8; 20 * 1024];
@@ -1300,7 +1311,7 @@ mod tests {
             (dev, t.unwrap())
         };
 
-        let mut enc = NvencSession::new(&device, &tex, 640, 360, 60, 4_000, 30).unwrap();
+        let mut enc = NvencSession::new(&device, &tex, 640, 360, 60, crate::capture::nvenc::EncodeQuality { cq: 24, max_kbps: 4_000 }, 30).unwrap();
         let mut h264_rb = H264GopRingBuffer::new(60, 10.0, 10 * 1024 * 1024);
         for f in 0..60u64 {
             let encoded = enc.encode_frame(f % 30 == 0, f as u32, f * 16_667).unwrap();

@@ -34,7 +34,8 @@ export const ui = {
     section: "rounded-control border border-zinc-800 bg-zinc-950/70 p-3.5",
     sidebar: "rounded-control border border-zinc-800 bg-zinc-950/75 p-3",
     toolbar: "border-b border-zinc-800 bg-zinc-900/95 px-4 py-2.5",
-    clip: "rounded-panel border border-zinc-800 bg-zinc-900/80 transition hover:border-zinc-600 hover:bg-zinc-900",
+    // content-visibility skips layout/paint for off-screen cards in large libraries
+    clip: "[content-visibility:auto] [contain-intrinsic-size:auto_320px] rounded-panel border border-zinc-800 bg-zinc-900/80 transition hover:border-zinc-600 hover:bg-zinc-900",
     pendingClip: "rounded-panel border border-zinc-700/80 bg-zinc-900/90",
   },
   input: {
@@ -43,9 +44,9 @@ export const ui = {
     select:
       "ui-select rounded-control border border-zinc-700 bg-zinc-900 py-1.5 pl-2.5 pr-9 text-zinc-100 outline-none focus:border-accent-border disabled:opacity-40",
     search:
-      "rounded-control border border-zinc-800 bg-zinc-900 text-zinc-100 placeholder-zinc-500 outline-none focus:border-accent-border",
-    range: "accent-accent-bright",
-    checkbox: "accent-accent-bright",
+      "rounded-control border border-zinc-800 bg-zinc-900 text-zinc-100 placeholder-zinc-400 outline-none focus:border-accent-border",
+    range: "accent-accent-control",
+    checkbox: "accent-accent-control",
   },
   heading: {
     section: "text-[11px] font-semibold uppercase tracking-wider text-zinc-400",
@@ -53,6 +54,12 @@ export const ui = {
   kbd: "rounded-chip border border-zinc-700/70 bg-zinc-800 px-1.5 py-0.5 text-zinc-200",
   badge: {
     overlay: "pointer-events-none rounded-chip bg-black/80 px-1.5 py-0.5 font-medium",
+  },
+  banner: {
+    warning:
+      "flex items-center gap-2 border-b border-amber-900/60 bg-amber-950/50 px-5 py-2 text-xs text-amber-200",
+    error:
+      "flex items-center gap-2 border-b border-red-900/60 bg-red-950/50 px-5 py-2 text-xs text-red-200",
   },
   modal: {
     backdrop: "fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm",

@@ -12,10 +12,12 @@ use crate::media::compress::{
 };
 use crate::media::library::{
     cache_dir_for_clips, delete_clip, ensure_preview_audio_tracks, ensure_timeline_filmstrip,
-    prewarm_clip_cache, prewarm_clip_cache_with_thumb_cb, replace_file_atomically,
+    ensure_timeline_waveform, share_dir_for_clips,
+    prewarm_clip_cache, prewarm_clip_cache_with_thumb_cb,
     restore_deleted_clip, reveal_in_explorer, seed_clip_info_fast, ClipInfo,
 };
 use serde::Serialize;
+use crate::media::library::{scan_clip_folder_with_pending, ClipScan, ScanBudget};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -76,6 +78,210 @@ fn validate_export_paths(
     ))
 }
 
+/// Validates a clip path sent by the frontend: inside the clip folder and named like a clip.
+fn validate_clip_path(path: &str, clip_folder: &Path, must_exist: bool) -> Result<PathBuf, String> {
+    let p = validate_path_in_roots(Path::new(path), &[clip_folder.to_path_buf()], must_exist)
+        .map_err(|e| e.to_string())?;
+    if !crate::sys::is_valid_clip_filename(&p) {
+        return Err("Not a clip file".to_string());
+    }
+    Ok(p)
+}
+
+/// Moves a finished export over the original clip. If another program keeps the original locked
+/// (e.g. an upload in progress), the export is saved next to it instead of being thrown away.
+fn commit_export(tmp: &Path, target: &Path, attempts: usize) -> Result<PathBuf, String> {
+    let Err(err) =
+        crate::sys::replace_file_atomically_cancellable(tmp, target, attempts, 75, None)
+    else {
+        return Ok(target.to_path_buf());
+    };
+    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let sibling = (1..1000)
+        .map(|n| {
+            let suffix = if n == 1 { String::new() } else { format!("_{n}") };
+            target.with_file_name(format!("{stem}_edited{suffix}.{ext}"))
+        })
+        .find(|p| !p.exists());
+    if let Some(sibling) = sibling {
+        if std::fs::rename(tmp, &sibling).is_ok() {
+            return Ok(sibling);
+        }
+    }
+    let _ = std::fs::remove_file(tmp);
+    Err(err.to_string())
+}
+
+/// Puts a finished export where it was asked to go. A clipboard failure is reported in the result,
+/// never as an export failure: the file is already in place by then.
+async fn deliver_export(
+    tmp: PathBuf,
+    delivery: Delivery,
+    mut result: ExportResult,
+) -> Result<ExportResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let (saved, copy) = match delivery {
+            Delivery::Replace(original) => (commit_export(&tmp, &original, 40)?, false),
+            Delivery::Share(target) => (move_export(&tmp, &target)?, true),
+            Delivery::File(target) => {
+                let saved = move_export(&tmp, &target)?;
+                *LAST_SAVED_AS.lock().unwrap() = Some(saved.clone());
+                (saved, false)
+            }
+        };
+        if copy {
+            result.copy_error = copy_file_to_clipboard(&saved).err().map(|e| e.to_string());
+        }
+        result.output_path = saved.to_string_lossy().to_string();
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Refreshes the library when an export landed in it, and drops old pasted copies.
+fn after_delivery(
+    app: &AppHandle,
+    result: &ExportResult,
+    destination: ExportDestination,
+    clip_folder: PathBuf,
+) {
+    let saved = PathBuf::from(&result.output_path);
+    if destination == ExportDestination::Clipboard {
+        std::thread::spawn(move || {
+            crate::media::library::remove_old_shares(&clip_folder, std::time::SystemTime::now());
+        });
+    } else if saved
+        .parent()
+        .is_some_and(|dir| normalize_path_key(dir) == normalize_path_key(&clip_folder))
+    {
+        spawn_prewarm_clip_cache(saved, clip_folder);
+        let _ = app.emit("clips-changed", &result.output_path);
+    }
+}
+
+/// Where the editor asked an export to go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportDestination {
+    /// A copy ready to paste. The original clip is not touched.
+    Clipboard,
+    /// A file the user picks in the native save dialog. The original clip is not touched.
+    SaveAs,
+    /// Overwrites the original clip.
+    Replace,
+}
+
+enum Delivery {
+    Replace(PathBuf),
+    Share(PathBuf),
+    File(PathBuf),
+}
+
+/// Moves a finished export to `target`, copying when it is on another drive. The target only ever
+/// appears complete, and the temp file never outlives a failure.
+fn move_export(tmp: &Path, target: &Path) -> Result<PathBuf, String> {
+    let moved = target
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| crate::sys::replace_file_atomically(tmp, target))
+        .or_else(|err| {
+            if err.kind() != std::io::ErrorKind::CrossesDevices {
+                return Err(err);
+            }
+            let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+            let staged = unique_temp_path(target, "export", 2, ext);
+            let res = std::fs::copy(tmp, &staged)
+                .and_then(|_| crate::sys::replace_file_atomically(&staged, target));
+            let _ = std::fs::remove_file(if res.is_ok() { tmp } else { &staged });
+            res
+        });
+    match moved {
+        Ok(()) => Ok(target.to_path_buf()),
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            Err(format!("Could not save the export: {e}"))
+        }
+    }
+}
+
+/// Picks an unused `<clip>_cut.mp4` name. Names are never reused while the file exists, because an
+/// earlier copy may still be uploading.
+fn next_share_path(clip_folder: &Path, clip: &Path) -> PathBuf {
+    let dir = share_dir_for_clips(clip_folder);
+    let stem = clip.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = clip.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    (1..10_000)
+        .map(|n| {
+            let suffix = if n == 1 { String::new() } else { format!("_{n}") };
+            dir.join(format!("{stem}_cut{suffix}.{ext}"))
+        })
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(format!("{stem}_cut.{ext}")))
+}
+
+/// Last file written through the save dialog: its folder is offered next time, and the editor may
+/// show it in Explorer although it is outside the clip folder.
+static LAST_SAVED_AS: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Asks where to save with the native dialog. The path never comes from the web page.
+async fn pick_export_path(app: &AppHandle, clip: &Path) -> Result<PathBuf, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let stem = clip.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = clip
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp4")
+        .to_ascii_lowercase();
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Save clip as")
+        .set_file_name(format!("{stem}_cut.{ext}"))
+        .add_filter("Video", &[ext.as_str()]);
+    // Windows would suggest Documents, which OneDrive often uploads
+    let last_dir = LAST_SAVED_AS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .filter(|d| d.is_dir());
+    if let Some(dir) = last_dir.or_else(|| app.path().video_dir().ok()) {
+        dialog = dialog.set_directory(dir);
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        dialog = dialog.set_parent(&window);
+    }
+    let picked = tokio::task::spawn_blocking(move || dialog.blocking_save_file())
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Save cancelled.")?
+        .into_path()
+        .map_err(|e| e.to_string())?;
+    let typed = picked.clone();
+    let picked = with_extension(picked, &ext);
+    if picked != typed && picked.exists() {
+        // Windows only asked about the name as typed
+        let name = picked.file_name().unwrap_or_default().to_string_lossy().to_string();
+        return Err(format!("{name} already exists. Pick another name."));
+    }
+    if normalize_path_key(&picked) == normalize_path_key(clip) {
+        return Err("Pick another name, or use Replace Original to overwrite this clip.".into());
+    }
+    Ok(picked)
+}
+
+/// Appends `ext` when the typed name does not end with it ("v1.2" becomes "v1.2.mp4").
+fn with_extension(path: PathBuf, ext: &str) -> PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+        return path;
+    }
+    let mut name = path.into_os_string();
+    name.push(format!(".{ext}"));
+    PathBuf::from(name)
+}
+
 fn active_save_slot() -> &'static Mutex<Option<(String, ClipInfo)>> {
     ACTIVE_SAVE.get_or_init(|| Mutex::new(None))
 }
@@ -110,14 +316,125 @@ fn normalize_clip_key(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_clip_key, validate_export_paths};
-    use std::path::Path;
+    #[test]
+    fn test_clearing_the_slot_never_cancels_an_adopted_prebake() {
+        use super::{InFlightPrebake, PrebakeSlot};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::Arc;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inflight = |id| InFlightPrebake {
+            id,
+            signature: "s".into(),
+            input_path: "a.mp4".into(),
+            temp_path: "t.mp4".into(),
+            cancel: Arc::clone(&cancel),
+            progress_bits: Arc::new(AtomicU32::new(0)),
+            emit_progress: Arc::new(AtomicBool::new(false)),
+            done_rx: tokio::sync::watch::channel(None).1,
+        };
+        let mut slot = PrebakeSlot::default();
+        slot.in_flight = Some(inflight(1));
+        assert!(slot.adopt_in_flight().is_some());
+        slot.clear();
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(slot.release_adopted(1));
+        assert!(!slot.release_adopted(1));
+
+        slot.in_flight = Some(inflight(2));
+        slot.clear();
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
+    use super::{
+        commit_export, move_export, next_share_path, normalize_clip_key, validate_clip_path,
+        validate_export_paths, with_extension,
+    };
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn test_share_exports_never_touch_the_original_or_reuse_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("Clip_1.mp4");
+        std::fs::write(&clip, b"original").unwrap();
+
+        let first = next_share_path(dir.path(), &clip);
+        assert_eq!(first.file_name().unwrap(), "Clip_1_cut.mp4");
+        let tmp = dir.path().join(".Clip_1.edit.tmp.mp4");
+        std::fs::write(&tmp, b"cut").unwrap();
+        assert_eq!(move_export(&tmp, &first).unwrap(), first);
+
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&first).unwrap(), b"cut");
+        assert_eq!(std::fs::read(&clip).unwrap(), b"original");
+        let second = next_share_path(dir.path(), &clip);
+        assert_eq!(second.file_name().unwrap(), "Clip_1_cut_2.mp4");
+        // Pasting again later must be allowed by the same path check used for clips
+        assert!(validate_clip_path(first.to_str().unwrap(), dir.path(), true).is_ok());
+    }
+
+    #[test]
+    fn test_failed_move_removes_the_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("t.mp4");
+        std::fs::write(&tmp, b"cut").unwrap();
+        let blocked = dir.path().join("taken");
+        std::fs::create_dir_all(blocked.join("x")).unwrap();
+        assert!(move_export(&tmp, &blocked).is_err());
+        assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn test_save_as_always_gets_the_video_extension() {
+        let ext = |p: &str| with_extension(PathBuf::from(p), "mp4").to_string_lossy().to_string();
+        assert_eq!(ext("funny"), "funny.mp4");
+        assert_eq!(ext("v1.2"), "v1.2.mp4");
+        assert_eq!(ext("a.MP4"), "a.MP4");
+    }
 
     #[test]
     fn test_normalize_clip_key_is_unicode_case_insensitive() {
         let a = Path::new(r"\\?\C:\Vídeos\ÁLBUM\Clip.MP4");
         let b = Path::new(r"C:\vídeos\álbum\clip.mp4");
         assert_eq!(normalize_clip_key(a), normalize_clip_key(b));
+    }
+
+    #[test]
+    fn test_locked_original_keeps_export_next_to_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("Clip_a.mp4");
+        let tmp = dir.path().join(".Clip_a.edit_1.tmp.mp4");
+        std::fs::write(&clip, b"original").unwrap();
+        std::fs::write(&tmp, b"edited").unwrap();
+
+        // Another program reads the clip without allowing it to be replaced
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&clip)
+            .unwrap();
+        let saved = commit_export(&tmp, &clip, 2).unwrap();
+        assert_eq!(saved, dir.path().join("Clip_a_edited.mp4"));
+        assert_eq!(std::fs::read(&saved).unwrap(), b"edited");
+        drop(lock);
+        assert_eq!(std::fs::read(&clip).unwrap(), b"original");
+
+        std::fs::write(&tmp, b"edited again").unwrap();
+        assert_eq!(commit_export(&tmp, &clip, 2).unwrap(), clip);
+        assert_eq!(std::fs::read(&clip).unwrap(), b"edited again");
+    }
+
+    #[test]
+    fn test_only_clip_files_can_be_deleted_or_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Clip_a.mp4", "notes.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let check = |name: &str| {
+            validate_clip_path(&dir.path().join(name).to_string_lossy(), dir.path(), true)
+        };
+        assert!(check("Clip_a.mp4").is_ok());
+        assert!(check("notes.txt").is_err());
     }
 
     #[test]
@@ -348,9 +665,25 @@ pub struct InFlightPrebake {
 pub struct PrebakeSlot {
     pub ready: Option<ReadyPrebake>,
     pub in_flight: Option<InFlightPrebake>,
+    /// Pre-bakes an export is waiting for, as (id, cancel flag). `clear` leaves them alone, so
+    /// opening another clip never kills an export in progress.
+    adopted: Vec<(u64, Arc<AtomicBool>)>,
 }
 
 impl PrebakeSlot {
+    fn adopt_in_flight(&mut self) -> Option<InFlightPrebake> {
+        let inflight = self.in_flight.take()?;
+        self.adopted.push((inflight.id, Arc::clone(&inflight.cancel)));
+        Some(inflight)
+    }
+
+    /// Removes `id` from the adopted list, telling whether it was there.
+    fn release_adopted(&mut self, id: u64) -> bool {
+        let before = self.adopted.len();
+        self.adopted.retain(|(other, _)| *other != id);
+        self.adopted.len() != before
+    }
+
     pub fn clear(&mut self) {
         if let Some(inflight) = self.in_flight.take() {
             inflight.cancel.store(true, Ordering::SeqCst);
@@ -368,6 +701,31 @@ pub struct AppState {
     pub export_cancel: Arc<AtomicBool>,
     pub hotkey_capture_gen: Arc<AtomicU64>,
     pub prebake: Arc<Mutex<PrebakeSlot>>,
+    /// Problem the user must know about (hotkey not registered, buffer not started). Stored so the
+    /// window can fetch it even when it happened before the frontend was listening.
+    pub app_notice: Mutex<Option<String>>,
+}
+
+/// Stores the current app notice (or clears it with `None`) and tells the window about changes.
+pub fn set_app_notice(app: &AppHandle, notice: Option<String>) {
+    let state = app.state::<AppState>();
+    let mut current = state.app_notice.lock().unwrap();
+    if *current != notice {
+        *current = notice.clone();
+        drop(current);
+        let _ = app.emit("app-notice", notice);
+    }
+}
+
+#[tauri::command]
+pub fn get_app_notice(state: State<'_, AppState>) -> Option<String> {
+    state.app_notice.lock().unwrap().clone()
+}
+
+/// Memory installed in this PC, in decimal MB (0 when unknown).
+#[tauri::command]
+pub fn get_total_ram_mb() -> f64 {
+    crate::capture::total_ram_bytes() as f64 / 1_000_000.0
 }
 
 #[tauri::command]
@@ -376,11 +734,16 @@ pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
 }
 
 #[tauri::command]
-pub fn save_settings(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> Result<AppSettings, String> {
+pub async fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || save_settings_blocking(&app, settings))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn save_settings_blocking(app: &AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _serialized = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = app.state::<AppState>();
     let clean = settings.sanitized();
     clean.save_default().map_err(|e| e.to_string())?;
     let _ = clean.ensure_clip_folder();
@@ -389,12 +752,15 @@ pub fn save_settings(
     let restart_capture = guard.width != clean.width
         || guard.height != clean.height
         || guard.fps != clean.fps
+        || guard.video_quality != clean.video_quality
         || guard.bitrate_kbps != clean.bitrate_kbps
         || guard.mic_enabled != clean.mic_enabled
         || guard.mic_device_id != clean.mic_device_id
         || guard.capture_cursor != clean.capture_cursor
+        || guard.capture_source != clean.capture_source
+        || guard.capture_monitor != clean.capture_monitor
         || guard.replay_buffer_secs != clean.replay_buffer_secs;
-    *guard = clean.clone();
+    let previous = std::mem::replace(&mut *guard, clean.clone());
     drop(guard);
 
     if !clean.has_capture_bind() {
@@ -407,29 +773,37 @@ pub fn save_settings(
         let was_running = cap.status().state != crate::capture::CaptureState::Idle;
         if was_running {
             cap.stop();
-            let _ = cap.start_buffering(&clean);
+            if let Err(e) = cap.start_buffering(&clean) {
+                eprintln!("[QuickClipping] Buffer restart failed: {e}");
+            }
         }
     }
+    finish_interrupted_recording_in_background(app, &state, previous);
 
-    let _ = crate::register_hotkeys(&app, &clean);
+    let _ = crate::register_hotkeys(app, &clean);
     crate::config::sync_windows_startup_entry(clean.launch_on_startup);
     Ok(clean)
 }
 
 #[tauri::command]
-pub fn set_hotkeys_paused(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    paused: bool,
-) -> Result<(), String> {
+pub async fn set_hotkeys_paused(app: AppHandle, paused: bool) -> Result<(), String> {
     if paused {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
         let _ = app.global_shortcut().unregister_all();
-    } else {
-        let settings = state.settings.lock().unwrap().clone();
-        let _ = crate::register_hotkeys(&app, &settings);
+        return Ok(());
     }
-    Ok(())
+    register_current_hotkeys(app).await
+}
+
+/// Registers the saved hotkeys from a worker thread. `register_hotkeys` holds a lock while it waits
+/// for the main thread, so it must never run on the main thread once the app is up.
+async fn register_current_hotkeys(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = app.state::<AppState>().settings.lock().unwrap().clone();
+        let _ = crate::register_hotkeys(&app, &settings);
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -679,18 +1053,28 @@ pub fn start_hotkey_capture(
 }
 
 #[tauri::command]
-pub fn stop_hotkey_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.hotkey_capture_gen.fetch_add(1, Ordering::SeqCst);
-    let settings = state.settings.lock().unwrap().clone();
-    let _ = crate::register_hotkeys(&app, &settings);
-    Ok(())
+pub async fn stop_hotkey_capture(app: AppHandle) -> Result<(), String> {
+    app.state::<AppState>()
+        .hotkey_capture_gen
+        .fetch_add(1, Ordering::SeqCst);
+    register_current_hotkeys(app).await
 }
 
 #[tauri::command]
-pub fn get_capture_status(state: State<'_, AppState>) -> CaptureStatus {
-    let mut cap = state.capture.lock().unwrap();
-    cap.check_session_alive();
-    cap.status()
+pub async fn get_capture_status(app: AppHandle) -> Result<CaptureStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let status = {
+            let mut cap = state.capture.lock().unwrap();
+            cap.check_session_alive();
+            cap.status()
+        };
+        let settings = state.settings.lock().unwrap().clone();
+        finish_interrupted_recording_in_background(&app, &state, settings);
+        status
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -713,9 +1097,14 @@ pub async fn start_buffering(app: AppHandle) -> Result<CaptureStatus, String> {
 pub async fn stop_capture(app: AppHandle) -> Result<CaptureStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut cap = state.capture.lock().unwrap();
-        cap.stop();
-        Ok(cap.status())
+        let status = {
+            let mut cap = state.capture.lock().unwrap();
+            cap.stop();
+            cap.status()
+        };
+        let settings = state.settings.lock().unwrap().clone();
+        finish_interrupted_recording_in_background(&app, &state, settings);
+        Ok(status)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -775,65 +1164,178 @@ pub fn toggle_manual_recording_inner(
         return Ok(status);
     }
 
-    let prepared = prepared_stop.unwrap();
+    finish_recording(app, state, prepared_stop.unwrap(), &settings)?;
+    Ok(state.capture.lock().unwrap().status())
+}
+
+/// Recordings being muxed right now; app exit waits for them.
+static FINISHING_RECORDINGS: AtomicU32 = AtomicU32::new(0);
+
+struct FinishingGuard;
+
+impl FinishingGuard {
+    fn new() -> Self {
+        FINISHING_RECORDINGS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for FinishingGuard {
+    fn drop(&mut self) {
+        FINISHING_RECORDINGS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Saves the manual recording that was running when capture stopped, if there was one.
+fn finish_interrupted_recording_in_background(
+    app: &AppHandle,
+    state: &AppState,
+    settings: AppSettings,
+) {
+    let Some(prepared) = state.capture.lock().unwrap().take_interrupted_recording() else {
+        return;
+    };
+    let guard = FinishingGuard::new();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let _ = finish_recording(&app, &app.state::<AppState>(), prepared, &settings);
+    });
+}
+
+/// Called on exit, after capture stopped: saves an interrupted recording and waits for any clip
+/// or recording that is still being written.
+pub fn finish_saves_on_exit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let interrupted = state.capture.lock().unwrap().take_interrupted_recording();
+    if let Some(prepared) = interrupted {
+        let settings = state.settings.lock().unwrap().clone();
+        let _ = finish_recording(app, &state, prepared, &settings);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < deadline
+        && (FINISHING_RECORDINGS.load(Ordering::SeqCst) > 0
+            || active_save_slot().lock().unwrap().is_some())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn finish_recording(
+    app: &AppHandle,
+    state: &AppState,
+    prepared: crate::capture::PreparedManualStop,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    let _finishing = FinishingGuard::new();
     let pending_id = next_pending_clip_id();
+    emit_clip_saving(app, &pending_id, "Saving recording...");
+    let mut results = prepared.finish().into_iter();
+    let main = match results.next() {
+        Some(result) => publish_finished(app, settings, pending_id, result),
+        None => Ok(String::new()),
+    };
+    if let Ok(path) = &main {
+        *state.latest_clip_path.lock().unwrap() = Some(path.clone());
+    }
+    // Recordings of the other monitors
+    for result in results {
+        let _ = publish_finished(app, settings, next_pending_clip_id(), result);
+    }
+    main.map(|_| ())
+}
+
+#[tauri::command]
+pub async fn toggle_manual_recording(app: AppHandle) -> Result<CaptureStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        toggle_manual_recording_inner(&app, &app.state::<AppState>())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_instant_clip(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        trigger_save_clip(&app, &app.state::<AppState>())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Saves the clips of the other monitors while the main one is written.
+fn save_extra_clips(
+    app: &AppHandle,
+    settings: &AppSettings,
+    clips: Vec<crate::capture::PreparedInstantClip>,
+) {
+    for clip in clips {
+        let pending_id = next_pending_clip_id();
+        emit_clip_saving(app, &pending_id, "Saving clip...");
+        let guard = FinishingGuard::new();
+        let (app, settings) = (app.clone(), settings.clone());
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let size = clip.size;
+            let result = clip.finish().map(|res| (res, size));
+            let _ = publish_finished(&app, &settings, pending_id, result);
+        });
+    }
+}
+
+fn emit_clip_saving(app: &AppHandle, id: &str, label: &str) {
     let _ = app.emit(
         "clip-saving",
         ClipSavingPayload {
-            id: pending_id.clone(),
-            label: "Saving recording...".to_string(),
+            id: id.to_string(),
+            label: label.to_string(),
         },
     );
-    match prepared.finish() {
-        Ok(res) => {
+}
+
+/// Tells the window that a clip is ready or why it failed. Returns its path.
+fn publish_finished(
+    app: &AppHandle,
+    settings: &AppSettings,
+    pending_id: String,
+    result: Result<crate::capture::FinishedRecording, crate::capture::CaptureError>,
+) -> Result<String, String> {
+    match result {
+        Ok((res, (width, height))) => {
             let path_str = res.output_path.to_string_lossy().to_string();
             let clip_folder = PathBuf::from(&settings.clip_folder);
-            let clip_info = seed_clip_info_fast(
+            let clip = seed_clip_info_fast(
                 &res.output_path,
                 &clip_folder,
                 res.duration_secs,
-                settings.width,
-                settings.height,
+                width,
+                height,
                 settings.fps as f64,
                 res.audio_track_labels,
             );
-            *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
             let _ = app.emit(
                 "clip-saved",
                 ClipSavedPayload {
                     id: pending_id,
-                    path: path_str,
-                    clip: clip_info,
+                    path: path_str.clone(),
+                    clip,
                 },
             );
             spawn_prewarm_clip_cache_with_event(app.clone(), res.output_path, clip_folder);
+            Ok(path_str)
         }
         Err(e) => {
-            let err = e.to_string();
+            let error = e.to_string();
             let _ = app.emit(
                 "clip-save-failed",
                 ClipSaveFailedPayload {
                     id: pending_id,
-                    error: err.clone(),
+                    error: error.clone(),
                 },
             );
-            return Err(err);
+            Err(error)
         }
     }
-    Ok(state.capture.lock().unwrap().status())
-}
-
-#[tauri::command]
-pub fn toggle_manual_recording(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<CaptureStatus, String> {
-    toggle_manual_recording_inner(&app, &state)
-}
-
-#[tauri::command]
-pub fn save_instant_clip(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    trigger_save_clip(&app, &state)
 }
 
 pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, String> {
@@ -855,25 +1357,35 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
                 },
             );
         }
-        (is_active, cap.prepare_instant_clip(&settings))
+        (is_active, cap.prepare_instant_clips(&settings))
     };
+    finish_interrupted_recording_in_background(app, state, settings.clone());
 
     let prepared = match prepared {
-        Ok(p) => p,
+        Ok(mut clips) => {
+            let extra = clips.split_off(1);
+            save_extra_clips(app, &settings, extra);
+            clips.remove(0)
+        }
         Err(e) => {
-            let err = e.to_string();
-            if is_active {
-                let _ = app.emit(
-                    "clip-save-failed",
-                    ClipSaveFailedPayload {
-                        id: pending_id,
-                        error: err.clone(),
-                    },
-                );
-            }
+            let err = if is_active {
+                e.to_string()
+            } else {
+                "The buffer is off. Start it to save clips.".to_string()
+            };
+            let _ = app.emit(
+                "clip-save-failed",
+                ClipSaveFailedPayload {
+                    id: pending_id,
+                    error: err.clone(),
+                },
+            );
             return Err(err);
         }
     };
+
+    let mut settings = settings;
+    (settings.width, settings.height) = prepared.size;
 
     // Publish the reserved ClipInfo immediately (<1 ms from RAM snapshot, before any HDD write)
     // so pressing "Open clip to Editor" opens a live reserved editor with exact duration and audio tracks.
@@ -1183,17 +1695,60 @@ pub fn open_quick_editor_window(app: AppHandle, clip_path: String) {
     open_editor_for_clip(&app, &clip_path);
 }
 
+/// A folder full of clips never seen before shows its newest ones after this long. The older ones
+/// and the missing pictures follow in the background.
+const LIST_BUDGET: ScanBudget = ScanBudget {
+    thumbnails: std::time::Duration::from_millis(500),
+    total: std::time::Duration::from_millis(1200),
+};
+
 #[tauri::command]
-pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipInfo>, String> {
+pub async fn list_clips(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ClipInfo>, String> {
+    static FILLING: AtomicBool = AtomicBool::new(false);
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     let pending = pending_remux_seeded_map();
     tokio::task::spawn_blocking(move || {
-        crate::media::library::scan_clip_folder_with_pending(
-            &clip_folder,
-            ffprobe_exe(),
-            ffmpeg_exe(),
-            &pending,
-        )
+        let lacks_picture = |c: &ClipInfo, pending: &HashMap<String, Option<ClipInfo>>| {
+            c.thumbnail_path.is_none() && !pending.values().flatten().any(|p| p.path == c.path)
+        };
+        let scan = move |folder: &Path, pending: &HashMap<String, Option<ClipInfo>>, budget| {
+            scan_clip_folder_with_pending(folder, ffprobe_exe(), ffmpeg_exe(), pending, budget)
+        };
+        let ClipScan { clips, complete } = scan(&clip_folder, &pending, LIST_BUDGET)?;
+        let mut missing: Vec<ClipInfo> =
+            clips.iter().filter(|c| lacks_picture(c, &pending)).cloned().collect();
+        if (!complete || !missing.is_empty()) && !FILLING.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(move || {
+                if !complete {
+                    let rest = ScanBudget {
+                        thumbnails: std::time::Duration::ZERO,
+                        ..ScanBudget::UNLIMITED
+                    };
+                    if let Ok(all) = scan(&clip_folder, &pending, rest) {
+                        missing = all.clips;
+                        missing.retain(|c| lacks_picture(c, &pending));
+                    }
+                    let _ = app.emit("clips-changed", "");
+                }
+                // Let the page receive the list before pictures for it arrive
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::media::library::fill_thumbnails(&missing, &clip_folder, ffmpeg_exe(), |clip, thumb| {
+                    let _ = app.emit(
+                        "clip-thumbnail-ready",
+                        serde_json::json!({
+                            "id": clip.id,
+                            "path": clip.path,
+                            "thumbnailPath": thumb.to_string_lossy(),
+                        }),
+                    );
+                });
+                FILLING.store(false, Ordering::SeqCst);
+            });
+        }
+        Ok::<_, crate::media::library::LibraryError>(clips)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1259,6 +1814,33 @@ pub async fn get_timeline_filmstrip(
     .map_err(|e| e.to_string())??;
 
     Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn get_timeline_waveform(
+    state: State<'_, AppState>,
+    clip_path: String,
+    clip_id: String,
+    track_count: usize,
+) -> Result<String, String> {
+    let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
+    let cache_dir = cache_dir_for_clips(&clip_folder);
+    tokio::task::spawn_blocking(move || {
+        let validated = validate_path_in_roots(Path::new(&clip_path), &[clip_folder], true)
+            .map_err(|e| e.to_string())?;
+        wait_for_pending_remux(&validated);
+        ensure_timeline_waveform(
+            &validated,
+            &clip_id,
+            &cache_dir,
+            ffmpeg_exe(),
+            track_count.min(16),
+        )
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1374,6 +1956,11 @@ pub async fn prebake_export(
             {
                 export_res.output_path = temp_path.to_string_lossy().to_string();
                 let mut slot = prebake_arc.lock().unwrap();
+                if slot.release_adopted(id) {
+                    drop(slot);
+                    let _ = done_tx.send(Some(Ok(export_res)));
+                    return;
+                }
                 let still_current = slot
                     .in_flight
                     .as_ref()
@@ -1396,6 +1983,7 @@ pub async fn prebake_export(
             Ok(_) => {
                 let _ = std::fs::remove_file(&temp_path);
                 let mut slot = prebake_arc.lock().unwrap();
+                slot.release_adopted(id);
                 if slot.in_flight.as_ref().map(|f| f.id == id).unwrap_or(false) {
                     slot.in_flight = None;
                 }
@@ -1404,6 +1992,7 @@ pub async fn prebake_export(
             Err(e) => {
                 let _ = std::fs::remove_file(&temp_path);
                 let mut slot = prebake_arc.lock().unwrap();
+                slot.release_adopted(id);
                 if slot.in_flight.as_ref().map(|f| f.id == id).unwrap_or(false) {
                     slot.in_flight = None;
                 }
@@ -1421,7 +2010,7 @@ pub async fn export_clip(
     app: AppHandle,
     state: State<'_, AppState>,
     mut req: ExportRequest,
-    copy_to_clipboard: bool,
+    destination: ExportDestination,
     signature: Option<String>,
 ) -> Result<ExportResult, String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
@@ -1431,14 +2020,20 @@ pub async fn export_clip(
 
     let (orig_input, orig_output) =
         validate_export_paths(&req.input_path, &req.output_path, &clip_folder)?;
-    let in_place = normalize_path_key(&orig_input) == normalize_path_key(&orig_output);
     req.input_path = orig_input.to_string_lossy().to_string();
-    req.output_path = orig_output.to_string_lossy().to_string();
+    let delivery = match destination {
+        ExportDestination::Replace => Delivery::Replace(orig_output.clone()),
+        ExportDestination::Clipboard => {
+            Delivery::Share(next_share_path(&clip_folder, &orig_input))
+        }
+        // The background pre-bake keeps running while the user picks a place
+        ExportDestination::SaveAs => Delivery::File(pick_export_path(&app, &orig_input).await?),
+    };
 
     // Fast path: check if an exact matching background pre-bake is ready or in-flight!
-    if in_place {
+    {
         if let Some(ref sig) = signature {
-            let mut ready_hit: Option<ReadyPrebake> = None;
+            let mut ready_hit: Option<(PathBuf, ExportResult)> = None;
             let mut inflight_rx: Option<
                 tokio::sync::watch::Receiver<Option<Result<ExportResult, String>>>,
             > = None;
@@ -1450,18 +2045,19 @@ pub async fn export_clip(
                         && ready.input_path == orig_input
                         && is_non_empty_file(&ready.temp_path)
                     {
-                        ready_hit = slot.ready.take();
+                        ready_hit = slot.ready.take().map(|r| (r.temp_path, r.result));
                     }
                 }
-                if ready_hit.is_none() {
-                    if let Some(ref inflight) = slot.in_flight {
-                        if &inflight.signature == sig && inflight.input_path == orig_input {
-                            inflight.emit_progress.store(true, Ordering::SeqCst);
-                            let cur_p =
-                                f32::from_bits(inflight.progress_bits.load(Ordering::Relaxed));
-                            let _ = app.emit("export-progress", cur_p);
-                            inflight_rx = Some(inflight.done_rx.clone());
-                        }
+                let matches = slot
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|f| &f.signature == sig && f.input_path == orig_input);
+                if ready_hit.is_none() && matches {
+                    if let Some(inflight) = slot.adopt_in_flight() {
+                        inflight.emit_progress.store(true, Ordering::SeqCst);
+                        let cur_p = f32::from_bits(inflight.progress_bits.load(Ordering::Relaxed));
+                        let _ = app.emit("export-progress", cur_p);
+                        inflight_rx = Some(inflight.done_rx);
                     }
                 }
             }
@@ -1469,22 +2065,12 @@ pub async fn export_clip(
             if let Some(mut rx) = inflight_rx {
                 loop {
                     if let Some(outcome) = rx.borrow().clone() {
-                        if outcome.is_ok() {
-                            let mut slot = state.prebake.lock().unwrap();
-                            if let Some(ref ready) = slot.ready {
-                                if &ready.signature == sig
-                                    && ready.input_path == orig_input
-                                    && is_non_empty_file(&ready.temp_path)
-                                {
-                                    ready_hit = slot.ready.take();
-                                }
+                        match outcome {
+                            Ok(res) => ready_hit = Some((PathBuf::from(&res.output_path), res)),
+                            Err(_) if state.export_cancel.load(Ordering::SeqCst) => {
+                                return Err("Export cancelled.".to_string());
                             }
-                        } else if state.export_cancel.load(Ordering::SeqCst) {
-                            return Err("Export cancelled.".to_string());
-                        } else if let Err(ref e) = outcome {
-                            if e != "superseded" {
-                                return Err(e.clone());
-                            }
+                            Err(e) => return Err(e),
                         }
                         break;
                     }
@@ -1494,26 +2080,11 @@ pub async fn export_clip(
                 }
             }
 
-            if let Some(hit) = ready_hit {
-                if is_non_empty_file(&hit.temp_path) {
-                    let temp_path = hit.temp_path;
-                    let orig_out_clone = orig_output.clone();
-                    let do_copy = copy_to_clipboard;
-                    tokio::task::spawn_blocking(move || -> Result<(), String> {
-                        replace_file_atomically(&temp_path, &orig_out_clone)
-                            .map_err(|e| e.to_string())?;
-                        if do_copy {
-                            copy_file_to_clipboard(&orig_out_clone).map_err(|e| e.to_string())?;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|e| e.to_string())??;
-                    let mut result = hit.result;
-                    result.output_path = orig_output.to_string_lossy().to_string();
-                    spawn_prewarm_clip_cache(orig_output.clone(), clip_folder);
+            if let Some((temp_path, baked)) = ready_hit {
+                if is_non_empty_file(&temp_path) {
+                    let result = deliver_export(temp_path, delivery, baked).await?;
                     let _ = app.emit("export-progress", 1.0_f32);
-                    let _ = app.emit("clips-changed", &result.output_path);
+                    after_delivery(&app, &result, destination, clip_folder);
                     return Ok(result);
                 }
             }
@@ -1522,18 +2093,13 @@ pub async fn export_clip(
         state.prebake.lock().unwrap().clear();
     }
 
-    let temp_output = if in_place {
-        let ext = orig_output
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("mp4");
-        let seq = PENDING_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = unique_temp_path(&orig_output, "edit", seq, ext);
-        req.output_path = tmp.to_string_lossy().to_string();
-        Some(tmp)
-    } else {
-        None
-    };
+    let ext = orig_output
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mp4");
+    let seq = PENDING_CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_output = unique_temp_path(&orig_output, "edit", seq, ext);
+    req.output_path = temp_output.to_string_lossy().to_string();
 
     let result_res = tokio::task::spawn_blocking(move || {
         wait_for_pending_remux(&orig_input);
@@ -1550,45 +2116,27 @@ pub async fn export_clip(
     .await
     .map_err(|e| e.to_string())?;
 
-    let mut result = match result_res {
+    let result = match result_res {
         Ok(r) => r,
         Err(e) => {
-            if let Some(tmp) = temp_output {
-                let _ = std::fs::remove_file(tmp);
-            }
+            let _ = std::fs::remove_file(temp_output);
             return Err(e.to_string());
         }
     };
 
-    if let Some(tmp) = temp_output {
-        let orig_out_clone = orig_output.clone();
-        let do_copy = copy_to_clipboard;
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            replace_file_atomically(&tmp, &orig_out_clone).map_err(|e| e.to_string())?;
-            if do_copy {
-                copy_file_to_clipboard(&orig_out_clone).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        result.output_path = orig_output.to_string_lossy().to_string();
-        spawn_prewarm_clip_cache(orig_output.clone(), clip_folder);
-    } else if copy_to_clipboard {
-        let out_copy = PathBuf::from(&result.output_path);
-        tokio::task::spawn_blocking(move || copy_file_to_clipboard(&out_copy))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-    }
-    let _ = app.emit("clips-changed", &result.output_path);
+    let result = deliver_export(temp_output, delivery, result).await?;
+    after_delivery(&app, &result, destination, clip_folder);
     Ok(result)
 }
 
 #[tauri::command]
 pub fn cancel_export(state: State<'_, AppState>) {
     state.export_cancel.store(true, Ordering::SeqCst);
-    state.prebake.lock().unwrap().clear();
+    let mut slot = state.prebake.lock().unwrap();
+    for (_, cancel) in &slot.adopted {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    slot.clear();
 }
 
 #[tauri::command]
@@ -1598,8 +2146,7 @@ pub async fn copy_clip_to_clipboard(
 ) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
-            .map_err(|e| e.to_string())?;
+        let p = validate_clip_path(&path, &clip_folder, true)?;
         wait_for_pending_remux(&p);
         copy_file_to_clipboard(&p).map_err(|e| e.to_string())
     })
@@ -1611,8 +2158,7 @@ pub async fn copy_clip_to_clipboard(
 pub async fn delete_clip_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
-            .map_err(|e| e.to_string())?;
+        let p = validate_clip_path(&path, &clip_folder, true)?;
         cancel_and_wait_pending_remux(&p);
         delete_clip(&p).map_err(|e| e.to_string())
     })
@@ -1624,8 +2170,7 @@ pub async fn delete_clip_file(state: State<'_, AppState>, path: String) -> Resul
 pub async fn restore_clip_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], false)
-            .map_err(|e| e.to_string())?;
+        let p = validate_clip_path(&path, &clip_folder, false)?;
         restore_deleted_clip(&p).map_err(|e| e.to_string())
     })
     .await
@@ -1635,9 +2180,18 @@ pub async fn restore_clip_file(state: State<'_, AppState>, path: String) -> Resu
 #[tauri::command]
 pub fn reveal_clip_in_explorer(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
-    let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
-        .map_err(|e| e.to_string())?;
+    let saved_as = LAST_SAVED_AS.lock().unwrap().clone();
+    let p = match saved_as {
+        Some(saved) if saved == Path::new(&path) && saved.is_file() => saved,
+        _ => validate_clip_path(&path, &clip_folder, true)?,
+    };
     reveal_in_explorer(&p).map_err(|e| e.to_string())
+}
+
+/// Monitors that can be recorded, the main one first.
+#[tauri::command]
+pub fn list_monitors() -> Vec<crate::capture::monitors::Monitor> {
+    crate::capture::monitors::list()
 }
 
 #[tauri::command]

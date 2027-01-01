@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
-$Url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-17-12-44/ffmpeg-N-130109-g56e11dfd4e-win64-gpl.zip"
-$ExpectedSha256 = "d2dc94a644b9f9fbaa443c6eae7672af47ed34c7dfd4d2ec5f1889d83c7a614b"
+$Url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-31-12-43/ffmpeg-N-131233-gbb18a56c46-win64-gpl.zip"
+$ExpectedSha256 = "22992c7e8dc7562ca1e8997ec17be73a4b912dac186246b7f0879ec8d397cf8e"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $BinDir = Join-Path $RepoRoot "src-tauri\binaries"
@@ -9,7 +9,11 @@ $TargetTriple = "x86_64-pc-windows-msvc"
 $FfmpegOut = Join-Path $BinDir "ffmpeg-$TargetTriple.exe"
 $FfprobeOut = Join-Path $BinDir "ffprobe-$TargetTriple.exe"
 
-if ((Test-Path $FfmpegOut) -and (Test-Path $FfprobeOut)) {
+# Remembers which build is installed, so a new pinned version replaces the old binaries
+$StampFile = Join-Path $BinDir "ffmpeg.sha256"
+$InstalledSha256 = if (Test-Path $StampFile) { (Get-Content $StampFile -Raw).Trim() } else { "" }
+
+if ((Test-Path $FfmpegOut) -and (Test-Path $FfprobeOut) -and ($InstalledSha256 -eq $ExpectedSha256)) {
     Write-Host "FFmpeg sidecar binaries already present in $BinDir"
     exit 0
 }
@@ -43,6 +47,7 @@ try {
 
     Copy-Item -Path $FfmpegSrc.FullName -Destination $FfmpegOut -Force
     Copy-Item -Path $FfprobeSrc.FullName -Destination $FfprobeOut -Force
+    Set-Content -Path $StampFile -Value $ExpectedSha256 -Encoding ascii
     Write-Host "Installed FFmpeg sidecars to $BinDir"
 } finally {
     if (Test-Path $TempDir) {

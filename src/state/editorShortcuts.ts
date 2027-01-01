@@ -1,6 +1,6 @@
-import type { EditorAction, TimelineItem } from "./editorReducer";
+import { findTrimTargetIndex, type EditorAction, type TimelineItem } from "./editorReducer";
 
-export type EditorDragKind = "playhead" | "trim-start" | "trim-end" | null;
+export type EditorDragKind = "playhead" | "trim-start" | "trim-end" | "slide" | null;
 
 export interface ShortcutKeyInput {
   key: string;
@@ -69,17 +69,17 @@ export function resolveEditorShortcut(
     };
   }
 
-  if ((lower === "q" || lower === "e") && noModifiers) {
-    const clipIdx = curClips.findIndex(
-      (c) => curTime >= c.start && curTime <= c.end && (c.kind === "clip" || allowBlankTarget)
-    );
+  const isTrimStart = lower === "q" || lower === "i";
+  if ((isTrimStart || lower === "e" || lower === "o") && noModifiers) {
+    const side = isTrimStart ? "start" : "end";
+    const clipIdx = findTrimTargetIndex(curClips, curTime, side, allowBlankTarget);
     if (clipIdx < 0) {
       return { kind: "preventOnly" };
     }
     return {
       kind: "dispatch",
       action: {
-        type: lower === "q" ? "TRIM_CLIP_START" : "TRIM_CLIP_END",
+        type: isTrimStart ? "TRIM_CLIP_START" : "TRIM_CLIP_END",
         index: clipIdx,
         value: curTime,
       },

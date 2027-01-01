@@ -1,11 +1,30 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export type VideoQuality = "compact" | "standard" | "high" | "veryHigh";
+
+/** What ends up in the picture: the game window, one monitor, or all of them in one or more clips. */
+export type CaptureSource = "game" | "monitor" | "allTogether" | "allSeparate";
+
+export interface MonitorInfo {
+  id: string;
+  /** 1 is the main monitor. */
+  number: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface AppSettings {
   clipFolder: string;
+  captureSource: CaptureSource;
+  /** Monitor to record when captureSource is "monitor"; null is the main one. */
+  captureMonitor: string | null;
   replayBufferSecs: number;
   width: number;
   height: number;
   fps: number;
+  videoQuality: VideoQuality;
   bitrateKbps: number;
   clipHotkey: string;
   quickEditHotkey: string;
@@ -27,6 +46,10 @@ export interface CaptureStatus {
   bufferedMb: number;
   manualRecordingSecs: number;
   lastError: string | null;
+  /** Capture runs but Windows delivers no desktop image, so clips would be black. */
+  noVideoSignal: boolean;
+  /** Only the game is recorded and no game is open: the buffer stands still. */
+  waitingForGame: boolean;
 }
 
 export interface AudioTrackInfo {
@@ -79,6 +102,8 @@ export interface CompressionPlan {
   bpp: number | null;
   allAudioMuted: boolean;
   streamCopy: boolean;
+  /** Video stays untouched; only the audio mix is re-encoded. */
+  videoCopy: boolean;
 }
 
 export interface CutoutRect {
@@ -111,12 +136,20 @@ export interface ExportRequest {
   zoomOverlays?: ZoomOverlay[];
 }
 
+/**
+ * clipboard: a copy ready to paste. saveAs: a file picked in the native dialog. Both keep the
+ * original clip. replace: overwrites it.
+ */
+export type ExportDestination = "clipboard" | "saveAs" | "replace";
+
 export interface ExportResult {
   outputPath: string;
   bytesWritten: number;
   keptDurationSecs: number;
   retriedForSize: boolean;
   plan: CompressionPlan;
+  /** Set when the export was saved but could not be copied to the clipboard. */
+  copyError?: string | null;
   /** Client-measured elapsed export time in seconds (for status display). */
   exportElapsedSecs?: number;
 }
@@ -155,6 +188,8 @@ export function getClipPosterUrl(
 
 export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
+  getTotalRamMb: () => invoke<number>("get_total_ram_mb"),
+  getAppNotice: () => invoke<string | null>("get_app_notice"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
   startHotkeyCapture: (allowSoloModifier: boolean) =>
     invoke<void>("start_hotkey_capture", { allowSoloModifier }),
@@ -178,6 +213,8 @@ export const api = {
       durationSecs,
       frameCount,
     }),
+  getTimelineWaveform: (clipPath: string, clipId: string, trackCount: number) =>
+    invoke<string>("get_timeline_waveform", { clipPath, clipId, trackCount }),
   previewCompressionPlan: (params: {
     timeline: EditTimeline;
     audioTracks: AudioTrackMix[];
@@ -190,12 +227,13 @@ export const api = {
   prebakeExport: (req: ExportRequest, signature: string) =>
     invoke<void>("prebake_export", { req, signature }),
   clearPrebake: () => invoke<void>("clear_prebake"),
-  exportClip: (req: ExportRequest, copyToClipboard: boolean, signature?: string) =>
-    invoke<ExportResult>("export_clip", { req, copyToClipboard, signature }),
+  exportClip: (req: ExportRequest, destination: ExportDestination, signature?: string) =>
+    invoke<ExportResult>("export_clip", { req, destination, signature }),
   cancelExport: () => invoke<void>("cancel_export"),
   copyClipToClipboard: (path: string) => invoke<void>("copy_clip_to_clipboard", { path }),
   deleteClipFile: (path: string) => invoke<void>("delete_clip_file", { path }),
   restoreClipFile: (path: string) => invoke<void>("restore_clip_file", { path }),
   revealClipInExplorer: (path: string) => invoke<void>("reveal_clip_in_explorer", { path }),
+  listMonitors: () => invoke<MonitorInfo[]>("list_monitors"),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
 };

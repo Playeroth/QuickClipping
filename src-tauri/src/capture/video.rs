@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::monitors::View;
+
 /// Optional file sink used during manual recording in zero-copy NVENC mode.
 #[cfg(windows)]
 pub struct ManualVideoSink {
@@ -37,36 +39,68 @@ pub(crate) fn dxgi_retry_backoff_ms(consecutive_failures: u32) -> u64 {
     }
 }
 
+/// How long capture may run without a single desktop frame before it is reported to the user.
+/// DXGI normally delivers the full desktop on the first acquire, even when nothing moves.
+const NO_SIGNAL_GRACE: Duration = Duration::from_secs(3);
+
+/// Tracks whether the encoder is being fed real desktop frames or only the blank startup texture
+/// (display asleep, lock screen, duplication unavailable).
+#[derive(Default)]
+struct SignalMonitor {
+    waiting_since: Option<Instant>,
+}
+
+impl SignalMonitor {
+    /// Returns `true` when no desktop frame has arrived for at least `NO_SIGNAL_GRACE`.
+    fn update(&mut self, has_frame: bool, now: Instant) -> bool {
+        if has_frame {
+            self.waiting_since = None;
+            return false;
+        }
+        let since = *self.waiting_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= NO_SIGNAL_GRACE
+    }
+}
+
 /// Zero-copy GPU capture loop: DXGI Desktop Duplication -> VRAM `desktop_bgra_tex` ->
 /// `ID3D11VideoProcessor` (BT.709 Studio NV12 + GPU substream cursor) -> direct `NvencSession`
 /// (`nvEncodeAPI64.dll`) -> `H264GopRingBuffer`. Zero raw-frame RAM copies and zero FFmpeg processes.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-pub fn run_video_nvenc_loop(
+pub(crate) fn run_video_nvenc_loop(
     target_width: u32,
     target_height: u32,
     target_fps: u32,
-    bitrate_kbps: u32,
+    quality: super::nvenc::EncodeQuality,
+    view: View,
     capture_cursor: bool,
     h264_ring: Arc<Mutex<super::ring_buffer::H264GopRingBuffer>>,
+    audio_rings: Vec<Arc<Mutex<super::pcm_ring::PcmRingBuffer>>>,
     manual_sink: Arc<Mutex<Option<ManualVideoSink>>>,
     force_manual_idr: Arc<AtomicBool>,
     video_alive: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
+    no_video_signal: Arc<AtomicBool>,
+    waiting_for_game: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     start_instant: Instant,
 ) {
     use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
-
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
 
     let _alive_guard = AliveGuard(Arc::clone(&video_alive));
 
     let fps = target_fps.max(15);
+    // Above 60 fps a tick lasts about 8 ms: waiting behind a busy game would repeat frames
+    let priority = if fps > 60 {
+        THREAD_PRIORITY_NORMAL
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
     let gop_frames = (fps / 2).max(1) as u64;
     let frame_period_ns = 1_000_000_000u64 / (fps as u64);
 
@@ -77,14 +111,33 @@ pub fn run_video_nvenc_loop(
     let mut dirty_render = true;
     let mut consecutive_init_failures: u32 = 0;
     let mut consecutive_dxgi_failures: u32 = 0;
+    // Once NVENC has worked, later failures are transient (driver reset, session limit): keep
+    // retrying instead of ending the session and losing the whole replay buffer.
+    let mut ever_ready = false;
+    let mut capturer_ready_at = Instant::now();
     let timer = super::HighResTimer::new();
 
+    let mut signal = SignalMonitor::default();
+    let mut audio_paused = false;
+
     while !stop_flag.load(Ordering::Relaxed) {
+        // Having no game to record is normal, not a missing picture
+        let has_frame = capturer
+            .as_ref()
+            .is_some_and(|c| c.has_desktop_frame || c.game_missing());
+        no_video_signal.store(signal.update(has_frame, Instant::now()), Ordering::Relaxed);
+
         // Initialize or recover D3D11 capturer + zero-copy NVENC session together
         if capturer.is_none() || encoder.is_none() {
             encoder = None;
             capturer = None;
-            match D3d11DuplicationCapturer::new_with_options(target_width, target_height, false) {
+            match D3d11DuplicationCapturer::new_with_options(
+                target_width,
+                target_height,
+                false,
+                &view,
+                capture_cursor,
+            ) {
                 Ok(cap) => {
                     match super::nvenc::NvencSession::new(
                         &cap.device,
@@ -92,7 +145,7 @@ pub fn run_video_nvenc_loop(
                         target_width,
                         target_height,
                         fps,
-                        bitrate_kbps,
+                        quality,
                         gop_frames as u32,
                     ) {
                         Ok(enc) => {
@@ -102,15 +155,21 @@ pub fn run_video_nvenc_loop(
                             dirty_render = true;
                             consecutive_init_failures = 0;
                             consecutive_dxgi_failures = 0;
+                            ever_ready = true;
+                            capturer_ready_at = Instant::now();
+                            *last_error.lock().unwrap() = None;
                             video_alive.store(true, Ordering::Release);
                         }
                         Err(e) => {
                             consecutive_init_failures += 1;
                             *last_error.lock().unwrap() = Some(format!("NVENC init failed: {e}"));
-                            if consecutive_init_failures >= 5 {
+                            if !ever_ready && consecutive_init_failures >= 5 {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(100));
+                            sleep_unless_stopped(
+                                dxgi_retry_backoff_ms(consecutive_init_failures).max(100),
+                                &stop_flag,
+                            );
                             continue;
                         }
                     }
@@ -118,12 +177,10 @@ pub fn run_video_nvenc_loop(
                 Err(_) => {
                     // Transient DXGI desktop duplication unavailability (e.g. UAC / lock screen / RDP)
                     consecutive_dxgi_failures = consecutive_dxgi_failures.saturating_add(1);
-                    let mut remaining_ms = dxgi_retry_backoff_ms(consecutive_dxgi_failures);
-                    while remaining_ms > 0 && !stop_flag.load(Ordering::Relaxed) {
-                        let step = remaining_ms.min(50);
-                        std::thread::sleep(Duration::from_millis(step));
-                        remaining_ms -= step;
-                    }
+                    sleep_unless_stopped(
+                        dxgi_retry_backoff_ms(consecutive_dxgi_failures),
+                        &stop_flag,
+                    );
                     continue;
                 }
             }
@@ -144,6 +201,32 @@ pub fn run_video_nvenc_loop(
                     dirty_render = true;
                 }
                 Err(DuplicationError::Timeout) => {}
+            }
+
+            // Without a game the buffer stands still: it costs nothing and the last moments of a
+            // game that was just closed can still be saved.
+            let game_missing = capturer.as_ref().is_some_and(|c| c.game_missing());
+            waiting_for_game.store(game_missing, Ordering::Relaxed);
+            let pause = game_missing && manual_sink.lock().unwrap().is_none();
+            if pause != audio_paused {
+                for ring in &audio_rings {
+                    ring.lock().unwrap().set_paused(pause);
+                }
+                audio_paused = pause;
+            }
+            if pause {
+                capturer_ready_at = Instant::now();
+                sleep_unless_stopped(100, &stop_flag);
+                continue;
+            }
+
+            // A new capturer starts with a blank texture. Wait for the first real image so start-up
+            // and alt-tab gaps are bridged with that image instead of black frames.
+            if capturer.as_ref().is_some_and(|c| !c.has_desktop_frame)
+                && capturer_ready_at.elapsed() < FIRST_IMAGE_WAIT
+            {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
             }
 
             if dirty_render {
@@ -168,9 +251,10 @@ pub fn run_video_nvenc_loop(
 
         if let Some(ref mut enc) = encoder {
             let behind = expected_index.saturating_sub(frame_index);
-            // After a very long stall (e.g. Windows lock screen >5s) when not manually recording,
-            // reset the replay ring instead of burst-encoding minutes of black frames.
-            if behind > (fps as u64) * 5 && manual_sink.lock().unwrap().is_none() {
+            // After a very long stall (e.g. Windows lock screen) when not manually recording,
+            // reset the replay ring instead of burst-encoding minutes of still frames. Shorter
+            // interruptions are bridged so the footage from before them survives.
+            if behind > (fps as u64) * MAX_BRIDGED_GAP_SECS && manual_sink.lock().unwrap().is_none() {
                 h264_ring.lock().unwrap().clear();
                 frame_index = expected_index;
                 force_idr_next = true;
@@ -234,16 +318,35 @@ pub fn run_video_nvenc_loop(
     }
 }
 
+/// Longest capture interruption filled with still frames before the replay buffer is reset.
+#[cfg(windows)]
+const MAX_BRIDGED_GAP_SECS: u64 = 30;
+/// How long a new capturer may wait for its first desktop image before encoding black.
+#[cfg(windows)]
+const FIRST_IMAGE_WAIT: Duration = Duration::from_millis(500);
+
+#[cfg(windows)]
+fn sleep_unless_stopped(mut remaining_ms: u64, stop_flag: &AtomicBool) {
+    while remaining_ms > 0 && !stop_flag.load(Ordering::Relaxed) {
+        let step = remaining_ms.min(50);
+        std::thread::sleep(Duration::from_millis(step));
+        remaining_ms -= step;
+    }
+}
+
 /// Captures the primary display via DXGI Desktop Duplication + D3D11 `ID3D11VideoProcessor`
 /// (GPU BGRA→NV12 + fixed target scaling) and paces fixed-rate CFR frames using the shared QPC clock
 /// into Windows Named Pipe 0 (`pipe_name`).
 #[cfg(windows)]
-pub fn run_video_pipe_writer(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_video_pipe_writer(
     pipe_name: String,
     target_width: u32,
     target_height: u32,
     target_fps: u32,
+    view: View,
     capture_cursor: bool,
+    waiting_for_game: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     start_instant: Instant,
 ) {
@@ -262,17 +365,28 @@ pub fn run_video_pipe_writer(
     desktop_nv12[y_size..].fill(128);
     let mut frame_nv12 = desktop_nv12.clone();
 
-    let mut capturer = D3d11DuplicationCapturer::new(target_width, target_height).ok();
+    let open = || {
+        D3d11DuplicationCapturer::new_with_options(
+            target_width,
+            target_height,
+            true,
+            &view,
+            capture_cursor,
+        )
+        .ok()
+    };
+    let mut capturer = open();
     let frame_period_ns = 1_000_000_000u64 / (target_fps.max(15) as u64);
     let mut frame_index: u64 = 0;
     let timer = super::HighResTimer::new();
 
     while !stop_flag.load(Ordering::Relaxed) {
         if capturer.is_none() {
-            capturer = D3d11DuplicationCapturer::new(target_width, target_height).ok();
+            capturer = open();
         }
 
         if let Some(ref mut cap) = capturer {
+            waiting_for_game.store(cap.game_missing(), Ordering::Relaxed);
             match cap.grab_nv12_frame(&mut desktop_nv12, capture_cursor) {
                 Ok(_) => {}
                 Err(DuplicationError::AccessLost) => {
@@ -339,7 +453,10 @@ enum DuplicationError {
 struct D3d11DuplicationCapturer {
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-    duplication: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+    /// Older way to capture a monitor, for when `monitors` is not available.
+    duplication: Option<windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication>,
+    game: Option<super::game::GameCapture>,
+    monitors: Option<super::monitors::MonitorCapture>,
     video_device: windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice,
     video_context: windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
     processor: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
@@ -358,6 +475,8 @@ struct D3d11DuplicationCapturer {
     target_width: u32,
     target_height: u32,
     cursor: CursorState,
+    /// Set once a presented desktop image has been copied into `desktop_bgra_tex`.
+    has_desktop_frame: bool,
 }
 
 /// Picks the primary desktop output using half-open coordinates (`left <= 0 < right`, `top <= 0 < bottom`),
@@ -373,7 +492,11 @@ pub(crate) fn choose_primary_output(coords: &[(i32, i32, i32, i32)]) -> Option<u
 }
 
 #[cfg(windows)]
-unsafe fn find_primary_adapter_and_output() -> Option<(
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Finds a monitor by device name, or the primary one when `name` is `None`.
+#[cfg(windows)]
+unsafe fn find_adapter_and_output(name: Option<&str>) -> Option<(
     windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
     windows::Win32::Graphics::Dxgi::IDXGIOutput1,
 )> {
@@ -390,7 +513,10 @@ unsafe fn find_primary_adapter_and_output() -> Option<(
         while let Ok(output) = adapter.EnumOutputs(oi) {
             if let Ok(output1) = output.cast::<IDXGIOutput1>() {
                 if let Ok(desc) = output1.GetDesc() {
-                    if desc.AttachedToDesktop.as_bool() {
+                    let len = desc.DeviceName.iter().position(|c| *c == 0).unwrap_or(0);
+                    let wanted = name
+                        .is_none_or(|n| n == String::from_utf16_lossy(&desc.DeviceName[..len]));
+                    if wanted && desc.AttachedToDesktop.as_bool() {
                         let r = desc.DesktopCoordinates;
                         coords.push((r.left, r.top, r.right, r.bottom));
                         candidates.push((adapter.clone(), output1));
@@ -408,11 +534,13 @@ unsafe fn find_primary_adapter_and_output() -> Option<(
 
 #[cfg(windows)]
 impl D3d11DuplicationCapturer {
-    fn new(target_width: u32, target_height: u32) -> Result<Self, ()> {
-        Self::new_with_options(target_width, target_height, true)
-    }
-
-    fn new_with_options(target_width: u32, target_height: u32, with_staging: bool) -> Result<Self, ()> {
+    fn new_with_options(
+        target_width: u32,
+        target_height: u32,
+        with_staging: bool,
+        view: &View,
+        capture_cursor: bool,
+    ) -> Result<Self, ()> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
         use windows::Win32::Graphics::Direct3D11::*;
@@ -426,7 +554,25 @@ impl D3d11DuplicationCapturer {
             let mut context = None;
             let mut chosen_output: Option<IDXGIOutput1> = None;
 
-            if let Some((adapter, output1)) = find_primary_adapter_and_output() {
+            let monitor = match view {
+                View::Monitor(id) => id.as_deref(),
+                View::Game | View::AllMonitors => None,
+            };
+            let mut found = find_adapter_and_output(monitor);
+            if monitor.is_some() && found.is_none() {
+                // The chosen monitor is not connected: never record another one in its place
+                return Err(());
+            }
+            // A monitor plugged into the motherboard is still encoded by the NVIDIA card
+            let is_nvidia = |adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1| {
+                adapter.GetDesc1().is_ok_and(|d| d.VendorId == NVIDIA_VENDOR_ID)
+            };
+            if monitor.is_some() && found.as_ref().is_some_and(|(a, _)| !is_nvidia(a)) {
+                if let Some(main) = find_adapter_and_output(None).filter(|(a, _)| is_nvidia(a)) {
+                    found = Some(main);
+                }
+            }
+            if let Some((adapter, output1)) = found {
                 let adapter_base: windows::Win32::Graphics::Dxgi::IDXGIAdapter =
                     adapter.cast().map_err(|_| ())?;
                 if D3D11CreateDevice(
@@ -466,19 +612,47 @@ impl D3d11DuplicationCapturer {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
-            let output1 = match chosen_output {
-                Some(o) => o,
-                None => {
-                    let dxgi_device: IDXGIDevice = device.cast().map_err(|_| ())?;
-                    let adapter = dxgi_device.GetAdapter().map_err(|_| ())?;
-                    let output = adapter.EnumOutputs(0).map_err(|_| ())?;
-                    output.cast().map_err(|_| ())?
+            let mut game = None;
+            let mut monitors = None;
+            match view {
+                View::Game => {
+                    game = Some(
+                        super::game::GameCapture::new(&device, capture_cursor).map_err(|_| ())?,
+                    );
                 }
+                View::Monitor(_) | View::AllMonitors => {
+                    let capture =
+                        super::monitors::MonitorCapture::new(&device, view, capture_cursor);
+                    match (capture, view) {
+                        (Ok(capture), _) => monitors = Some(capture),
+                        // Older Windows: the main monitor can still be captured the older way
+                        (Err(_), View::Monitor(None)) => {}
+                        (Err(_), _) => return Err(()),
+                    }
+                }
+            }
+            let use_duplication = game.is_none() && monitors.is_none();
+            let (duplication, src_w, src_h) = if !use_duplication {
+                (None, target_width, target_height)
+            } else {
+                let output1 = match chosen_output {
+                    Some(o) => o,
+                    None => {
+                        let dxgi_device: IDXGIDevice = device.cast().map_err(|_| ())?;
+                        let adapter = dxgi_device.GetAdapter().map_err(|_| ())?;
+                        let output = adapter.EnumOutputs(0).map_err(|_| ())?;
+                        output.cast().map_err(|_| ())?
+                    }
+                };
+                let desc = output1.GetDesc().map_err(|_| ())?;
+                let r = desc.DesktopCoordinates;
+                let duplication = output1.DuplicateOutput(&device).map_err(|_| ())?;
+                (
+                    Some(duplication),
+                    (r.right - r.left).max(1) as u32,
+                    (r.bottom - r.top).max(1) as u32,
+                )
             };
-            let desc = output1.GetDesc().map_err(|_| ())?;
-            let src_w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
-            let src_h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
-            let duplication = output1.DuplicateOutput(&device).map_err(|_| ())?;
 
             let video_device: ID3D11VideoDevice = device.cast().map_err(|_| ())?;
             let video_context: ID3D11VideoContext = context.cast().map_err(|_| ())?;
@@ -548,7 +722,8 @@ impl D3d11DuplicationCapturer {
 
             // Clean VRAM copy of the desktop BGRA frame for zero-copy GPU cursor re-compositing
             // (prevents cursor ghost trails when the cursor moves over a static desktop).
-            let (desktop_bgra_tex, desktop_in_view) = if !with_staging {
+            // Other sources create their texture with the first picture, when its size is known.
+            let (desktop_bgra_tex, desktop_in_view) = if !with_staging && use_duplication {
                 let bgra_desc = D3D11_TEXTURE2D_DESC {
                     Width: src_w,
                     Height: src_h,
@@ -612,6 +787,8 @@ impl D3d11DuplicationCapturer {
                 device,
                 context,
                 duplication,
+                game,
+                monitors,
                 video_device,
                 video_context,
                 processor,
@@ -630,12 +807,188 @@ impl D3d11DuplicationCapturer {
                 target_width,
                 target_height,
                 cursor: CursorState::default(),
+                has_desktop_frame: false,
             })
         }
     }
 
+    /// Only the game is captured and no game is open.
+    fn game_missing(&self) -> bool {
+        self.game.as_ref().is_some_and(|g| !g.has_game())
+    }
+
+    /// Copies what the game window or the monitors drew since the last call into
+    /// `desktop_bgra_tex`. Returns `true` when there is a new picture to encode.
+    fn acquire_wgc(&mut self) -> Result<bool, DuplicationError> {
+        let (size, frames) = if let Some(monitors) = self.monitors.as_mut() {
+            if monitors.layout_changed() {
+                return Err(DuplicationError::AccessLost);
+            }
+            (monitors.size(), monitors.next_frames())
+        } else if let Some(game) = self.game.as_mut() {
+            if game.follow_game() {
+                self.has_desktop_frame = false;
+            }
+            let Some(frame) = game.next_frame() else {
+                return Ok(false);
+            };
+            // Only the game itself, without title bar and borders
+            let size = (
+                frame.area.right - frame.area.left,
+                frame.area.bottom - frame.area.top,
+            );
+            (size, vec![(frame.texture, frame.area, (0, 0))])
+        } else {
+            return Ok(false);
+        };
+        if frames.is_empty() || !self.ensure_picture_texture(size) {
+            return Ok(false);
+        }
+        let Some(ref dst) = self.desktop_bgra_tex else {
+            return Ok(false);
+        };
+        for (texture, area, (x, y)) in &frames {
+            unsafe {
+                self.context
+                    .CopySubresourceRegion(dst, 0, *x, *y, 0, texture, 0, Some(area));
+            }
+        }
+        self.has_desktop_frame = true;
+        Ok(true)
+    }
+
+    /// Makes `desktop_bgra_tex` exactly `size`. Returns `false` if the GPU refuses.
+    fn ensure_picture_texture(&mut self, size: (u32, u32)) -> bool {
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        if self.desktop_bgra_tex.is_some() && (self.src_width, self.src_height) == size {
+            return true;
+        }
+        let (w, h) = size;
+        // Starts black, for the corners that no monitor covers
+        let black = vec![0u8; w as usize * h as usize * 4];
+        let initial = D3D11_SUBRESOURCE_DATA {
+            pSysMem: black.as_ptr() as *const _,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        unsafe {
+            let mut tex = None;
+            let _ = self.device.CreateTexture2D(&desc, Some(&initial), Some(&mut tex));
+            let Some(tex) = tex else { return false };
+            let mut view = None;
+            let _ = self.video_device.CreateVideoProcessorInputView(
+                &tex,
+                &self.processor_enum,
+                &view_desc,
+                Some(&mut view),
+            );
+            let Some(view) = view else { return false };
+            self.desktop_bgra_tex = Some(tex);
+            self.desktop_in_view = Some(view);
+            self.src_width = w;
+            self.src_height = h;
+            self.place_picture();
+        }
+        true
+    }
+
+    /// Centers the picture in the clip, keeping its shape, with black bars where it does not fit.
+    unsafe fn place_picture(&self) {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+        };
+
+        let (left, top, right, bottom) = super::game::fit_centered(
+            (self.src_width, self.src_height),
+            (self.target_width, self.target_height),
+        );
+        let src = RECT {
+            left: 0,
+            top: 0,
+            right: self.src_width as i32,
+            bottom: self.src_height as i32,
+        };
+        let dst = RECT { left, top, right, bottom };
+        let vc = &self.video_context;
+        vc.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src));
+        vc.VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst));
+        let black = D3D11_VIDEO_COLOR {
+            Anonymous: D3D11_VIDEO_COLOR_0 {
+                RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0.0, G: 0.0, B: 0.0, A: 1.0 },
+            },
+        };
+        vc.VideoProcessorSetOutputBackgroundColor(&self.processor, false, &black);
+    }
+
     fn has_visible_cursor(&self) -> bool {
         self.cursor.visible && self.cursor.width > 0 && self.cursor.height > 0 && !self.cursor.data.is_empty()
+    }
+
+    /// Copies the converted picture from the GPU into `out_nv12` (FFmpeg pipe fallback only).
+    fn read_nv12(&self, out_nv12: &mut [u8]) {
+        use windows::Win32::Graphics::Direct3D11::{D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ};
+        unsafe {
+            if let Some(ref staging) = self.nv12_staging_tex {
+                self.context.CopyResource(staging, &self.nv12_gpu_tex);
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if self
+                    .context
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .is_ok()
+                {
+                    let w = self.target_width as usize;
+                    let h = self.target_height as usize;
+                    let pitch = mapped.RowPitch as usize;
+                    let src = mapped.pData as *const u8;
+
+                    // Copy Y plane (h rows) + interleaved UV plane (h/2 rows)
+                    let total_nv12 = w * h * 3 / 2;
+                    if pitch == w {
+                        let s = std::slice::from_raw_parts(src, total_nv12);
+                        out_nv12[..total_nv12].copy_from_slice(s);
+                    } else {
+                        for row in 0..h {
+                            let s = std::slice::from_raw_parts(src.add(row * pitch), w);
+                            out_nv12[row * w..(row + 1) * w].copy_from_slice(s);
+                        }
+                        let y_bytes = w * h;
+                        let uv_src = src.add(h * pitch);
+                        for row in 0..(h / 2) {
+                            let s = std::slice::from_raw_parts(uv_src.add(row * pitch), w);
+                            out_nv12[y_bytes + row * w..y_bytes + (row + 1) * w]
+                                .copy_from_slice(s);
+                        }
+                    }
+                    self.context.Unmap(staging, 0);
+                }
+            }
+        }
     }
 
     /// Composites the cached DXGI hardware pointer onto an NV12 (Studio BT.709) buffer.
@@ -764,6 +1117,17 @@ impl D3d11DuplicationCapturer {
         out_nv12: &mut [u8],
         capture_cursor: bool,
     ) -> Result<(), DuplicationError> {
+        if self.duplication.is_none() {
+            if !self.acquire_wgc()? {
+                return Err(DuplicationError::Timeout);
+            }
+            self.render_vram_to_nv12(false);
+            self.read_nv12(out_nv12);
+            return Ok(());
+        }
+        let Some(duplication) = self.duplication.clone() else {
+            return Err(DuplicationError::AccessLost);
+        };
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::*;
         use windows::Win32::Graphics::Dxgi::{
@@ -774,8 +1138,7 @@ impl D3d11DuplicationCapturer {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            match self
-                .duplication
+            match duplication
                 .AcquireNextFrame(1, &mut frame_info, &mut resource)
             {
                 Ok(()) => {}
@@ -799,8 +1162,7 @@ impl D3d11DuplicationCapturer {
                     }
                     let mut req_size = 0u32;
                     let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-                    if self
-                        .duplication
+                    if duplication
                         .GetFramePointerShape(
                             frame_info.PointerShapeBufferSize,
                             self.cursor.data.as_mut_ptr() as *mut _,
@@ -822,18 +1184,18 @@ impl D3d11DuplicationCapturer {
 
             // Skip GPU Blt + 3.1 MB CPU copy on cursor-only / zero-pixel-change DXGI notifications
             if frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0 {
-                let _ = self.duplication.ReleaseFrame();
+                let _ = duplication.ReleaseFrame();
                 return Err(DuplicationError::Timeout);
             }
 
             let Some(res) = resource else {
-                let _ = self.duplication.ReleaseFrame();
+                let _ = duplication.ReleaseFrame();
                 return Err(DuplicationError::Timeout);
             };
             let bgra_tex: ID3D11Texture2D = match res.cast() {
                 Ok(t) => t,
                 Err(_) => {
-                    let _ = self.duplication.ReleaseFrame();
+                    let _ = duplication.ReleaseFrame();
                     return Err(DuplicationError::AccessLost);
                 }
             };
@@ -875,45 +1237,11 @@ impl D3d11DuplicationCapturer {
                     // Release COM reference held inside ManuallyDrop so input view + DXGI texture never leak
                     std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
 
-                    if let Some(ref staging) = self.nv12_staging_tex {
-                        self.context.CopyResource(staging, &self.nv12_gpu_tex);
-
-                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                        if self
-                            .context
-                            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                            .is_ok()
-                        {
-                            let w = self.target_width as usize;
-                            let h = self.target_height as usize;
-                            let pitch = mapped.RowPitch as usize;
-                            let src = mapped.pData as *const u8;
-
-                            // Copy Y plane (h rows) + interleaved UV plane (h/2 rows)
-                            let total_nv12 = w * h * 3 / 2;
-                            if pitch == w {
-                                let s = std::slice::from_raw_parts(src, total_nv12);
-                                out_nv12[..total_nv12].copy_from_slice(s);
-                            } else {
-                                for row in 0..h {
-                                    let s = std::slice::from_raw_parts(src.add(row * pitch), w);
-                                    out_nv12[row * w..(row + 1) * w].copy_from_slice(s);
-                                }
-                                let y_bytes = w * h;
-                                let uv_src = src.add(h * pitch);
-                                for row in 0..(h / 2) {
-                                    let s = std::slice::from_raw_parts(uv_src.add(row * pitch), w);
-                                    out_nv12[y_bytes + row * w..y_bytes + (row + 1) * w]
-                                        .copy_from_slice(s);
-                                }
-                            }
-                            self.context.Unmap(staging, 0);
-                        }
-                    }
+                    self.read_nv12(out_nv12);
                 }
             }
 
-            let _ = self.duplication.ReleaseFrame();
+            let _ = duplication.ReleaseFrame();
             let _ = &self.device;
             Ok(())
         }
@@ -1050,6 +1378,12 @@ impl D3d11DuplicationCapturer {
     /// and updates the cached GPU cursor texture on shape changes. Returns `Ok(true)` if either
     /// the desktop or cursor changed and `nv12_gpu_tex` should be re-blitted.
     fn acquire_to_vram(&mut self, capture_cursor: bool) -> Result<bool, DuplicationError> {
+        if self.duplication.is_none() {
+            return self.acquire_wgc();
+        }
+        let Some(duplication) = self.duplication.clone() else {
+            return Err(DuplicationError::AccessLost);
+        };
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
         use windows::Win32::Graphics::Dxgi::{
@@ -1060,8 +1394,7 @@ impl D3d11DuplicationCapturer {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            match self
-                .duplication
+            match duplication
                 .AcquireNextFrame(1, &mut frame_info, &mut resource)
             {
                 Ok(()) => {}
@@ -1094,8 +1427,7 @@ impl D3d11DuplicationCapturer {
                     }
                     let mut req_size = 0u32;
                     let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-                    if self
-                        .duplication
+                    if duplication
                         .GetFramePointerShape(
                             frame_info.PointerShapeBufferSize,
                             self.cursor.data.as_mut_ptr() as *mut _,
@@ -1122,13 +1454,14 @@ impl D3d11DuplicationCapturer {
                     if let Ok(bgra_tex) = res.cast::<ID3D11Texture2D>() {
                         if let Some(ref dst) = self.desktop_bgra_tex {
                             self.context.CopyResource(dst, &bgra_tex);
+                            self.has_desktop_frame = true;
                             changed = true;
                         }
                     }
                 }
             }
 
-            let _ = self.duplication.ReleaseFrame();
+            let _ = duplication.ReleaseFrame();
             Ok(changed)
         }
     }
@@ -1447,6 +1780,19 @@ mod tests {
             context.Unmap(&staging_tex, 0);
             y
         }
+    }
+
+    #[test]
+    fn test_signal_monitor_reports_only_after_grace_and_recovers() {
+        let t0 = Instant::now();
+        let mut m = SignalMonitor::default();
+        assert!(!m.update(false, t0));
+        assert!(!m.update(false, t0 + NO_SIGNAL_GRACE - Duration::from_millis(1)));
+        assert!(m.update(false, t0 + NO_SIGNAL_GRACE));
+        assert!(!m.update(true, t0 + NO_SIGNAL_GRACE * 2));
+        // A later outage gets its own full grace period
+        assert!(!m.update(false, t0 + NO_SIGNAL_GRACE * 3));
+        assert!(m.update(false, t0 + NO_SIGNAL_GRACE * 4));
     }
 
     #[test]

@@ -49,6 +49,11 @@ interface EditorTimelineDockProps {
   onClearZoomOverlays: () => void;
   onToggleCutoutMode: () => void;
   onClearCutouts: () => void;
+  waveformPath: string | null;
+  /** The single kept piece can be dragged along the clip. */
+  canSlide: boolean;
+  onStartSlide: (e: React.MouseEvent) => void;
+  onStartScrub: (e: React.MouseEvent) => void;
   onSplitAtPlayhead: () => void;
   onDeleteAllBlanks: () => void;
   onUndo: () => void;
@@ -73,6 +78,90 @@ interface EditorTimelineDockProps {
   ) => void;
 }
 
+/** Memoized: the dock re-renders on every playback frame, but these only change with the layout. */
+const RulerTicks = React.memo(({ ticks }: { ticks: RulerTick[] }) => (
+  <>
+    {ticks.map((tk, idx) => (
+      <div
+        key={idx}
+        style={{ left: `${tk.posPct}%` }}
+        className="pointer-events-none absolute bottom-1 flex flex-col items-start"
+      >
+        {tk.label && (
+          <span className="-translate-x-1/2 font-mono text-[11px] leading-none text-zinc-400">
+            {tk.label}
+          </span>
+        )}
+        <div
+          className={`mt-1.5 w-px ${tk.major ? "h-2.5 bg-zinc-400" : "h-1.5 bg-zinc-600"}`}
+        />
+      </div>
+    ))}
+  </>
+));
+RulerTicks.displayName = "RulerTicks";
+
+interface WaveformProps {
+  path: string;
+  start: number;
+  duration: number;
+  totalDuration: number;
+}
+
+const Waveform = React.memo(({ path, start, duration, totalDuration }: WaveformProps) => {
+  const hidden = totalDuration - duration;
+  return (
+    <div
+      className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/55 to-black/5"
+    >
+      <div
+        className="h-full w-full bg-no-repeat opacity-90"
+        style={{
+          backgroundImage: `url("${mediaUrl(path)}")`,
+          backgroundSize: `${(totalDuration / duration) * 100}% 100%`,
+          backgroundPosition: `${hidden > 0.001 ? (start / hidden) * 100 : 0}% 0%`,
+        }}
+      />
+    </div>
+  );
+});
+Waveform.displayName = "Waveform";
+
+interface FilmstripTilesProps {
+  path: string;
+  start: number;
+  duration: number;
+  totalDuration: number;
+  tileCount: number;
+}
+
+const FilmstripTiles = React.memo(
+  ({ path, start, duration, totalDuration, tileCount }: FilmstripTilesProps) => {
+    const backgroundImage = `url("${mediaUrl(path)}")`;
+    return (
+      <>
+        {Array.from({ length: tileCount }, (_, i) => {
+          const sampleT = start + ((i + 0.5) / tileCount) * duration;
+          const frameIdx = Math.max(0, Math.min(19, Math.floor((sampleT / totalDuration) * 20)));
+          return (
+            <div
+              key={i}
+              className="h-full shrink-0 bg-no-repeat"
+              style={{
+                width: `${100 / tileCount}%`,
+                backgroundImage,
+                backgroundSize: "2000% 100%",
+                backgroundPosition: `${(frameIdx / 19) * 100}% 0%`,
+              }}
+            />
+          );
+        })}
+      </>
+    );
+  }
+);
+FilmstripTiles.displayName = "FilmstripTiles";
+
 export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
   timelineRef,
   previewVolume,
@@ -92,6 +181,10 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
   onClearZoomOverlays,
   onToggleCutoutMode,
   onClearCutouts,
+  waveformPath,
+  canSlide,
+  onStartSlide,
+  onStartScrub,
   onSplitAtPlayhead,
   onDeleteAllBlanks,
   onUndo,
@@ -113,7 +206,7 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
   return (
     <div className="flex shrink-0 flex-col border-t border-zinc-800 bg-zinc-900/95">
       {/* Playback & Cut Toolbar (framed with bottom border to mark the top boundary of the playback ruler) */}
-      <div className={cx("grid grid-cols-3 items-center gap-3", ui.card.toolbar)}>
+      <div className={cx("grid grid-cols-[1fr_auto_1fr] items-center gap-3", ui.card.toolbar)}>
         <div className="flex items-center gap-2" title="Editor Preview Volume">
           <button
             onClick={onTogglePreviewMute}
@@ -124,6 +217,7 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                 : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
             )}
             title={previewMuted ? "Unmute" : "Mute"}
+            aria-label={previewMuted ? "Unmute preview" : "Mute preview"}
           >
             {previewMuted || previewVolume === 0 ? (
               <VolumeX className="h-3.5 w-3.5" />
@@ -138,10 +232,10 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
             step={0.05}
             value={previewMuted ? 0 : previewVolume}
             onChange={(e) => onChangePreviewVolume(Number(e.target.value))}
-            className={cx("w-28", ui.input.range)}
+            className={cx("w-20", ui.input.range)}
             aria-label="Editor preview volume"
           />
-          <span className="w-10 font-mono text-[10px] text-zinc-400">
+          <span className="w-10 font-mono text-[11px] text-zinc-400">
             {previewMuted ? "0%" : `${Math.round(previewVolume * 100)}%`}
           </span>
         </div>
@@ -150,12 +244,13 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
           <button
             onClick={onTogglePlay}
             className={cx(ui.button.primary, "flex h-8 w-8 items-center justify-center")}
-            title="Space"
+            title={playing ? "Pause (Space)" : "Play (Space)"}
+            aria-label={playing ? "Pause" : "Play"}
           >
             {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
           </button>
-          <span className="font-mono text-xs text-zinc-200">
-            {formatTime(currentTime)} <span className="text-zinc-500">/ {formatTime(totalDur)}</span>
+          <span className="whitespace-nowrap font-mono text-xs text-zinc-200">
+            {formatTime(currentTime)} <span className="text-zinc-400">/ {formatTime(totalDur)}</span>
           </span>
         </div>
 
@@ -164,9 +259,10 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
             onClick={onToggleZoomMode}
             className={cx(
               overlayMode === "zoom" ? ui.button.primary : ui.button.secondary,
-              "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
+              "flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium"
             )}
-            title="Zoom Area"
+            title="Magnify part of the picture (Z)"
+            aria-pressed={overlayMode === "zoom"}
           >
             <ZoomIn className="h-3.5 w-3.5" />
             Zoom{zoomOverlayCount > 0 ? ` (${zoomOverlayCount})` : ""}
@@ -178,7 +274,8 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                 ui.button.secondary,
                 "px-2 py-1.5 text-xs text-zinc-400 hover:text-zinc-100"
               )}
-              title="Clear Zoom Areas"
+              title="Clear zoom areas"
+              aria-label="Clear zoom areas"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -187,12 +284,13 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
             onClick={onToggleCutoutMode}
             className={cx(
               overlayMode === "cutout" ? ui.button.primary : ui.button.secondary,
-              "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
+              "flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium"
             )}
-            title="Cutout Area"
+            title="Black out part of the picture (X)"
+            aria-pressed={overlayMode === "cutout"}
           >
             <Crop className="h-3.5 w-3.5" />
-            Cutout{cutoutCount > 0 ? ` (${cutoutCount})` : ""}
+            Hide{cutoutCount > 0 ? ` (${cutoutCount})` : ""}
           </button>
           {cutoutCount > 0 && (
             <button
@@ -201,7 +299,8 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                 ui.button.secondary,
                 "px-2 py-1.5 text-xs text-zinc-400 hover:text-zinc-100"
               )}
-              title="Clear Cutouts"
+              title="Clear hidden areas"
+              aria-label="Clear hidden areas"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -210,34 +309,31 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
             onClick={onSplitAtPlayhead}
             className={cx(
               ui.button.secondary,
-              "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
+              "flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 text-xs font-medium"
             )}
-            title="W"
+            title="Split at playhead (W)"
           >
             <Scissors className="h-3.5 w-3.5 text-zinc-300" />
             Split
           </button>
-          {hasBlanks && (
+          {/* Always there, so the buttons never move under the mouse after a cut */}
             <button
               onClick={onDeleteAllBlanks}
-              className={cx(
-                ui.button.secondary,
-                "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
-              )}
-              title="S"
+              disabled={!hasBlanks}
+              className={cx(ui.button.secondary, "shrink-0 p-2")}
+              title="Hide the removed parts from the timeline (S). They are never exported."
+              aria-label="Hide removed parts"
             >
               <Eraser className="h-3.5 w-3.5 text-zinc-300" />
-              Clear Blanks
             </button>
-          )}
           <button
             onClick={onUndo}
             disabled={!canUndo}
-            className={cx(ui.button.secondary, "flex items-center gap-1 px-2.5 py-1.5 text-xs")}
-            title="Ctrl+Z"
+            className={cx(ui.button.secondary, "shrink-0 p-2")}
+            title="Undo (Ctrl+Z)"
+            aria-label="Undo"
           >
             <Undo2 className="h-3.5 w-3.5" />
-            Undo
           </button>
         </div>
       </div>
@@ -251,24 +347,7 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
             title="Scrub"
             className="relative mb-2.5 h-10 w-full cursor-ew-resize select-none border-b border-zinc-700/80 pb-1"
           >
-            {rulerTicks.map((tk, idx) => (
-              <div
-                key={idx}
-                style={{ left: `${tk.posPct}%` }}
-                className="pointer-events-none absolute bottom-1 flex flex-col items-start"
-              >
-                {tk.label && (
-                  <span className="-translate-x-1/2 font-mono text-[11px] leading-none text-zinc-400">
-                    {tk.label}
-                  </span>
-                )}
-                <div
-                  className={`mt-1.5 w-px ${
-                    tk.major ? "h-2.5 bg-zinc-400" : "h-1.5 bg-zinc-600"
-                  }`}
-                />
-              </div>
-            ))}
+            <RulerTicks ticks={rulerTicks} />
             {/* Draggable Playhead cap on ruler */}
             <div
               style={{ left: `${(visualPlayhead / totalVisualDur) * 100}%` }}
@@ -276,7 +355,7 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
             />
           </div>
 
-          <div ref={timelineRef} className="relative h-12 w-full select-none">
+          <div ref={timelineRef} className="relative h-16 w-full select-none">
             {/* Independent Clip & Blank Instances — clicking selects THAT clip or blank */}
             {ripple.keptSegments.map((seg, i) => {
               const widthPct = ((seg.visualEnd - seg.visualStart) / totalVisualDur) * 100;
@@ -322,7 +401,12 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                   onMouseDown={(e) => {
                     e.stopPropagation();
                     onSelectSegment(i, isBlank);
+                    if (e.button !== 0) return;
+                    // A click always jumps to that moment; dragging moves the kept piece
+                    if (canSlide && !isBlank) onStartSlide(e);
+                    else onStartScrub(e);
                   }}
+                  title={canSlide && !isBlank ? "Drag to move this piece along the clip" : undefined}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
                     if (isSelected && canDelete) onDeleteSegment(i, isBlank);
@@ -331,7 +415,9 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                     left: `calc(${effLeftPct}% + ${i > 0 ? 1 : 0}px)`,
                     width: `calc(${effWidthPct}% - ${ripple.keptSegments.length > 1 ? 2 : 0}px)`,
                   }}
-                  className={`group absolute inset-y-0 cursor-pointer ${isSelected ? "z-20" : "z-10"}`}
+                  className={`group absolute inset-y-0 ${
+                    canSlide && !isBlank ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+                  } ${isSelected ? "z-20" : "z-10"}`}
                 >
                   {/* Content clipped cleanly inside this clip or blank instance */}
                   <div
@@ -345,11 +431,21 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                           : "border border-zinc-700/80 bg-zinc-900 hover:border-zinc-500"
                     }`}
                   >
+                    {isBlank && waveformPath && (
+                      <div className="absolute inset-0 opacity-35">
+                        <Waveform
+                          path={waveformPath}
+                          start={seg.range.start}
+                          duration={segDur}
+                          totalDuration={totalDur}
+                        />
+                      </div>
+                    )}
                     {isBlank ? (
-                      <div className="flex h-full w-full items-center justify-center bg-[repeating-linear-gradient(-45deg,rgba(63,63,70,0.22),rgba(63,63,70,0.22)_6px,transparent_6px,transparent_12px)]">
+                      <div className="relative flex h-full w-full items-center justify-center bg-[repeating-linear-gradient(-45deg,rgba(63,63,70,0.22),rgba(63,63,70,0.22)_6px,transparent_6px,transparent_12px)]">
                         {widthPct > 8 && !isSelected && (
-                          <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
-                            Blank
+                          <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
+                            Removed
                           </span>
                         )}
                       </div>
@@ -361,29 +457,24 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                             : "brightness-75 group-hover:brightness-95"
                         }`}
                       >
-                        {Array.from({ length: tileCount }).map((_, ti) => {
-                          const sampleT =
-                            effRangeStart + ((ti + 0.5) / tileCount) * effSegDur;
-                          const frameIdx = Math.max(
-                            0,
-                            Math.min(19, Math.floor((sampleT / totalDur) * 20))
-                          );
-                          return (
-                            <div
-                              key={ti}
-                              className="h-full shrink-0 bg-no-repeat"
-                              style={{
-                                width: `${100 / tileCount}%`,
-                                backgroundImage: `url("${mediaUrl(filmstripPath)}")`,
-                                backgroundSize: "2000% 100%",
-                                backgroundPosition: `${(frameIdx / 19) * 100}% 0%`,
-                              }}
-                            />
-                          );
-                        })}
+                        <FilmstripTiles
+                          path={filmstripPath}
+                          start={effRangeStart}
+                          duration={effSegDur}
+                          totalDuration={totalDur}
+                          tileCount={tileCount}
+                        />
                       </div>
                     ) : (
                       <div className="h-full w-full bg-zinc-800/60" />
+                    )}
+                    {!isBlank && waveformPath && (
+                      <Waveform
+                        path={waveformPath}
+                        start={effRangeStart}
+                        duration={effSegDur}
+                        totalDuration={totalDur}
+                      />
                     )}
 
                     {leftInsetPct > 0 && (
@@ -406,7 +497,8 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                           e.stopPropagation();
                           onDeleteSegment(i, isBlank);
                         }}
-                        title={isBlank ? "Delete Blank (D)" : "Delete (D)"}
+                        title={isBlank ? "Close this gap (D)" : "Delete (D)"}
+                        aria-label={isBlank ? "Close this gap" : "Delete segment"}
                         className="absolute inset-0 m-auto flex h-6 w-6 items-center justify-center rounded-[2px] bg-black/80 text-zinc-200 opacity-90 shadow transition hover:bg-red-700 hover:text-white"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
@@ -425,7 +517,7 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                         onMouseDown={(e) => onStartTrim("trim-start", i, seg.range.start, e)}
                         style={{ left: `${leftInsetPct}%` }}
                         className="absolute -inset-y-[3px] z-30 flex w-3.5 -translate-x-full cursor-ew-resize items-center justify-center rounded-l-[3px] bg-zinc-200 shadow-lg hover:bg-white"
-                        title="Trim Start"
+                        title="Drag to trim start (Q trims to playhead)"
                       >
                         <div className="h-5 w-1 rounded-[1px] bg-zinc-900/75" />
                       </div>
@@ -433,7 +525,7 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                         onMouseDown={(e) => onStartTrim("trim-end", i, seg.range.end, e)}
                         style={{ right: `${rightInsetPct}%` }}
                         className="absolute -inset-y-[3px] z-30 flex w-3.5 translate-x-full cursor-ew-resize items-center justify-center rounded-r-[3px] bg-zinc-200 shadow-lg hover:bg-white"
-                        title="Trim End"
+                        title="Drag to trim end (E trims to playhead)"
                       >
                         <div className="h-5 w-1 rounded-[1px] bg-zinc-900/75" />
                       </div>
@@ -444,7 +536,7 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                               ? { left: `${leftInsetPct}%` }
                               : { right: `${rightInsetPct}%` }
                           }
-                          className={`pointer-events-none absolute -top-7 z-50 whitespace-nowrap rounded-[2px] bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-zinc-950 shadow ${
+                          className={`pointer-events-none absolute -top-7 z-50 whitespace-nowrap rounded-[2px] bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-zinc-950 shadow ${
                             trimPreview.kind === "trim-start"
                               ? "-translate-x-1/2"
                               : "translate-x-1/2"

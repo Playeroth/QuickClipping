@@ -1,4 +1,5 @@
 import React from "react";
+import { TriangleAlert, X } from "lucide-react";
 import { cx, ui } from "../../styles/ui";
 
 interface SectionCardProps {
@@ -25,6 +26,19 @@ export const SectionCard: React.FC<SectionCardProps> = ({
     )}
     {children}
   </section>
+);
+
+export const NoticeBanner: React.FC<{ message: string; onDismiss: () => void }> = ({
+  message,
+  onDismiss,
+}) => (
+  <div role="alert" className={ui.banner.error}>
+    <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+    <span className="min-w-0 flex-1">{message}</span>
+    <button onClick={onDismiss} className={ui.button.iconGhost} aria-label="Dismiss">
+      <X className="h-3.5 w-3.5" />
+    </button>
+  </div>
 );
 
 interface KbdProps {
