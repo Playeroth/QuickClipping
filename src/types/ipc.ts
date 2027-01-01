@@ -2,8 +2,12 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type VideoQuality = "compact" | "standard" | "high" | "veryHigh";
 
+/** What ends up in the picture: only the game window, or the whole main display. */
+export type CaptureSource = "game" | "screen";
+
 export interface AppSettings {
   clipFolder: string;
+  captureSource: CaptureSource;
   replayBufferSecs: number;
   width: number;
   height: number;
@@ -32,6 +36,8 @@ export interface CaptureStatus {
   lastError: string | null;
   /** Capture runs but Windows delivers no desktop image, so clips would be black. */
   noVideoSignal: boolean;
+  /** Only the game is recorded and no game is open: the buffer stands still. */
+  waitingForGame: boolean;
 }
 
 export interface AudioTrackInfo {

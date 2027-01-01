@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Save, X } from "lucide-react";
-import { api, type AppSettings, type AudioDeviceInfo, type VideoQuality } from "../types/ipc";
+import { api, type AppSettings, type AudioDeviceInfo, type CaptureSource, type VideoQuality } from "../types/ipc";
 import {
   changeCaptureFormat,
   estimateBufferMb,
@@ -234,6 +234,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Capture & Quality */}
           <SectionCard title="Capture & Quality" className="space-y-3">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-4">
+                <label htmlFor="capture-source" className="font-medium text-zinc-300">
+                  Record
+                </label>
+                <select
+                  id="capture-source"
+                  value={draft.captureSource}
+                  onChange={(e) =>
+                    setDraft({ ...draft, captureSource: e.target.value as CaptureSource })
+                  }
+                  className={cx(ui.input.select, "w-52")}
+                >
+                  <option value="game">Game only</option>
+                  <option value="screen">Entire screen</option>
+                </select>
+              </div>
+              <p className="text-[11px] leading-snug text-zinc-400">
+                {draft.captureSource === "game"
+                  ? "Finds your game by itself. Your desktop and other windows never show up in clips."
+                  : "Records everything on your main display, including other windows and notifications."}
+              </p>
+            </div>
+
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
                 <label htmlFor="clip-length" className="font-medium text-zinc-300">

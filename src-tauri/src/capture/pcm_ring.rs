@@ -51,6 +51,8 @@ pub struct PcmRingBuffer {
     total_bytes: usize,
     max_bytes: usize,
     latest_chunk_index: u64,
+    /// While set, nothing is stored or aged out.
+    paused: bool,
 }
 
 impl PcmRingBuffer {
@@ -64,7 +66,13 @@ impl PcmRingBuffer {
             total_bytes: 0,
             max_bytes,
             latest_chunk_index: 0,
+            paused: false,
         }
+    }
+
+    /// Keeps the stored audio as it is while the video is paused too.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
     }
 
     pub fn update_max_duration(&mut self, max_duration_secs: f64) {
@@ -89,6 +97,9 @@ impl PcmRingBuffer {
 
     /// Records a non-silent 20 ms PCM chunk at exact `chunk_index`.
     pub fn push_chunk(&mut self, chunk_index: u64, bytes: &[u8; CHUNK_BYTES]) {
+        if self.paused {
+            return;
+        }
         if chunk_index > self.latest_chunk_index {
             self.latest_chunk_index = chunk_index;
         }
@@ -111,7 +122,7 @@ impl PcmRingBuffer {
     /// Advances the ring clock on a silent tick (storing 0 bytes) while still evicting
     /// chunks that have aged past `max_duration_secs`.
     pub fn advance_clock(&mut self, chunk_index: u64) {
-        if chunk_index > self.latest_chunk_index {
+        if !self.paused && chunk_index > self.latest_chunk_index {
             self.latest_chunk_index = chunk_index;
             self.evict_old();
         }

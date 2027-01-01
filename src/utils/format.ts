@@ -57,6 +57,7 @@ export function isSameVisibleStatus(a: CaptureStatus | null, b: CaptureStatus): 
     a.state === b.state &&
     a.lastError === b.lastError &&
     a.noVideoSignal === b.noVideoSignal &&
+    a.waitingForGame === b.waitingForGame &&
     Math.round(a.bufferedSecs) === Math.round(b.bufferedSecs) &&
     a.bufferedMb.toFixed(0) === b.bufferedMb.toFixed(0) &&
     Math.floor(a.manualRecordingSecs) === Math.floor(b.manualRecordingSecs)

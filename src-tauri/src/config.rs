@@ -42,10 +42,22 @@ impl VideoQuality {
     }
 }
 
+/// What ends up in the picture of a clip.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureSource {
+    /// Only the window of the game being played.
+    #[default]
+    Game,
+    /// Everything on the main display.
+    Screen,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub clip_folder: String,
+    pub capture_source: CaptureSource,
     pub replay_buffer_secs: u32,
     pub width: u32,
     pub height: u32,
@@ -77,6 +89,7 @@ impl Default for AppSettings {
 
         Self {
             clip_folder: default_folder,
+            capture_source: CaptureSource::default(),
             replay_buffer_secs: 150,
             width: 1920,
             height: 1080,

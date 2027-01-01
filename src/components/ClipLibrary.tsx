@@ -395,7 +395,14 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
     : status?.noVideoSignal
       ? "No image from your display. Clips saved now will be black. Wake or unlock the screen."
       : (status?.lastError ?? null);
-  const captureState: "loading" | "unbound" | "idle" | "recording" | "warning" | "on" = !settings
+  const captureState:
+    | "loading"
+    | "unbound"
+    | "idle"
+    | "recording"
+    | "warning"
+    | "waiting"
+    | "on" = !settings
     ? "loading"
     : isRecording
       ? "recording"
@@ -405,7 +412,9 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
           ? "idle"
           : captureWarning
             ? "warning"
-            : "on";
+            : status?.waitingForGame
+              ? "waiting"
+              : "on";
   const filtering = query.trim() !== "";
   const clipLength = formatClipLength(settings?.replayBufferSecs ?? 0);
 
@@ -648,6 +657,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                       idle: "bg-amber-400",
                       recording: "animate-pulse bg-red-500",
                       warning: "bg-amber-400",
+                      waiting: "bg-sky-400",
                       on: "bg-emerald-500",
                     }[captureState]
                   )}
@@ -661,6 +671,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                     warning: status?.noVideoSignal
                       ? "Buffering, no image"
                       : "Buffering with a problem",
+                    waiting: "Ready: waiting for a game",
                     on: `Buffering last ${formatClipLength(Math.round(status?.bufferedSecs ?? 0))} (${(
                       status?.bufferedMb ?? 0
                     ).toFixed(0)} MB)`,

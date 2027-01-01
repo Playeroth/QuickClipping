@@ -33,11 +33,13 @@ describe("format utilities", () => {
       manualRecordingSecs: 0,
       lastError: null,
       noVideoSignal: false,
+      waitingForGame: false,
     };
     expect(isSameVisibleStatus(null, base)).toBe(false);
     expect(isSameVisibleStatus(base, { ...base, bufferedSecs: 150.3, bufferedMb: 180.4 })).toBe(true);
     expect(isSameVisibleStatus(base, { ...base, bufferedSecs: 151 })).toBe(false);
     expect(isSameVisibleStatus(base, { ...base, noVideoSignal: true })).toBe(false);
+    expect(isSameVisibleStatus(base, { ...base, waitingForGame: true })).toBe(false);
     expect(isSameVisibleStatus(base, { ...base, lastError: "x" })).toBe(false);
   });
 

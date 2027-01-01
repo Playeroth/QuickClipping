@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod game;
 #[cfg(windows)]
 pub mod nvenc;
 pub mod pcm_ring;
@@ -247,6 +248,8 @@ pub enum CaptureError {
     InvalidTransition(CaptureState, CaptureState),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("No game to record yet. Open your game and try again")]
+    NoGame,
     #[error("Ring buffer error: {0}")]
     RingBuffer(#[from] ring_buffer::RingBufferError),
 }
@@ -269,6 +272,8 @@ pub struct CaptureStatus {
     pub last_error: Option<String>,
     /// Capture is running but Windows is not delivering desktop images (clips would be black).
     pub no_video_signal: bool,
+    /// Only the game is recorded and no game is open, so nothing is being added to the buffer.
+    pub waiting_for_game: bool,
 }
 
 /// Byte budget that always fits the chosen clip length: the bitrate ceiling plus 35% headroom.
@@ -547,6 +552,7 @@ pub struct CaptureEngine {
     session_start: Option<Instant>,
     last_error: Arc<Mutex<Option<String>>>,
     no_video_signal: Arc<AtomicBool>,
+    waiting_for_game: Arc<AtomicBool>,
     session: Option<RunningSession>,
     /// Manual recording that was still running when capture stopped, waiting to be muxed.
     interrupted_recording: Option<PreparedManualStop>,
@@ -600,6 +606,7 @@ impl CaptureEngine {
             session_start: None,
             last_error: Arc::new(Mutex::new(None)),
             no_video_signal: Arc::new(AtomicBool::new(false)),
+            waiting_for_game: Arc::new(AtomicBool::new(false)),
             session: None,
             interrupted_recording: None,
         }
@@ -661,6 +668,8 @@ impl CaptureEngine {
             last_error: self.last_error.lock().unwrap().clone(),
             no_video_signal: self.state != CaptureState::Idle
                 && self.no_video_signal.load(Ordering::Relaxed),
+            waiting_for_game: self.state != CaptureState::Idle
+                && self.waiting_for_game.load(Ordering::Relaxed),
         }
     }
 
@@ -733,13 +742,16 @@ impl CaptureEngine {
         {
             let mut mic_r = self.mic_pcm_ring.lock().unwrap();
             mic_r.clear();
+            mic_r.set_paused(false);
             mic_r.update_max_duration(settings.replay_buffer_secs as f64);
         }
         for r in &self.app_pcm_rings {
             let mut guard = r.lock().unwrap();
             guard.clear();
+            guard.set_paused(false);
             guard.update_max_duration(settings.replay_buffer_secs as f64);
         }
+        self.waiting_for_game.store(false, Ordering::Relaxed);
 
         // Reset slot state for fresh session
         self.mic_slot.last_active_ms.store(0, Ordering::Relaxed);
@@ -776,6 +788,10 @@ impl CaptureEngine {
                 let no_signal = Arc::clone(&self.no_video_signal);
                 no_signal.store(false, Ordering::Relaxed);
                 let err_arc = Arc::clone(&self.last_error);
+                let waiting = Arc::clone(&self.waiting_for_game);
+                let mut audio_rings = vec![Arc::clone(&self.mic_pcm_ring)];
+                audio_rings.extend(self.app_pcm_rings.iter().cloned());
+                let source = settings.capture_source;
                 let (w, h, fps, quality, capture_cursor) = (
                     settings.width,
                     settings.height,
@@ -792,13 +808,16 @@ impl CaptureEngine {
                         h,
                         fps,
                         quality,
+                        source,
                         capture_cursor,
                         h264_ring,
+                        audio_rings,
                         manual_sink,
                         force_idr,
                         alive,
                         err_arc,
                         no_signal,
+                        waiting,
                         sf,
                         start_instant,
                     );
@@ -938,6 +957,8 @@ impl CaptureEngine {
         {
             let sf = Arc::clone(&stop_flag);
             let vp = vid_pipe.clone();
+            let source = settings.capture_source;
+            let waiting = Arc::clone(&self.waiting_for_game);
             let (w, h, fps, capture_cursor) = (
                 settings.width,
                 settings.height,
@@ -945,7 +966,9 @@ impl CaptureEngine {
                 settings.capture_cursor,
             );
             threads.push(std::thread::spawn(move || {
-                video::run_video_pipe_writer(vp, w, h, fps, capture_cursor, sf, start_instant);
+                video::run_video_pipe_writer(
+                    vp, w, h, fps, source, capture_cursor, waiting, sf, start_instant,
+                );
             }));
 
             // Track 0: Microphone
@@ -1283,6 +1306,18 @@ impl CaptureEngine {
 
     /// Captures a zero-copy `Arc` snapshot of the RAM GOP ring buffer in microseconds so callers
     /// can drop the `CaptureManager` lock before running the FFmpeg remux.
+    /// An empty buffer while waiting for a game is not a failure: say what to do instead.
+    fn explain_empty(&self, error: ring_buffer::RingBufferError) -> CaptureError {
+        match error {
+            ring_buffer::RingBufferError::EmptyBuffer
+                if self.waiting_for_game.load(Ordering::Relaxed) =>
+            {
+                CaptureError::NoGame
+            }
+            other => other.into(),
+        }
+    }
+
     pub fn prepare_instant_clip(
         &self,
         settings: &AppSettings,
@@ -1301,7 +1336,7 @@ impl CaptureEngine {
         if is_zero_copy {
             let video = {
                 let h264 = self.h264_ring.lock().unwrap();
-                h264.snapshot()?
+                h264.snapshot().map_err(|e| self.explain_empty(e))?
             };
             let start_chunk = frame_index_to_chunk_index(video.start_frame_index, video.fps);
             let end_chunk = frame_index_to_chunk_index(
@@ -1350,7 +1385,8 @@ impl CaptureEngine {
 
         let snapshot = {
             let rb = self.ring_buffer.lock().unwrap();
-            rb.snapshot_fragments()?
+            rb.snapshot_fragments()
+                .map_err(|e| self.explain_empty(e))?
         };
         let active_tracks =
             self.collect_active_audio_tracks(Some(((snapshot.duration_secs + 5.0) * 1000.0) as u64));
@@ -1378,6 +1414,9 @@ impl CaptureEngine {
             self.start_buffering(settings)?;
         }
         Self::validate_transition(self.state, CaptureState::Recording)?;
+        if self.waiting_for_game.load(Ordering::Relaxed) {
+            return Err(CaptureError::NoGame);
+        }
 
         // Reset per-manual-recording audio activity flags
         self.mic_slot.active_in_manual.store(false, Ordering::Relaxed);

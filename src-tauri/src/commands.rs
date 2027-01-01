@@ -757,6 +757,7 @@ fn save_settings_blocking(app: &AppHandle, settings: AppSettings) -> Result<AppS
         || guard.mic_enabled != clean.mic_enabled
         || guard.mic_device_id != clean.mic_device_id
         || guard.capture_cursor != clean.capture_cursor
+        || guard.capture_source != clean.capture_source
         || guard.replay_buffer_secs != clean.replay_buffer_secs;
     let previous = std::mem::replace(&mut *guard, clean.clone());
     drop(guard);
