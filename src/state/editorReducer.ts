@@ -494,22 +494,20 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       const start = Math.max(0, Math.min(dur, action.start));
       const end = Math.max(0, Math.min(dur, action.end));
       if (end - start < MIN_SPAN) return state;
+      const plain: TimelineItem[] = [
+        { kind: "blank" as const, start: 0, end: start },
+        { kind: "clip" as const, start, end },
+        { kind: "blank" as const, start: end, end: dur },
+      ].filter((c) => c.end - c.start >= 0.02);
+      // The window comes from the whole clip, so it can grow or move to another moment. Parts the
+      // user removed between two kept pieces stay removed.
+      const withCuts = state.timeline.cuts.reduce(subtractCutFromClips, plain);
+      const next = withCuts.some((c) => c.kind === "clip") ? withCuts : plain;
+      const same = (a: TimelineItem[], b: TimelineItem[]) =>
+        a.length === b.length &&
+        a.every((c, i) => c.kind === b[i].kind && c.start === b[i].start && c.end === b[i].end);
+      if (same(next, state.clips)) return state;
       const history = action.record === false ? state.history : pushHistory(state);
-
-      // Cuts the user already made inside the window stay. With a single piece the window is taken
-      // from the whole clip, so it can also grow or move to another moment.
-      let next: TimelineItem[] = [];
-      if (state.clips.filter((c) => c.kind === "clip").length > 1) {
-        next = subtractCutFromClips(state.clips, { start: 0, end: start });
-        next = subtractCutFromClips(next, { start: end, end: dur });
-      }
-      if (!next.some((c) => c.kind === "clip")) {
-        next = [
-          { kind: "blank" as const, start: 0, end: start },
-          { kind: "clip" as const, start, end },
-          { kind: "blank" as const, start: end, end: dur },
-        ].filter((c) => c.end - c.start >= 0.02);
-      }
       return withDerived(dur, next, next.findIndex((c) => c.kind === "clip"), history);
     }
 

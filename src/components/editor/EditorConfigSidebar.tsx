@@ -48,10 +48,11 @@ interface EditorConfigSidebarProps {
   useCpuTwoPass: boolean;
   onChangeUseCpuTwoPass: (checked: boolean) => void;
   exporting: boolean;
+  /** The native save dialog is open, nothing is being exported yet. */
+  choosingFile: boolean;
   exportProgress: number;
   exportError: string | null;
   lastExport: ExportResult | null;
-  copiedFlash: boolean;
   exportIsUpToDate: boolean;
   isPending: boolean;
   pendingError: string | null;
@@ -94,10 +95,10 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
     useCpuTwoPass,
     onChangeUseCpuTwoPass,
     exporting,
+    choosingFile,
     exportProgress,
     exportError,
     lastExport,
-    copiedFlash,
     exportIsUpToDate,
     isPending,
     pendingError,
@@ -292,7 +293,9 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
             {/* Output Size Selection (0 = Original, 20 MB preset, or any custom MB value) */}
             <SectionCard variant="sidebar" className="space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-zinc-200">Output Size</span>
+                <span className="text-xs font-semibold text-zinc-200">
+                  {canCopy ? "Copy Size" : "File Size"}
+                </span>
               </div>
 
               <div className="grid grid-cols-3 gap-1.5">
@@ -325,7 +328,9 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                 </button>
               </div>
               <p className="text-[11px] leading-snug text-zinc-400">
-                Discord accepts up to 20 MB for free and 50 MB with Nitro Basic.
+                {canCopy
+                  ? "Discord accepts up to 20 MB for free and 50 MB with Nitro Basic. Saved files keep the original quality."
+                  : "Original keeps the full quality."}
               </p>
 
               <div
@@ -418,12 +423,12 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
               </p>
             )}
 
-            {lastExport && (
+            {lastExport && !lastExport.copyError && (
               <div className="flex items-start gap-1.5 text-[11px] text-emerald-400">
                 <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span className="min-w-0 break-words">
-                  {copiedFlash
-                    ? "Copied to clipboard"
+                  {lastDestination === "replace"
+                    ? `Original replaced (${formatDecimalMb(lastExport.bytesWritten)})`
                     : lastDestination === "saveAs"
                       ? `Saved ${formatDecimalMb(lastExport.bytesWritten)} to ${lastExport.outputPath.split(/[\\/]/).slice(-2).join("\\")}`
                       : `Copied ${formatDecimalMb(lastExport.bytesWritten)} in ${formatReadableDuration(lastExport.exportElapsedSecs ?? 0)}`}
@@ -438,7 +443,9 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                   className="flex w-full items-center justify-center gap-1.5 rounded-control bg-accent/70 py-2 text-xs font-semibold text-zinc-200"
                 >
                   <Copy className="h-3.5 w-3.5" />
-                  Exporting {Math.round(exportProgress * 100)}%...
+                  {choosingFile
+                    ? "Choose where to save..."
+                    : `Exporting ${Math.round(exportProgress * 100)}%...`}
                 </button>
                 <button
                   onClick={onCancelExport}
@@ -457,7 +464,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                   <p className="text-[11px] leading-snug text-zinc-400">
                     {canCopy
                       ? "Your original clip is kept."
-                      : "Over 2 minutes is too long to paste. Save it as a file, or cut it shorter to copy."}
+                      : "Over 2 minutes is too long to paste. Click the moment you want and press 2 to keep 15 seconds, or save it all as a file."}
                   </p>
                 )}
                 <button
@@ -516,7 +523,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                       ? "bg-red-950/80 text-red-200 hover:bg-red-900/90"
                       : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                   )}
-                  title="Overwrites the original clip and merges its audio tracks"
+                  title="Overwrites the original clip with this cut, in original quality, and merges its audio tracks"
                 >
                   {confirmReplace ? "Can't be undone. Click again to replace" : "Replace Original"}
                 </button>

@@ -249,7 +249,32 @@ pub fn scan_clip_folder(
     ffprobe_exe: &Path,
     ffmpeg_exe: &Path,
 ) -> Result<Vec<ClipInfo>, LibraryError> {
-    scan_clip_folder_with_pending(clip_folder, ffprobe_exe, ffmpeg_exe, &std::collections::HashMap::new())
+    scan_clip_folder_with_pending(
+        clip_folder,
+        ffprobe_exe,
+        ffmpeg_exe,
+        &std::collections::HashMap::new(),
+        ScanBudget::UNLIMITED,
+    )
+    .map(|scan| scan.clips)
+}
+
+/// How long a scan may spend on clips it never saw, each costing an ffprobe and an ffmpeg launch.
+#[derive(Clone, Copy)]
+pub struct ScanBudget {
+    pub thumbnails: Duration,
+    pub total: Duration,
+}
+
+impl ScanBudget {
+    pub const UNLIMITED: Self = Self { thumbnails: Duration::MAX, total: Duration::MAX };
+}
+
+pub struct ClipScan {
+    /// Newest first.
+    pub clips: Vec<ClipInfo>,
+    /// False when the time ran out with older clips still unread.
+    pub complete: bool,
 }
 
 /// Like `scan_clip_folder`, but skips running `ffprobe` on any raw fMP4 clip currently undergoing
@@ -260,7 +285,9 @@ pub fn scan_clip_folder_with_pending(
     ffprobe_exe: &Path,
     ffmpeg_exe: &Path,
     pending_remux: &std::collections::HashMap<String, Option<ClipInfo>>,
-) -> Result<Vec<ClipInfo>, LibraryError> {
+    budget: ScanBudget,
+) -> Result<ClipScan, LibraryError> {
+    let started = std::time::Instant::now();
     if !clip_folder.exists() {
         fs::create_dir_all(clip_folder)?;
     }
@@ -316,7 +343,12 @@ pub fn scan_clip_folder_with_pending(
         }
         let key = clip_cache_key(path, size_bytes, modified_ms);
         let probe = load_or_probe(path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
-        let thumb_path = ensure_thumbnail(path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs);
+        // Past the budget the list is shown without the missing pictures, see `fill_thumbnails`
+        let thumb_path = if started.elapsed() < budget.thumbnails {
+            ensure_thumbnail(path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs)
+        } else {
+            Some(cache_dir.join(format!("{key}_hd.jpg"))).filter(|p| is_non_empty_file(p))
+        };
 
         let audio_tracks = probe
             .audio_track_labels
@@ -356,6 +388,9 @@ pub fn scan_clip_folder_with_pending(
     let worker = || {
         let mut found = Vec::new();
         loop {
+            if started.elapsed() > budget.total {
+                return found;
+            }
             let position = next.fetch_add(1, Ordering::Relaxed);
             let Some(entry) = entries.get(position) else {
                 return found;
@@ -368,13 +403,39 @@ pub fn scan_clip_folder_with_pending(
         handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
     });
     described.sort_by_key(|(position, _)| *position);
+    let complete = described.len() == entries.len();
     let clips = described.into_iter().filter_map(|(_, clip)| clip).collect();
 
     if !has_unseeded_pending {
         let _ = prune_stale_cache(&cache_dir, &active_ids, SystemTime::now());
     }
 
-    Ok(clips)
+    Ok(ClipScan { clips, complete })
+}
+
+/// Makes the thumbnails a scan left out, newest clips first, telling about each one as it is ready.
+pub fn fill_thumbnails(
+    clips: &[ClipInfo],
+    clip_folder: &Path,
+    ffmpeg_exe: &Path,
+    on_ready: impl Fn(&ClipInfo, PathBuf) + Sync,
+) {
+    let cache_dir = cache_dir_for_clips(clip_folder);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..SCAN_WORKERS {
+            s.spawn(|| {
+                while let Some(clip) = clips.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let path = Path::new(&clip.path);
+                    if let Some(thumb) =
+                        ensure_thumbnail(path, &clip.id, &cache_dir, ffmpeg_exe, clip.duration_secs)
+                    {
+                        on_ready(clip, thumb);
+                    }
+                }
+            });
+        }
+    });
 }
 
 fn load_or_probe(
@@ -1046,8 +1107,16 @@ pub fn delete_clip(clip_path: &Path) -> Result<(), LibraryError> {
     }
     #[cfg(windows)]
     {
-        move_to_recycle_bin_win32(clip_path)?;
-        return Ok(());
+        // A filmstrip or waveform of a clip opened a moment ago may still be reading the file
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        loop {
+            match move_to_recycle_bin_win32(clip_path) {
+                Ok(()) => return Ok(()),
+                Err(e) if std::time::Instant::now() >= deadline => return Err(e),
+                Err(_) if !clip_path.exists() => return Ok(()),
+                Err(_) => std::thread::sleep(Duration::from_millis(150)),
+            }
+        }
     }
     #[cfg(not(windows))]
     {
@@ -1303,6 +1372,21 @@ mod tests {
     use super::*;
     use crate::config::resolve_sidecar_binary;
     use tempfile::tempdir;
+
+    #[test]
+    fn test_scan_out_of_time_reports_unread_clips() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp4"), vec![0u8; 4096]).unwrap();
+        let none = std::collections::HashMap::new();
+        let exe = Path::new("missing.exe");
+        let spent = ScanBudget { thumbnails: Duration::ZERO, total: Duration::ZERO };
+        let scan = scan_clip_folder_with_pending(dir.path(), exe, exe, &none, spent).unwrap();
+        assert!(scan.clips.is_empty() && !scan.complete);
+
+        let all = ScanBudget::UNLIMITED;
+        let scan = scan_clip_folder_with_pending(dir.path(), exe, exe, &none, all).unwrap();
+        assert!(scan.clips.len() == 1 && scan.complete);
+    }
 
     #[test]
     fn test_scan_clip_folder_sorts_newest_first_and_ignores_temp_files() {

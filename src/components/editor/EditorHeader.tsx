@@ -88,7 +88,7 @@ export const EditorHeader: React.FC<EditorHeaderProps> = React.memo(
                 onClick={onDeleteClip}
                 disabled={backDisabled}
                 className={cx(ui.button.iconDanger, "ml-1")}
-                title="Move this clip to the Recycle Bin and open the next one (Shift+Delete)"
+                title="Move this clip to the Recycle Bin and open the next one (Shift+Delete). Ctrl+Z brings it back"
                 aria-label="Delete this clip and open the next one"
               >
                 <Trash2 className="h-3.5 w-3.5" />

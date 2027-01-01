@@ -241,6 +241,13 @@ describe("one-key keep window", () => {
     expect(getKeptDuration(s.timeline)).toBeCloseTo(12);
   });
 
+  it("grows again after a split, and leaves no empty undo step", () => {
+    let s = editorReducer(createInitialEditorState(120), { type: "SPLIT_AT", time: 60 });
+    s = keep(keep(s, 50, 60), 40, 70);
+    expect(getKeptDuration(s.timeline)).toBeCloseTo(30);
+    expect(keep(s, 40, 70)).toBe(s);
+  });
+
   it("records a whole drag as a single undo step", () => {
     const start = keep(createInitialEditorState(120), 50, 65);
     let s = editorReducer(start, { type: "KEEP_WINDOW", start: 51, end: 66 });

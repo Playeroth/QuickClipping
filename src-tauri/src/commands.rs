@@ -17,6 +17,7 @@ use crate::media::library::{
     restore_deleted_clip, reveal_in_explorer, seed_clip_info_fast, ClipInfo,
 };
 use serde::Serialize;
+use crate::media::library::{scan_clip_folder_with_pending, ClipScan, ScanBudget};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -121,7 +122,7 @@ async fn deliver_export(
 ) -> Result<ExportResult, String> {
     tokio::task::spawn_blocking(move || {
         let (saved, copy) = match delivery {
-            Delivery::Replace(original) => (commit_export(&tmp, &original, 40)?, true),
+            Delivery::Replace(original) => (commit_export(&tmp, &original, 40)?, false),
             Delivery::Share(target) => (move_export(&tmp, &target)?, true),
             Delivery::File(target) => {
                 let saved = move_export(&tmp, &target)?;
@@ -139,6 +140,27 @@ async fn deliver_export(
     .map_err(|e| e.to_string())?
 }
 
+/// Refreshes the library when an export landed in it, and drops old pasted copies.
+fn after_delivery(
+    app: &AppHandle,
+    result: &ExportResult,
+    destination: ExportDestination,
+    clip_folder: PathBuf,
+) {
+    let saved = PathBuf::from(&result.output_path);
+    if destination == ExportDestination::Clipboard {
+        std::thread::spawn(move || {
+            crate::media::library::remove_old_shares(&clip_folder, std::time::SystemTime::now());
+        });
+    } else if saved
+        .parent()
+        .is_some_and(|dir| normalize_path_key(dir) == normalize_path_key(&clip_folder))
+    {
+        spawn_prewarm_clip_cache(saved, clip_folder);
+        let _ = app.emit("clips-changed", &result.output_path);
+    }
+}
+
 /// Where the editor asked an export to go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,7 +169,7 @@ pub enum ExportDestination {
     Clipboard,
     /// A file the user picks in the native save dialog. The original clip is not touched.
     SaveAs,
-    /// Overwrites the original clip and copies it.
+    /// Overwrites the original clip.
     Replace,
 }
 
@@ -237,7 +259,13 @@ async fn pick_export_path(app: &AppHandle, clip: &Path) -> Result<PathBuf, Strin
         .ok_or("Save cancelled.")?
         .into_path()
         .map_err(|e| e.to_string())?;
+    let typed = picked.clone();
     let picked = with_extension(picked, &ext);
+    if picked != typed && picked.exists() {
+        // Windows only asked about the name as typed
+        let name = picked.file_name().unwrap_or_default().to_string_lossy().to_string();
+        return Err(format!("{name} already exists. Pick another name."));
+    }
     if normalize_path_key(&picked) == normalize_path_key(clip) {
         return Err("Pick another name, or use Replace Original to overwrite this clip.".into());
     }
@@ -288,6 +316,35 @@ fn normalize_clip_key(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_clearing_the_slot_never_cancels_an_adopted_prebake() {
+        use super::{InFlightPrebake, PrebakeSlot};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        use std::sync::Arc;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let inflight = |id| InFlightPrebake {
+            id,
+            signature: "s".into(),
+            input_path: "a.mp4".into(),
+            temp_path: "t.mp4".into(),
+            cancel: Arc::clone(&cancel),
+            progress_bits: Arc::new(AtomicU32::new(0)),
+            emit_progress: Arc::new(AtomicBool::new(false)),
+            done_rx: tokio::sync::watch::channel(None).1,
+        };
+        let mut slot = PrebakeSlot::default();
+        slot.in_flight = Some(inflight(1));
+        assert!(slot.adopt_in_flight().is_some());
+        slot.clear();
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert!(slot.release_adopted(1));
+        assert!(!slot.release_adopted(1));
+
+        slot.in_flight = Some(inflight(2));
+        slot.clear();
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
     use super::{
         commit_export, move_export, next_share_path, normalize_clip_key, validate_clip_path,
         validate_export_paths, with_extension,
@@ -608,9 +665,25 @@ pub struct InFlightPrebake {
 pub struct PrebakeSlot {
     pub ready: Option<ReadyPrebake>,
     pub in_flight: Option<InFlightPrebake>,
+    /// Pre-bakes an export is waiting for, as (id, cancel flag). `clear` leaves them alone, so
+    /// opening another clip never kills an export in progress.
+    adopted: Vec<(u64, Arc<AtomicBool>)>,
 }
 
 impl PrebakeSlot {
+    fn adopt_in_flight(&mut self) -> Option<InFlightPrebake> {
+        let inflight = self.in_flight.take()?;
+        self.adopted.push((inflight.id, Arc::clone(&inflight.cancel)));
+        Some(inflight)
+    }
+
+    /// Removes `id` from the adopted list, telling whether it was there.
+    fn release_adopted(&mut self, id: u64) -> bool {
+        let before = self.adopted.len();
+        self.adopted.retain(|(other, _)| *other != id);
+        self.adopted.len() != before
+    }
+
     pub fn clear(&mut self) {
         if let Some(inflight) = self.in_flight.take() {
             inflight.cancel.store(true, Ordering::SeqCst);
@@ -1568,17 +1641,60 @@ pub fn open_quick_editor_window(app: AppHandle, clip_path: String) {
     open_editor_for_clip(&app, &clip_path);
 }
 
+/// A folder full of clips never seen before shows its newest ones after this long. The older ones
+/// and the missing pictures follow in the background.
+const LIST_BUDGET: ScanBudget = ScanBudget {
+    thumbnails: std::time::Duration::from_millis(500),
+    total: std::time::Duration::from_millis(1200),
+};
+
 #[tauri::command]
-pub async fn list_clips(state: State<'_, AppState>) -> Result<Vec<ClipInfo>, String> {
+pub async fn list_clips(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<ClipInfo>, String> {
+    static FILLING: AtomicBool = AtomicBool::new(false);
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     let pending = pending_remux_seeded_map();
     tokio::task::spawn_blocking(move || {
-        crate::media::library::scan_clip_folder_with_pending(
-            &clip_folder,
-            ffprobe_exe(),
-            ffmpeg_exe(),
-            &pending,
-        )
+        let lacks_picture = |c: &ClipInfo, pending: &HashMap<String, Option<ClipInfo>>| {
+            c.thumbnail_path.is_none() && !pending.values().flatten().any(|p| p.path == c.path)
+        };
+        let scan = move |folder: &Path, pending: &HashMap<String, Option<ClipInfo>>, budget| {
+            scan_clip_folder_with_pending(folder, ffprobe_exe(), ffmpeg_exe(), pending, budget)
+        };
+        let ClipScan { clips, complete } = scan(&clip_folder, &pending, LIST_BUDGET)?;
+        let mut missing: Vec<ClipInfo> =
+            clips.iter().filter(|c| lacks_picture(c, &pending)).cloned().collect();
+        if (!complete || !missing.is_empty()) && !FILLING.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(move || {
+                if !complete {
+                    let rest = ScanBudget {
+                        thumbnails: std::time::Duration::ZERO,
+                        ..ScanBudget::UNLIMITED
+                    };
+                    if let Ok(all) = scan(&clip_folder, &pending, rest) {
+                        missing = all.clips;
+                        missing.retain(|c| lacks_picture(c, &pending));
+                    }
+                    let _ = app.emit("clips-changed", "");
+                }
+                // Let the page receive the list before pictures for it arrive
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::media::library::fill_thumbnails(&missing, &clip_folder, ffmpeg_exe(), |clip, thumb| {
+                    let _ = app.emit(
+                        "clip-thumbnail-ready",
+                        serde_json::json!({
+                            "id": clip.id,
+                            "path": clip.path,
+                            "thumbnailPath": thumb.to_string_lossy(),
+                        }),
+                    );
+                });
+                FILLING.store(false, Ordering::SeqCst);
+            });
+        }
+        Ok::<_, crate::media::library::LibraryError>(clips)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1786,6 +1902,11 @@ pub async fn prebake_export(
             {
                 export_res.output_path = temp_path.to_string_lossy().to_string();
                 let mut slot = prebake_arc.lock().unwrap();
+                if slot.release_adopted(id) {
+                    drop(slot);
+                    let _ = done_tx.send(Some(Ok(export_res)));
+                    return;
+                }
                 let still_current = slot
                     .in_flight
                     .as_ref()
@@ -1808,6 +1929,7 @@ pub async fn prebake_export(
             Ok(_) => {
                 let _ = std::fs::remove_file(&temp_path);
                 let mut slot = prebake_arc.lock().unwrap();
+                slot.release_adopted(id);
                 if slot.in_flight.as_ref().map(|f| f.id == id).unwrap_or(false) {
                     slot.in_flight = None;
                 }
@@ -1816,6 +1938,7 @@ pub async fn prebake_export(
             Err(e) => {
                 let _ = std::fs::remove_file(&temp_path);
                 let mut slot = prebake_arc.lock().unwrap();
+                slot.release_adopted(id);
                 if slot.in_flight.as_ref().map(|f| f.id == id).unwrap_or(false) {
                     slot.in_flight = None;
                 }
@@ -1852,12 +1975,11 @@ pub async fn export_clip(
         // The background pre-bake keeps running while the user picks a place
         ExportDestination::SaveAs => Delivery::File(pick_export_path(&app, &orig_input).await?),
     };
-    let replaces_original = destination == ExportDestination::Replace;
 
     // Fast path: check if an exact matching background pre-bake is ready or in-flight!
     {
         if let Some(ref sig) = signature {
-            let mut ready_hit: Option<ReadyPrebake> = None;
+            let mut ready_hit: Option<(PathBuf, ExportResult)> = None;
             let mut inflight_rx: Option<
                 tokio::sync::watch::Receiver<Option<Result<ExportResult, String>>>,
             > = None;
@@ -1869,18 +1991,19 @@ pub async fn export_clip(
                         && ready.input_path == orig_input
                         && is_non_empty_file(&ready.temp_path)
                     {
-                        ready_hit = slot.ready.take();
+                        ready_hit = slot.ready.take().map(|r| (r.temp_path, r.result));
                     }
                 }
-                if ready_hit.is_none() {
-                    if let Some(ref inflight) = slot.in_flight {
-                        if &inflight.signature == sig && inflight.input_path == orig_input {
-                            inflight.emit_progress.store(true, Ordering::SeqCst);
-                            let cur_p =
-                                f32::from_bits(inflight.progress_bits.load(Ordering::Relaxed));
-                            let _ = app.emit("export-progress", cur_p);
-                            inflight_rx = Some(inflight.done_rx.clone());
-                        }
+                let matches = slot
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|f| &f.signature == sig && f.input_path == orig_input);
+                if ready_hit.is_none() && matches {
+                    if let Some(inflight) = slot.adopt_in_flight() {
+                        inflight.emit_progress.store(true, Ordering::SeqCst);
+                        let cur_p = f32::from_bits(inflight.progress_bits.load(Ordering::Relaxed));
+                        let _ = app.emit("export-progress", cur_p);
+                        inflight_rx = Some(inflight.done_rx);
                     }
                 }
             }
@@ -1888,22 +2011,12 @@ pub async fn export_clip(
             if let Some(mut rx) = inflight_rx {
                 loop {
                     if let Some(outcome) = rx.borrow().clone() {
-                        if outcome.is_ok() {
-                            let mut slot = state.prebake.lock().unwrap();
-                            if let Some(ref ready) = slot.ready {
-                                if &ready.signature == sig
-                                    && ready.input_path == orig_input
-                                    && is_non_empty_file(&ready.temp_path)
-                                {
-                                    ready_hit = slot.ready.take();
-                                }
+                        match outcome {
+                            Ok(res) => ready_hit = Some((PathBuf::from(&res.output_path), res)),
+                            Err(_) if state.export_cancel.load(Ordering::SeqCst) => {
+                                return Err("Export cancelled.".to_string());
                             }
-                        } else if state.export_cancel.load(Ordering::SeqCst) {
-                            return Err("Export cancelled.".to_string());
-                        } else if let Err(ref e) = outcome {
-                            if e != "superseded" {
-                                return Err(e.clone());
-                            }
+                            Err(e) => return Err(e),
                         }
                         break;
                     }
@@ -1913,14 +2026,11 @@ pub async fn export_clip(
                 }
             }
 
-            if let Some(hit) = ready_hit {
-                if is_non_empty_file(&hit.temp_path) {
-                    let result = deliver_export(hit.temp_path, delivery, hit.result).await?;
+            if let Some((temp_path, baked)) = ready_hit {
+                if is_non_empty_file(&temp_path) {
+                    let result = deliver_export(temp_path, delivery, baked).await?;
                     let _ = app.emit("export-progress", 1.0_f32);
-                    if replaces_original {
-                        spawn_prewarm_clip_cache(PathBuf::from(&result.output_path), clip_folder);
-                        let _ = app.emit("clips-changed", &result.output_path);
-                    }
+                    after_delivery(&app, &result, destination, clip_folder);
                     return Ok(result);
                 }
             }
@@ -1961,17 +2071,18 @@ pub async fn export_clip(
     };
 
     let result = deliver_export(temp_output, delivery, result).await?;
-    if replaces_original {
-        spawn_prewarm_clip_cache(PathBuf::from(&result.output_path), clip_folder);
-        let _ = app.emit("clips-changed", &result.output_path);
-    }
+    after_delivery(&app, &result, destination, clip_folder);
     Ok(result)
 }
 
 #[tauri::command]
 pub fn cancel_export(state: State<'_, AppState>) {
     state.export_cancel.store(true, Ordering::SeqCst);
-    state.prebake.lock().unwrap().clear();
+    let mut slot = state.prebake.lock().unwrap();
+    for (_, cancel) in &slot.adopted {
+        cancel.store(true, Ordering::SeqCst);
+    }
+    slot.clear();
 }
 
 #[tauri::command]

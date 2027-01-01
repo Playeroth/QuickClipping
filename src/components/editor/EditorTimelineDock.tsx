@@ -54,6 +54,7 @@ interface EditorTimelineDockProps {
   /** The single kept piece can be dragged along the clip. */
   canSlide: boolean;
   onStartSlide: (e: React.MouseEvent) => void;
+  onStartScrub: (e: React.MouseEvent) => void;
   onSplitAtPlayhead: () => void;
   onDeleteAllBlanks: () => void;
   onUndo: () => void;
@@ -188,6 +189,7 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
   waveformPath,
   canSlide,
   onStartSlide,
+  onStartScrub,
   onSplitAtPlayhead,
   onDeleteAllBlanks,
   onUndo,
@@ -263,14 +265,14 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
             aria-label="Keep only this much around the playhead"
             className="mr-1.5 flex shrink-0 items-center gap-px overflow-hidden rounded-control bg-accent text-xs font-medium"
           >
-            <span className="whitespace-nowrap pl-2.5 pr-1 text-zinc-100">Keep</span>
+            <span className="whitespace-nowrap pl-2.5 pr-1 text-zinc-100">Keep only</span>
             {KEEP_LENGTHS.map((secs, i) => (
               <button
                 key={secs}
                 onClick={() => onKeepAround(secs)}
                 disabled={totalDur <= secs}
                 className="px-2 py-1.5 text-zinc-100 transition hover:bg-accent-hover disabled:opacity-40"
-                title={`Keep ${secs} seconds around the playhead (${i + 1})`}
+                title={`Cut everything except ${secs} seconds around the playhead (${i + 1})`}
                 aria-label={`Keep ${secs} seconds around the playhead`}
               >
                 {secs}s
@@ -338,16 +340,16 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
             <Scissors className="h-3.5 w-3.5 text-zinc-300" />
             Split
           </button>
-          {hasBlanks && (
+          {/* Always there, so the buttons never move under the mouse after a cut */}
             <button
               onClick={onDeleteAllBlanks}
+              disabled={!hasBlanks}
               className={cx(ui.button.secondary, "shrink-0 p-2")}
               title="Hide the removed parts from the timeline (S). They are never exported."
               aria-label="Hide removed parts"
             >
               <Eraser className="h-3.5 w-3.5 text-zinc-300" />
             </button>
-          )}
           <button
             onClick={onUndo}
             disabled={!canUndo}
@@ -423,7 +425,10 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                   onMouseDown={(e) => {
                     e.stopPropagation();
                     onSelectSegment(i, isBlank);
-                    if (canSlide && !isBlank && e.button === 0) onStartSlide(e);
+                    if (e.button !== 0) return;
+                    // A click always jumps to that moment; dragging moves the kept piece
+                    if (canSlide && !isBlank) onStartSlide(e);
+                    else onStartScrub(e);
                   }}
                   title={canSlide && !isBlank ? "Drag to move this piece along the clip" : undefined}
                   onDoubleClick={(e) => {
@@ -450,8 +455,18 @@ export const EditorTimelineDock: React.FC<EditorTimelineDockProps> = ({
                           : "border border-zinc-700/80 bg-zinc-900 hover:border-zinc-500"
                     }`}
                   >
+                    {isBlank && waveformPath && (
+                      <div className="absolute inset-0 opacity-35">
+                        <Waveform
+                          path={waveformPath}
+                          start={seg.range.start}
+                          duration={segDur}
+                          totalDuration={totalDur}
+                        />
+                      </div>
+                    )}
                     {isBlank ? (
-                      <div className="flex h-full w-full items-center justify-center bg-[repeating-linear-gradient(-45deg,rgba(63,63,70,0.22),rgba(63,63,70,0.22)_6px,transparent_6px,transparent_12px)]">
+                      <div className="relative flex h-full w-full items-center justify-center bg-[repeating-linear-gradient(-45deg,rgba(63,63,70,0.22),rgba(63,63,70,0.22)_6px,transparent_6px,transparent_12px)]">
                         {widthPct > 8 && !isSelected && (
                           <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">
                             Removed

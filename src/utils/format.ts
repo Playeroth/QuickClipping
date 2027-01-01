@@ -154,3 +154,7 @@ export function evaluateMathExpression(raw: string): number | null {
   if (pos !== expr.length || !Number.isFinite(result)) return null;
   return result;
 }
+
+/** Windows paths can differ in case and slash direction and still be the same file. */
+export const isSamePath = (a: string, b: string): boolean =>
+  a.replace(/\//g, "\\").toLowerCase() === b.replace(/\//g, "\\").toLowerCase();

@@ -13,7 +13,9 @@ import { ClipLibrary, type PendingClip } from "./components/ClipLibrary";
 import { QuickEditor } from "./components/QuickEditor";
 import { SettingsModal, type HotkeyField } from "./components/SettingsModal";
 import { NoticeBanner } from "./components/ui/primitives";
-import { isSameVisibleStatus } from "./utils/format";
+import { COPY_SIZE_KEY, DEFAULT_COPY_MB, MAX_COPY_SECS } from "./utils/copyLimits";
+import { formatDecimalMb, isSamePath, isSameVisibleStatus } from "./utils/format";
+import { readStoredNumber } from "./utils/storage";
 import { evictAudioBlob, prefetchClipAudioPreviews } from "./utils/audioPreviewCache";
 
 export const App: React.FC = () => {
@@ -51,6 +53,8 @@ export const App: React.FC = () => {
     initialExportResult?: ExportResult | null;
     /** Opened right after saving: start near the end, where the moment usually is. */
     startNearEnd?: boolean;
+    /** Clip deleted from the editor right before this one opened. */
+    deletedName?: string | null;
   } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
   const [settingsField, setSettingsField] = useState<HotkeyField | null>(null);
@@ -339,37 +343,44 @@ export const App: React.FC = () => {
   }, [refreshClips, applyStatus]);
 
   // Ctrl+Z in main Clips library restores the most recently recycled clip
+  const restoreLastDeleted = useCallback(
+    (onRestored?: (clip: ClipInfo) => void): boolean => {
+      const entry = deletedStackRef.current.pop();
+      if (!entry) return false;
+      const { clip, index } = entry;
+      deletingPathsRef.current.delete(clip.path.toLowerCase());
+      setClips((prev) => {
+        if (prev.some((c) => c.path.toLowerCase() === clip.path.toLowerCase())) return prev;
+        const next = [...prev];
+        const insertAt = Math.max(0, Math.min(index, next.length));
+        next.splice(insertAt, 0, clip);
+        return next;
+      });
+      // Serialize behind any in-flight deleteClipFile so instant Ctrl+Z never overtakes the delete IPC
+      recycleQueueRef.current = recycleQueueRef.current
+        .then(() => api.restoreClipFile(clip.path))
+        .then(() => onRestored?.(clip))
+        .catch((e) => {
+          // If restore failed (e.g. Recycle Bin emptied externally), resync with disk
+          setNotice(`Could not restore clip: ${String(e)}`);
+          refreshClips().catch(() => {});
+        });
+      return true;
+    },
+    [refreshClips]
+  );
   useEffect(() => {
     if (editingContext || showSettings) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "z") {
-        const entry = deletedStackRef.current.pop();
-        if (!entry) return;
-        e.preventDefault();
-        const { clip, index } = entry;
-        deletingPathsRef.current.delete(clip.path.toLowerCase());
-        setClips((prev) => {
-          if (prev.some((c) => c.path.toLowerCase() === clip.path.toLowerCase())) return prev;
-          const next = [...prev];
-          const insertAt = Math.max(0, Math.min(index, next.length));
-          next.splice(insertAt, 0, clip);
-          return next;
-        });
-        // Serialize behind any in-flight deleteClipFile so instant Ctrl+Z never overtakes the delete IPC
-        recycleQueueRef.current = recycleQueueRef.current
-          .then(() => api.restoreClipFile(clip.path))
-          .catch((e) => {
-            // If restore failed (e.g. Recycle Bin emptied externally), resync with disk
-            setNotice(`Could not restore clip: ${String(e)}`);
-            refreshClips().catch(() => {});
-          });
+        if (restoreLastDeleted()) e.preventDefault();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [editingContext, showSettings, refreshClips]);
+  }, [editingContext, showSettings, restoreLastDeleted]);
 
   const hasCaptureBind = Boolean(
     settings?.clipHotkey?.trim() || settings?.manualRecordHotkey?.trim()
@@ -450,8 +461,7 @@ export const App: React.FC = () => {
   if (editingContext) {
     const editingPath = editingContext.clip.path.toLowerCase();
     const position = clips.findIndex((c) => c.path.toLowerCase() === editingPath);
-    const openClipAt = (index: number) => {
-      const clip = clips[index];
+    const openClip = (clip: ClipInfo | undefined, deletedName: string | null = null) => {
       if (clip) {
         setEditingContext({
           editorKey: clip.id,
@@ -459,6 +469,7 @@ export const App: React.FC = () => {
           isPending: false,
           pendingId: null,
           pendingError: null,
+          deletedName,
         });
       }
     };
@@ -475,22 +486,25 @@ export const App: React.FC = () => {
         startNearEnd={editingContext.startNearEnd ?? false}
         position={position}
         clipCount={clips.length}
-        onGoToClip={openClipAt}
+        onGoToClip={(index) => openClip(clips[index])}
+        deletedName={editingContext.deletedName ?? null}
+        onRestoreDeleted={() => restoreLastDeleted((clip) => openClip(clip))}
         onDeleteClip={() => {
           if (position < 0) return;
-          deleteClip(clips[position]);
+          const gone = clips[position];
+          deleteClip(gone);
           // Keep going through the list: the next older clip, or the previous one at the end
-          if (clips.length > 1) openClipAt(position + 1 < clips.length ? position + 1 : position - 1);
-          else setEditingContext(null);
+          if (clips.length > 1) {
+            openClip(clips[position + 1] ?? clips[position - 1], gone.fileName);
+          } else setEditingContext(null);
         }}
         onBack={() => setEditingContext(null)}
         onExportComplete={async (res) => {
           const list = await refreshClips().catch(() => [] as ClipInfo[]);
-          const normOut = res.outputPath.toLowerCase();
-          const updated = list.find((c) => c.path.toLowerCase() === normOut);
+          const updated = list.find((c) => isSamePath(c.path, res.outputPath));
           if (updated) {
             setEditingContext((prev) =>
-              prev && prev.clip.path.toLowerCase() === updated.path.toLowerCase()
+              prev && isSamePath(prev.clip.path, updated.path)
                 ? {
                     editorKey: prev.editorKey,
                     clip: updated,
@@ -523,7 +537,9 @@ export const App: React.FC = () => {
             setNotice(`Could not read the clips folder: ${String(e)}`)
           )
         }
-        onEditClip={(clip, preview) =>
+        onEditClip={(clip, preview) => {
+          // A notice about the list would cover the editor's own messages
+          setNotice(null);
           setEditingContext({
             editorKey: clip.id,
             clip,
@@ -532,17 +548,31 @@ export const App: React.FC = () => {
             pendingError: null,
             poster: preview?.frameDataUrl ?? null,
             initialTime: preview?.timeSecs ?? 0,
-          })
-        }
-        onCopyClip={(c) =>
-          api.copyClipToClipboard(c.path).then(
-            () => true,
+          });
+        }}
+        onCopyClip={(c) => {
+          if (c.durationSecs > MAX_COPY_SECS) {
+            setNotice(
+              `${c.fileName} is over 2 minutes, too long to paste. Open Quick Edit to cut it or save it elsewhere.`
+            );
+            return Promise.resolve(false);
+          }
+          return api.copyClipToClipboard(c.path).then(
+            () => {
+              const limit = readStoredNumber(COPY_SIZE_KEY, DEFAULT_COPY_MB, 0, 500);
+              if (limit > 0 && c.sizeBytes > limit * 1_000_000) {
+                setNotice(
+                  `Copied the whole file (${formatDecimalMb(c.sizeBytes)}), over the ${limit} MB limit. For a copy that fits, open Quick Edit and press Enter.`
+                );
+              }
+              return true;
+            },
             (e) => {
               setNotice(`Could not copy clip: ${String(e)}`);
               return false;
             }
-          )
-        }
+          );
+        }}
         onDeleteClip={deleteClip}
         onDeletePendingClip={(pending) => {
           pendingDeletedIdsRef.current.add(pending.id);
