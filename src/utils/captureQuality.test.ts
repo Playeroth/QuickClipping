@@ -34,8 +34,8 @@ describe("capture quality", () => {
   });
 
   it("estimates buffer memory", () => {
-    expect(estimateBufferMb(base)).toBe(245);
-    expect(estimateBufferMb({ ...base, bitrateKbps: 32_000, replayBufferSecs: 900 })).toBe(3946);
+    expect(estimateBufferMb(base)).toBe(303);
+    expect(estimateBufferMb({ ...base, bitrateKbps: 32_000, replayBufferSecs: 900 })).toBe(4291);
     expect([245, 3946].map(formatRam)).toEqual(["245 MB", "3.9 GB"]);
   });
 

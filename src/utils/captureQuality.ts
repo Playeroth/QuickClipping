@@ -7,8 +7,8 @@ export const VIDEO_QUALITIES: { value: VideoQuality; label: string; bitrateFacto
   { value: "veryHigh", label: "Very high (largest files)", bitrateFactor: 3.5 },
 ];
 
-/** Audio is kept uncompressed: 48 kHz stereo for the game and the microphone. */
-const AUDIO_KBPS = 2 * 1536;
+/** Audio is kept uncompressed, 1536 kbps per track: game, microphone, voice chat and music. */
+const AUDIO_KBPS = 4 * 1536;
 
 type CaptureFormat = Pick<
   AppSettings,

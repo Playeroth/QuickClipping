@@ -265,6 +265,8 @@ pub fn friendly_app_name(exe_name: &str) -> String {
         .strip_suffix(".exe")
         .or_else(|| trimmed.strip_suffix(".EXE"))
         .unwrap_or(trimmed);
+    // WhatsApp for Windows runs as "WhatsApp.Root.exe"
+    let stem = stem.strip_suffix(".Root").unwrap_or(stem);
     if stem.is_empty() {
         return "App".to_string();
     }
@@ -298,6 +300,35 @@ pub fn resolve_ancestor_root_for_pid(entries: &[ProcessEntry], pid: u32) -> Opti
         break;
     }
     Some((cur.pid, cur.exe_name.clone()))
+}
+
+/// Whether `ancestor` started `pid`, directly or through other processes.
+pub fn is_ancestor_process(entries: &[ProcessEntry], ancestor: u32, pid: u32) -> bool {
+    let parent_of = |pid: u32| entries.iter().find(|e| e.pid == pid).map(|e| e.parent_pid);
+    let mut cur = pid;
+    for _ in 0..64 {
+        match parent_of(cur) {
+            Some(parent) if parent != cur && parent != 0 => {
+                if parent == ancestor {
+                    return true;
+                }
+                cur = parent;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Finds the app an audio session belongs to. Apps built on WebView2 (WhatsApp, Teams) play sound
+/// from a helper process, so the session is credited to the app that hosts it.
+fn resolve_audio_owner(entries: &[ProcessEntry], pid: u32) -> Option<(u32, String)> {
+    let (root_pid, exe_name) = resolve_ancestor_root_for_pid(entries, pid)?;
+    if !exe_name.eq_ignore_ascii_case("msedgewebview2.exe") {
+        return Some((root_pid, exe_name));
+    }
+    let host_pid = entries.iter().find(|e| e.pid == root_pid)?.parent_pid;
+    resolve_ancestor_root_for_pid(entries, host_pid)
 }
 
 fn slot_process_is_running(slot: &AudioSlotState, procs: &[ProcessEntry], exe_lower: &str) -> bool {
@@ -413,7 +444,9 @@ pub fn assign_audio_slots(
                         .and_then(|e| discovered_by_exe.get(e))
                         .map(|d| d.is_active)
                         .unwrap_or(false);
-                    last_ms == 0 && !cur_is_active
+                    let outside_window =
+                        last_ms == 0 || now_ms.saturating_sub(last_ms) > evict_silence_ms;
+                    outside_window && !cur_is_active
                 })
             })
             // For priority apps (foreground audio game + Discord), reclaim the stalest non-priority slot
@@ -492,7 +525,7 @@ pub fn enumerate_active_audio_apps(running_procs: &[ProcessEntry]) -> Vec<Discov
                                 continue;
                             }
                             let Some((root_pid, exe_name)) =
-                                resolve_ancestor_root_for_pid(running_procs, pid)
+                                resolve_audio_owner(running_procs, pid)
                             else {
                                 continue;
                             };
@@ -1630,6 +1663,47 @@ mod tests {
         // After replay window passes, closed Browser slot is recycled
         assign_audio_slots(&slots, &discovered[1..], &procs_after, 200_000, 150_000, false);
         assert!(slots[0].app.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_webview_sound_belongs_to_its_host_app() {
+        let procs = vec![
+            ProcessEntry { pid: 10, parent_pid: 1, exe_name: "WhatsApp.Root.exe".into() },
+            ProcessEntry { pid: 11, parent_pid: 10, exe_name: "msedgewebview2.exe".into() },
+            ProcessEntry { pid: 12, parent_pid: 11, exe_name: "msedgewebview2.exe".into() },
+            ProcessEntry { pid: 20, parent_pid: 1, exe_name: "QuickClipping.exe".into() },
+            ProcessEntry { pid: 21, parent_pid: 20, exe_name: "msedgewebview2.exe".into() },
+            ProcessEntry { pid: 30, parent_pid: 999, exe_name: "msedgewebview2.exe".into() },
+        ];
+        assert_eq!(resolve_audio_owner(&procs, 12), Some((10, "WhatsApp.Root.exe".into())));
+        assert_eq!(friendly_app_name("WhatsApp.Root.exe"), "WhatsApp");
+        // The editor's own preview resolves to QuickClipping, which is never recorded
+        assert_eq!(resolve_audio_owner(&procs, 21), Some((20, "QuickClipping.exe".into())));
+        assert_eq!(resolve_audio_owner(&procs, 30), None);
+    }
+
+    #[test]
+    fn test_app_silent_for_longer_than_the_clip_gives_its_slot_to_a_playing_one() {
+        let slots = vec![Arc::new(AudioSlotState::new())];
+        let procs = vec![
+            ProcessEntry { pid: 10, parent_pid: 1, exe_name: "old.exe".into() },
+            ProcessEntry { pid: 20, parent_pid: 1, exe_name: "spotify.exe".into() },
+        ];
+        let app = |exe: &str, root_pid, is_active| DiscoveredAudioApp {
+            exe_lower: exe.into(),
+            display_name: exe.into(),
+            root_pid,
+            is_active,
+            priority: false,
+        };
+        let apps = [app("old.exe", 10, false), app("spotify.exe", 20, true)];
+        assign_audio_slots(&slots, &apps[..1], &procs, 1_000, 15_000, false);
+        slots[0].last_active_ms.store(1_000, Ordering::Relaxed);
+        let current = || slots[0].app.lock().unwrap().as_ref().unwrap().exe_lower.clone();
+        assign_audio_slots(&slots, &apps, &procs, 10_000, 15_000, false);
+        assert_eq!(current(), "old.exe");
+        assign_audio_slots(&slots, &apps, &procs, 20_000, 15_000, false);
+        assert_eq!(current(), "spotify.exe");
     }
 
     #[test]

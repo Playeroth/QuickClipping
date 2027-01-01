@@ -10,7 +10,7 @@ use audio::{
     assign_audio_slots, enumerate_active_audio_apps, enumerate_processes_toolhelp32,
     foreground_window_pid, friendly_app_name, resolve_ancestor_root_for_pid,
     resolve_root_ancestor_pid, AudioSlotState, DiscoveredAudioApp, ProcessEntry, WasapiMode,
-    MAX_APP_AUDIO_SLOTS,
+    is_ancestor_process, MAX_APP_AUDIO_SLOTS,
 };
 use pcm_ring::{frame_index_to_chunk_index, framed_pcm_log_to_wav, PcmRingBuffer, PcmSnapshot};
 use ring_buffer::{
@@ -120,17 +120,25 @@ impl PreparedInstantClip {
 }
 
 const DISCORD_EXES: &[&str] = &["discord.exe", "discordptb.exe", "discordcanary.exe"];
-const BROWSER_EXES: &[&str] = &[
-    "chrome.exe",
-    "firefox.exe",
-    "msedge.exe",
-    "brave.exe",
-    "opera.exe",
-    "vivaldi.exe",
-    "waterfox.exe",
-    "zen.exe",
-];
-const IGNORED_FOREGROUND_EXES: &[&str] = &[
+/// Apps that never get their own audio track: Windows shell parts, launchers (capturing one also
+/// captures the game it started, doubling the sound), and tools that replay other apps' audio.
+const IGNORED_AUDIO_EXES: &[&str] = &[
+    "epicgameslauncher.exe",
+    "riotclientservices.exe",
+    "riotclientux.exe",
+    "battle.net.exe",
+    "eadesktop.exe",
+    "ubisoftconnect.exe",
+    "upc.exe",
+    "galaxyclient.exe",
+    "voicemeeter.exe",
+    "voicemeeterpro.exe",
+    "voicemeeter8.exe",
+    "voicemeeter8x64.exe",
+    "obs64.exe",
+    "medal.exe",
+    "nvcontainer.exe",
+    "nvidia overlay.exe",
     "quickclipping.exe",
     "msedgewebview2.exe",
     "steam.exe",
@@ -168,11 +176,28 @@ fn upsert_priority_app(
     }
 }
 
-/// Discovers audio-producing apps strictly limited to:
-/// 1. Current foreground game/app (when not a system shell/WebView2/launcher helper),
-/// 2. Discord (always prioritized even before voice starts),
-/// 3. Web browsers (Chrome, Firefox, Edge, Brave, Opera, etc.) when they have an audio session.
-/// Excludes noisy background apps like `steam.exe` and `msedgewebview2.exe`.
+/// Keeps the apps that deserve a track of their own. An app that started another audible app is
+/// dropped, because capturing its process tree would record the other app twice.
+fn select_recordable_apps(
+    sessions: Vec<DiscoveredAudioApp>,
+    procs: &[ProcessEntry],
+) -> Vec<DiscoveredAudioApp> {
+    let is_allowed = |d: &DiscoveredAudioApp| !IGNORED_AUDIO_EXES.contains(&d.exe_lower.as_str());
+    let allowed: Vec<DiscoveredAudioApp> = sessions.into_iter().filter(is_allowed).collect();
+    allowed
+        .iter()
+        .filter(|d| {
+            DISCORD_EXES.contains(&d.exe_lower.as_str())
+                || !allowed
+                    .iter()
+                    .any(|other| is_ancestor_process(procs, d.root_pid, other.root_pid))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Discovers every app with an audio session (music players, browsers, calls...), always
+/// prioritizing the current foreground game/app and Discord (even before voice starts).
 fn discover_audio_apps() -> (Vec<ProcessEntry>, Vec<DiscoveredAudioApp>) {
     let procs = enumerate_processes_toolhelp32();
     let all_sessions = enumerate_active_audio_apps(&procs);
@@ -181,27 +206,11 @@ fn discover_audio_apps() -> (Vec<ProcessEntry>, Vec<DiscoveredAudioApp>) {
         .and_then(|fg_pid| resolve_ancestor_root_for_pid(&procs, fg_pid))
         .and_then(|(root_pid, exe_name)| {
             let exe_lower = exe_name.to_ascii_lowercase();
-            (!IGNORED_FOREGROUND_EXES.contains(&exe_lower.as_str()))
+            (!IGNORED_AUDIO_EXES.contains(&exe_lower.as_str()))
                 .then_some((root_pid, exe_name, exe_lower))
         });
 
-    // Keep only Discord, known browsers, or the current foreground game/app from WASAPI sessions
-    let mut discovered: Vec<DiscoveredAudioApp> = all_sessions
-        .into_iter()
-        .filter(|d| {
-            let exe = d.exe_lower.as_str();
-            if IGNORED_FOREGROUND_EXES.contains(&exe) {
-                return false;
-            }
-            let is_discord = DISCORD_EXES.contains(&exe);
-            let is_browser = BROWSER_EXES.contains(&exe);
-            let is_fg = fg_exe_opt
-                .as_ref()
-                .map(|(_, _, fg_lower)| fg_lower == exe)
-                .unwrap_or(false);
-            is_discord || is_browser || is_fg
-        })
-        .collect();
+    let mut discovered = select_recordable_apps(all_sessions, &procs);
 
     // 1. Prioritize the current foreground game/app
     if let Some((root_pid, exe_name, exe_lower)) = fg_exe_opt {
@@ -1781,6 +1790,42 @@ pub(crate) fn create_and_connect_named_pipe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_background_apps_get_tracks_but_launchers_do_not() {
+        let proc_entry = |pid, parent_pid, exe: &str| ProcessEntry {
+            pid,
+            parent_pid,
+            exe_name: exe.into(),
+        };
+        let procs = vec![
+            proc_entry(10, 1, "Spotify.exe"),
+            proc_entry(20, 1, "EpicGamesLauncher.exe"),
+            proc_entry(30, 1, "SomeLauncher.exe"),
+            proc_entry(31, 30, "helper.exe"),
+            proc_entry(32, 31, "Game.exe"),
+        ];
+        let session = |exe: &str, root_pid| DiscoveredAudioApp {
+            exe_lower: exe.into(),
+            display_name: exe.into(),
+            root_pid,
+            is_active: true,
+            priority: false,
+        };
+        let kept: Vec<String> = select_recordable_apps(
+            vec![
+                session("spotify.exe", 10),
+                session("epicgameslauncher.exe", 20),
+                session("somelauncher.exe", 30),
+                session("game.exe", 32),
+            ],
+            &procs,
+        )
+        .into_iter()
+        .map(|d| d.exe_lower)
+        .collect();
+        assert_eq!(kept, ["spotify.exe", "game.exe"]);
+    }
 
     #[test]
     fn test_video_buffer_budget_never_shortens_the_clip() {
