@@ -7,6 +7,8 @@ import {
   changeCaptureFormat,
   estimateBuffer,
   formatClipLength,
+  formatRam,
+  MIN_VIDEO_BUFFER_CAP_MB,
   VIDEO_QUALITIES,
 } from "../utils/captureQuality";
 import { useBackHotkey } from "../hooks/useBackHotkey";
@@ -110,7 +112,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     allowEscape: true,
   });
 
-  const buffer = estimateBuffer(draft);
+  const [videoCapMb, setVideoCapMb] = useState(MIN_VIDEO_BUFFER_CAP_MB);
+  useEffect(() => {
+    api.getMaxVideoBufferMb().then(setVideoCapMb).catch(() => {});
+  }, []);
+  const buffer = estimateBuffer(draft, videoCapMb);
 
   const renderHotkeyRecorder = (field: HotkeyField, label: string) => {
     const val = draft[field];
@@ -242,7 +248,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 type="range"
                 aria-valuetext={formatClipLength(draft.replayBufferSecs)}
                 min={15}
-                max={300}
+                max={900}
                 step={15}
                 value={draft.replayBufferSecs}
                 onChange={(e) => setDraft({ ...draft, replayBufferSecs: Number(e.target.value) })}
@@ -250,7 +256,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <p className="text-[11px] leading-snug text-zinc-400">
                 Save Clip keeps the last {formatClipLength(draft.replayBufferSecs)}. Uses up to{" "}
-                {buffer.maxMb} MB of RAM.
+                {formatRam(buffer.maxMb)} of RAM.
                 {buffer.mayShorten &&
                   " At this quality, clips of intense scenes can be shorter than chosen."}
               </p>

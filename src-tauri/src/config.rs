@@ -136,7 +136,7 @@ pub fn sync_windows_startup_entry(enabled: bool) {
 
 impl AppSettings {
     pub fn sanitized(mut self) -> Self {
-        self.replay_buffer_secs = self.replay_buffer_secs.clamp(15, 300);
+        self.replay_buffer_secs = self.replay_buffer_secs.clamp(15, 900);
         self.fps = self.fps.clamp(15, 120);
         self.bitrate_kbps = self.bitrate_kbps.clamp(1_000, 100_000);
         if self.width < 320 || self.height < 240 {
@@ -334,12 +334,12 @@ mod tests {
         let cfg_path = dir.path().join("settings.json");
 
         let mut s = AppSettings::default();
-        s.replay_buffer_secs = 999; // should clamp to 300
+        s.replay_buffer_secs = 9_999; // should clamp to 15 minutes
         s.width = 1921; // odd -> 1920
         s.save_to_path(&cfg_path).unwrap();
 
         let loaded = AppSettings::load_from_path(&cfg_path).unwrap();
-        assert_eq!(loaded.replay_buffer_secs, 300);
+        assert_eq!(loaded.replay_buffer_secs, 900);
         assert_eq!(loaded.width, 1920);
 
         // Files written before the quality setting existed keep the quality they had
@@ -349,7 +349,7 @@ mod tests {
         fs::write(&old_path, old_val.to_string()).unwrap();
         let loaded_old = AppSettings::load_from_path(&old_path).unwrap();
         assert_eq!(loaded_old.video_quality.cq(), 24);
-        assert_eq!(loaded_old.replay_buffer_secs, 300);
+        assert_eq!(loaded_old.replay_buffer_secs, 900);
 
         // Legacy settings.json containing removed "isolatedAppExe" must still load cleanly
         let legacy_path = dir.path().join("legacy_settings.json");

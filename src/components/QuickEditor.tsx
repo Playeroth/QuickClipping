@@ -472,7 +472,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   // Build crisp time ruler ticks based on visible timeline duration
   const rulerTicks = useMemo(() => {
     const majorStep =
-      totalVisualDur <= 15 ? 2 : totalVisualDur <= 45 ? 5 : totalVisualDur <= 120 ? 10 : 15;
+      totalVisualDur <= 15 ? 2 : totalVisualDur <= 45 ? 5 : totalVisualDur <= 120 ? 10 : totalVisualDur <= 240 ? 15 : totalVisualDur <= 480 ? 30 : 60;
     const minorStep = majorStep / 5;
     const ticks: { posPct: number; label?: string; major: boolean }[] = [];
     const count = Math.floor(totalVisualDur / minorStep);

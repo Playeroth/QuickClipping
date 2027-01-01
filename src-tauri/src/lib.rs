@@ -410,6 +410,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::get_app_notice,
+            commands::get_max_video_buffer_mb,
             commands::save_settings,
             commands::set_hotkeys_paused,
             commands::start_hotkey_capture,

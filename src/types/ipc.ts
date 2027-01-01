@@ -164,6 +164,7 @@ export function getClipPosterUrl(
 
 export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
+  getMaxVideoBufferMb: () => invoke<number>("get_max_video_buffer_mb"),
   getAppNotice: () => invoke<string | null>("get_app_notice"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
   startHotkeyCapture: (allowSoloModifier: boolean) =>

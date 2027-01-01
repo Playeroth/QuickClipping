@@ -3,6 +3,7 @@ import {
   changeCaptureFormat,
   estimateBuffer,
   formatClipLength,
+  formatRam,
   recommendedBitrateKbps,
 } from "./captureQuality";
 
@@ -33,11 +34,11 @@ describe("capture quality", () => {
   });
 
   it("estimates buffer memory and flags the limit", () => {
-    expect(estimateBuffer(base)).toEqual({ maxMb: 197, mayShorten: false });
-    expect(estimateBuffer({ ...base, bitrateKbps: 90_000, replayBufferSecs: 300 })).toEqual({
-      maxMb: 1536,
-      mayShorten: true,
-    });
+    expect(estimateBuffer(base, 1610)).toEqual({ maxMb: 245, mayShorten: false });
+    const long = { ...base, bitrateKbps: 32_000, replayBufferSecs: 900 };
+    expect(estimateBuffer(long, 1610)).toEqual({ maxMb: 1956, mayShorten: true });
+    expect(estimateBuffer(long, 8000)).toEqual({ maxMb: 3946, mayShorten: false });
+    expect([245, 3946].map(formatRam)).toEqual(["245 MB", "3.9 GB"]);
   });
 
   it("formats clip lengths", () => {

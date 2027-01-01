@@ -262,6 +262,34 @@ pub struct CaptureStatus {
     pub no_video_signal: bool,
 }
 
+const MIN_VIDEO_BUFFER_CAP: u64 = 1_536 * 1024 * 1024;
+const MAX_VIDEO_BUFFER_CAP: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Most RAM the video replay buffer may use: a quarter of the PC's memory, from 1.5 to 8 GB.
+pub fn max_video_buffer_bytes() -> usize {
+    video_buffer_cap(total_ram_bytes()) as usize
+}
+
+fn video_buffer_cap(total_ram: u64) -> u64 {
+    (total_ram / 4).clamp(MIN_VIDEO_BUFFER_CAP, MAX_VIDEO_BUFFER_CAP)
+}
+
+/// 0 when Windows does not answer, which selects the smallest cap.
+fn total_ram_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut info = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut info) }.is_ok() {
+            return info.ullTotalPhys;
+        }
+    }
+    0
+}
+
 fn unique_clip_path(clip_dir: &std::path::Path, prefix: &str) -> PathBuf {
     static LAST_STAMP: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (String, u32)>>> =
         std::sync::OnceLock::new();
@@ -686,10 +714,10 @@ impl CaptureEngine {
         Self::validate_transition(self.state, CaptureState::Buffering)?;
         *self.last_error.lock().unwrap() = None;
 
-        // Budget RAM cap generously for bitrate * buffer_secs * 1.35 (capped at 1.5 GB)
+        // Budget RAM generously for bitrate * buffer_secs * 1.35, within what this PC can spare
         let est_bytes = ((settings.bitrate_kbps as u64 + 512) * 1000 / 8)
             * (settings.replay_buffer_secs as u64);
-        let max_bytes = ((est_bytes as f64 * 1.35) as usize).clamp(32 * 1024 * 1024, 1_536 * 1024 * 1024);
+        let max_bytes = ((est_bytes as f64 * 1.35) as usize).clamp(32 * 1024 * 1024, max_video_buffer_bytes());
 
         {
             let mut rb = self.ring_buffer.lock().unwrap();
@@ -1761,6 +1789,15 @@ pub(crate) fn create_and_connect_named_pipe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_video_buffer_cap_follows_installed_ram() {
+        const GB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(video_buffer_cap(0), MIN_VIDEO_BUFFER_CAP);
+        assert_eq!(video_buffer_cap(16 * GB), 4 * GB);
+        assert_eq!(video_buffer_cap(128 * GB), MAX_VIDEO_BUFFER_CAP);
+        assert!(total_ram_bytes() > GB);
+    }
 
     #[test]
     fn test_capture_state_machine_transitions() {

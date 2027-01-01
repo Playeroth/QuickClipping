@@ -661,7 +661,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                     warning: status?.noVideoSignal
                       ? "Buffering, no image"
                       : "Buffering with a problem",
-                    on: `Buffering last ${Math.round(status?.bufferedSecs ?? 0)}s (${(
+                    on: `Buffering last ${formatClipLength(Math.round(status?.bufferedSecs ?? 0))} (${(
                       status?.bufferedMb ?? 0
                     ).toFixed(0)} MB)`,
                   }[captureState]
