@@ -1,7 +1,7 @@
 $ErrorActionPreference = "Stop"
 
-$Url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-17-12-44/ffmpeg-N-130109-g56e11dfd4e-win64-gpl.zip"
-$ExpectedSha256 = "d2dc94a644b9f9fbaa443c6eae7672af47ed34c7dfd4d2ec5f1889d83c7a614b"
+$Url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-31-12-43/ffmpeg-N-131233-gbb18a56c46-win64-gpl.zip"
+$ExpectedSha256 = "22992c7e8dc7562ca1e8997ec17be73a4b912dac186246b7f0879ec8d397cf8e"
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $BinDir = Join-Path $RepoRoot "src-tauri\binaries"
