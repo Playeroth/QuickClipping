@@ -10,15 +10,17 @@ interface EditorHeaderProps {
   fps: number;
   backHotkey: string;
   onBack: () => void;
+  backDisabled: boolean;
 }
 
 export const EditorHeader: React.FC<EditorHeaderProps> = React.memo(
-  ({ fileName, width, height, fps, backHotkey, onBack }) => {
+  ({ fileName, width, height, fps, backHotkey, onBack, backDisabled }) => {
     return (
       <header className="flex shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-900/90 px-4 py-2">
         <div className="flex min-w-0 items-center gap-3">
           <button
             onClick={onBack}
+            disabled={backDisabled}
             className={cx(
               ui.button.secondary,
               "flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium"
@@ -41,13 +43,16 @@ export const EditorHeader: React.FC<EditorHeaderProps> = React.memo(
             <Kbd>Space</Kbd> Play
           </span>
           <span>
+            <Kbd>←</Kbd>/<Kbd>→</Kbd> Seek
+          </span>
+          <span>
             <Kbd>W</Kbd> Split
           </span>
           <span>
             <Kbd>D</Kbd> Delete
           </span>
           <span>
-            <Kbd>S</Kbd> Blanks
+            <Kbd>S</Kbd> Close gaps
           </span>
           <span>
             <Kbd>Q</Kbd>/<Kbd>E</Kbd> Trim

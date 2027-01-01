@@ -69,7 +69,7 @@ pub fn run_video_nvenc_loop(
     target_width: u32,
     target_height: u32,
     target_fps: u32,
-    bitrate_kbps: u32,
+    quality: super::nvenc::EncodeQuality,
     capture_cursor: bool,
     h264_ring: Arc<Mutex<super::ring_buffer::H264GopRingBuffer>>,
     manual_sink: Arc<Mutex<Option<ManualVideoSink>>>,
@@ -81,16 +81,21 @@ pub fn run_video_nvenc_loop(
     start_instant: Instant,
 ) {
     use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
     };
-
-    unsafe {
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
 
     let _alive_guard = AliveGuard(Arc::clone(&video_alive));
 
     let fps = target_fps.max(15);
+    // Above 60 fps a tick lasts about 8 ms: waiting behind a busy game would repeat frames
+    let priority = if fps > 60 {
+        THREAD_PRIORITY_NORMAL
+    } else {
+        THREAD_PRIORITY_BELOW_NORMAL
+    };
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), priority);
+    }
     let gop_frames = (fps / 2).max(1) as u64;
     let frame_period_ns = 1_000_000_000u64 / (fps as u64);
 
@@ -101,6 +106,10 @@ pub fn run_video_nvenc_loop(
     let mut dirty_render = true;
     let mut consecutive_init_failures: u32 = 0;
     let mut consecutive_dxgi_failures: u32 = 0;
+    // Once NVENC has worked, later failures are transient (driver reset, session limit): keep
+    // retrying instead of ending the session and losing the whole replay buffer.
+    let mut ever_ready = false;
+    let mut capturer_ready_at = Instant::now();
     let timer = super::HighResTimer::new();
 
     let mut signal = SignalMonitor::default();
@@ -121,7 +130,7 @@ pub fn run_video_nvenc_loop(
                         target_width,
                         target_height,
                         fps,
-                        bitrate_kbps,
+                        quality,
                         gop_frames as u32,
                     ) {
                         Ok(enc) => {
@@ -131,15 +140,21 @@ pub fn run_video_nvenc_loop(
                             dirty_render = true;
                             consecutive_init_failures = 0;
                             consecutive_dxgi_failures = 0;
+                            ever_ready = true;
+                            capturer_ready_at = Instant::now();
+                            *last_error.lock().unwrap() = None;
                             video_alive.store(true, Ordering::Release);
                         }
                         Err(e) => {
                             consecutive_init_failures += 1;
                             *last_error.lock().unwrap() = Some(format!("NVENC init failed: {e}"));
-                            if consecutive_init_failures >= 5 {
+                            if !ever_ready && consecutive_init_failures >= 5 {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(100));
+                            sleep_unless_stopped(
+                                dxgi_retry_backoff_ms(consecutive_init_failures).max(100),
+                                &stop_flag,
+                            );
                             continue;
                         }
                     }
@@ -147,12 +162,10 @@ pub fn run_video_nvenc_loop(
                 Err(_) => {
                     // Transient DXGI desktop duplication unavailability (e.g. UAC / lock screen / RDP)
                     consecutive_dxgi_failures = consecutive_dxgi_failures.saturating_add(1);
-                    let mut remaining_ms = dxgi_retry_backoff_ms(consecutive_dxgi_failures);
-                    while remaining_ms > 0 && !stop_flag.load(Ordering::Relaxed) {
-                        let step = remaining_ms.min(50);
-                        std::thread::sleep(Duration::from_millis(step));
-                        remaining_ms -= step;
-                    }
+                    sleep_unless_stopped(
+                        dxgi_retry_backoff_ms(consecutive_dxgi_failures),
+                        &stop_flag,
+                    );
                     continue;
                 }
             }
@@ -173,6 +186,15 @@ pub fn run_video_nvenc_loop(
                     dirty_render = true;
                 }
                 Err(DuplicationError::Timeout) => {}
+            }
+
+            // A new capturer starts with a blank texture. Wait for the first real image so start-up
+            // and alt-tab gaps are bridged with that image instead of black frames.
+            if capturer.as_ref().is_some_and(|c| !c.has_desktop_frame)
+                && capturer_ready_at.elapsed() < FIRST_IMAGE_WAIT
+            {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
             }
 
             if dirty_render {
@@ -197,9 +219,10 @@ pub fn run_video_nvenc_loop(
 
         if let Some(ref mut enc) = encoder {
             let behind = expected_index.saturating_sub(frame_index);
-            // After a very long stall (e.g. Windows lock screen >5s) when not manually recording,
-            // reset the replay ring instead of burst-encoding minutes of black frames.
-            if behind > (fps as u64) * 5 && manual_sink.lock().unwrap().is_none() {
+            // After a very long stall (e.g. Windows lock screen) when not manually recording,
+            // reset the replay ring instead of burst-encoding minutes of still frames. Shorter
+            // interruptions are bridged so the footage from before them survives.
+            if behind > (fps as u64) * MAX_BRIDGED_GAP_SECS && manual_sink.lock().unwrap().is_none() {
                 h264_ring.lock().unwrap().clear();
                 frame_index = expected_index;
                 force_idr_next = true;
@@ -260,6 +283,22 @@ pub fn run_video_nvenc_loop(
         }
         // When encoder is None (transient DXGI_ERROR_ACCESS_LOST recovery), do NOT advance
         // frame_index so recovery bridges the exact gap with duplicate CFR frames.
+    }
+}
+
+/// Longest capture interruption filled with still frames before the replay buffer is reset.
+#[cfg(windows)]
+const MAX_BRIDGED_GAP_SECS: u64 = 30;
+/// How long a new capturer may wait for its first desktop image before encoding black.
+#[cfg(windows)]
+const FIRST_IMAGE_WAIT: Duration = Duration::from_millis(500);
+
+#[cfg(windows)]
+fn sleep_unless_stopped(mut remaining_ms: u64, stop_flag: &AtomicBool) {
+    while remaining_ms > 0 && !stop_flag.load(Ordering::Relaxed) {
+        let step = remaining_ms.min(50);
+        std::thread::sleep(Duration::from_millis(step));
+        remaining_ms -= step;
     }
 }
 

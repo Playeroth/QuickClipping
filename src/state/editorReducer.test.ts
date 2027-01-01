@@ -4,6 +4,7 @@ import {
   createInitialEditorState,
   editorReducer,
   findPlayheadTargetIndex,
+  findTrimTargetIndex,
   getKeptDuration,
   getPlayableBounds,
   getTrimBounds,
@@ -12,6 +13,24 @@ import {
 } from "./editorReducer";
 
 describe("editorReducer", () => {
+  it("keeps undo steps inside the real duration once it is known", () => {
+    let state = createInitialEditorState(30.4);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    state = editorReducer(state, { type: "SYNC_DURATION", totalDuration: 30 });
+    state = editorReducer(state, { type: "UNDO" });
+    expect(state.clips).toEqual([{ kind: "clip", start: 0, end: 30 }]);
+    expect(state.timeline.trimEnd).toBe(30);
+  });
+
+  it("trims the segment on the right side of a split", () => {
+    let state = createInitialEditorState(20);
+    state = editorReducer(state, { type: "SPLIT_AT", time: 10 });
+    expect(findTrimTargetIndex(state.clips, 10, "start", false)).toBe(1);
+    expect(findTrimTargetIndex(state.clips, 10, "end", false)).toBe(0);
+    expect(findTrimTargetIndex(state.clips, 0, "end", false)).toBe(-1);
+    expect(findTrimTargetIndex(state.clips, 20, "end", false)).toBe(1);
+  });
+
   it("turns deleted clips into selectable blank spaces and removes blanks individually or via DELETE_ALL_BLANKS", () => {
     let state = createInitialEditorState(30);
     state = editorReducer(state, { type: "SPLIT_AT", time: 10 });

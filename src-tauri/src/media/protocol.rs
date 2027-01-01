@@ -260,8 +260,13 @@ pub fn serve_media_request_full(
         .unwrap();
     }
 
-    // Non-range request (e.g. JPEG thumbnails or small audio files)
-    let read_len = file_size.min(MAX_RANGE_CHUNK_BYTES * 8) as usize;
+    // Non-range request: thumbnails and audio previews need the whole file. Players always request
+    // video by range, so only video is capped.
+    let read_len = if content_type.starts_with("video/") {
+        file_size.min(MAX_RANGE_CHUNK_BYTES * 8)
+    } else {
+        file_size
+    } as usize;
     let mut buf = vec![0u8; read_len];
     if file.read_exact(&mut buf).is_err() {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, "read failed", allow_origin);
@@ -373,6 +378,27 @@ mod tests {
             &[base.path().to_path_buf()],
         );
         assert_eq!(bad_route.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn test_large_preview_audio_is_served_whole_without_range() {
+        let base = tempdir().unwrap();
+        let track = base.path().join("track.m4a");
+        let size = 16 * 1024 * 1024 + 1;
+        std::fs::write(&track, vec![7u8; size]).unwrap();
+        let enc = percent_encoding::utf8_percent_encode(
+            &track.to_string_lossy(),
+            percent_encoding::NON_ALPHANUMERIC,
+        )
+        .to_string();
+        let resp = serve_media_request_with_method(
+            false,
+            &format!("/file?path={enc}"),
+            None,
+            &[base.path().to_path_buf()],
+        );
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.body().len(), size);
     }
 
     #[test]

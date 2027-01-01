@@ -1,11 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export type VideoQuality = "compact" | "standard" | "high" | "veryHigh";
+
 export interface AppSettings {
   clipFolder: string;
   replayBufferSecs: number;
   width: number;
   height: number;
   fps: number;
+  videoQuality: VideoQuality;
   bitrateKbps: number;
   clipHotkey: string;
   quickEditHotkey: string;
@@ -81,6 +84,8 @@ export interface CompressionPlan {
   bpp: number | null;
   allAudioMuted: boolean;
   streamCopy: boolean;
+  /** Video stays untouched; only the audio mix is re-encoded. */
+  videoCopy: boolean;
 }
 
 export interface CutoutRect {
@@ -119,6 +124,8 @@ export interface ExportResult {
   keptDurationSecs: number;
   retriedForSize: boolean;
   plan: CompressionPlan;
+  /** Set when the export was saved but could not be copied to the clipboard. */
+  copyError?: string | null;
   /** Client-measured elapsed export time in seconds (for status display). */
   exportElapsedSecs?: number;
 }
@@ -157,6 +164,7 @@ export function getClipPosterUrl(
 
 export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
+  getAppNotice: () => invoke<string | null>("get_app_notice"),
   saveSettings: (settings: AppSettings) => invoke<AppSettings>("save_settings", { settings }),
   startHotkeyCapture: (allowSoloModifier: boolean) =>
     invoke<void>("start_hotkey_capture", { allowSoloModifier }),

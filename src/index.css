@@ -12,6 +12,8 @@
   --color-accent-bright: #734eaa;
   --color-accent-bright-hover: #5a3d84;
   --color-accent-selection: #4a3b5c;
+  /* Focus rings, sliders and checkboxes: light enough for 3:1 on every surface */
+  --color-accent-control: #a78bda;
 
   /* Scrollbars */
   --color-scrollbar: #3f3f46;
@@ -25,6 +27,26 @@
 
 * {
   box-sizing: border-box;
+}
+
+html {
+  color-scheme: dark;
+}
+
+/* Unlayered on purpose, so it wins over Tailwind's outline-none */
+:focus-visible {
+  outline: 2px solid var(--color-accent-control);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 html,

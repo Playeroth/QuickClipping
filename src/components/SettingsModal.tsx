@@ -2,25 +2,40 @@ import React, { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Save, X } from "lucide-react";
-import { api, type AppSettings, type AudioDeviceInfo } from "../types/ipc";
+import { api, type AppSettings, type AudioDeviceInfo, type VideoQuality } from "../types/ipc";
+import {
+  changeCaptureFormat,
+  estimateBuffer,
+  formatClipLength,
+  VIDEO_QUALITIES,
+} from "../utils/captureQuality";
 import { useBackHotkey } from "../hooks/useBackHotkey";
 import { cx, ui } from "../styles/ui";
 import { SectionCard } from "./ui/primitives";
 
+declare const __APP_VERSION__: string;
+
 interface SettingsModalProps {
   settings: AppSettings;
+  /** Hotkey that starts listening as soon as the dialog opens. */
+  initialField?: HotkeyField | null;
   onSave: (next: AppSettings) => Promise<void>;
   onClose: () => void;
 }
 
-type HotkeyField = "clipHotkey" | "quickEditHotkey" | "manualRecordHotkey" | "backHotkey";
+export type HotkeyField = "clipHotkey" | "quickEditHotkey" | "manualRecordHotkey" | "backHotkey";
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, onClose }) => {
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  settings,
+  initialField = null,
+  onSave,
+  onClose,
+}) => {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [recordingField, setRecordingField] = useState<HotkeyField | null>(null);
+  const [recordingField, setRecordingField] = useState<HotkeyField | null>(initialField);
   const [capturedPreview, setCapturedPreview] = useState<string>("");
 
   useEffect(() => {
@@ -95,7 +110,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
     allowEscape: true,
   });
 
-  const renderHotkeyRecorder = (field: HotkeyField, placeholder: string) => {
+  const buffer = estimateBuffer(draft);
+
+  const renderHotkeyRecorder = (field: HotkeyField, label: string) => {
     const val = draft[field];
     const isRecording = recordingField === field;
     const isEmpty = val.trim() === "";
@@ -106,17 +123,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
         <button
           type="button"
           onClick={() => setRecordingField(isRecording ? null : field)}
+          aria-label={`${label} hotkey: ${val || "not set"}`}
           title="Click and press your key combination (Backspace to clear, Esc to cancel)"
           className={cx(
-            "w-full cursor-pointer rounded-control border py-1.5 pl-2.5 pr-7 text-left font-mono text-xs outline-none transition",
+            "w-full cursor-pointer rounded-control border py-1.5 pl-2.5 pr-9 text-left font-mono text-xs outline-none transition",
             isRecording
               ? "border-zinc-200 bg-accent text-white"
               : isEmpty
-                ? "border-zinc-700 bg-zinc-900 text-red-400 hover:border-zinc-500"
+                ? cx(
+                    "border-zinc-700 bg-zinc-900 hover:border-zinc-500",
+                    field === "clipHotkey" ? "text-red-400" : "text-zinc-400"
+                  )
                 : "border-zinc-700 bg-zinc-900 text-zinc-100 hover:border-zinc-500"
           )}
         >
-          {displayValue || placeholder}
+          {displayValue || "Click to set"}
         </button>
         {!isEmpty && !isRecording && (
           <button
@@ -125,8 +146,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
               e.stopPropagation();
               setDraft((d) => ({ ...d, [field]: "" }));
             }}
-            title="Clear bind"
-            className="absolute right-1.5 rounded-chip p-0.5 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            title="Clear hotkey"
+            aria-label={`Clear ${label} hotkey`}
+            className="absolute right-1 flex h-6 w-6 items-center justify-center rounded-chip text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
           >
             <X className="h-3 w-3" />
           </button>
@@ -165,10 +187,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
 
   return (
     <div className={ui.modal.backdrop}>
-      <div className={ui.modal.shell}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+        className={ui.modal.shell}
+      >
         <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
-          <h2 className="text-sm font-semibold text-zinc-100">QuickClipping Settings</h2>
-          <button onClick={onClose} className={ui.button.iconGhost}>
+          <h2 id="settings-title" className="text-sm font-semibold text-zinc-100">QuickClipping Settings</h2>
+          <button onClick={onClose} className={ui.button.iconGhost} aria-label="Close settings">
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -179,12 +206,177 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
               {errorMsg}
             </div>
           )}
-          {/* 1. Storage */}
+          {/* Hotkeys come first: nothing records until one is set */}
+          <SectionCard title="Hotkeys" className="space-y-3">
+            <div className="flex items-center justify-between gap-4">
+              <span className="font-medium text-zinc-300">Save Clip</span>
+              {renderHotkeyRecorder("clipHotkey", "Save Clip")}
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="font-medium text-zinc-300">Open clip to Editor</span>
+              {renderHotkeyRecorder("quickEditHotkey", "Open clip to Editor")}
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="font-medium text-zinc-300">Manual Recording</span>
+              {renderHotkeyRecorder("manualRecordHotkey", "Manual Recording")}
+            </div>
+            <div className="flex items-center justify-between gap-4">
+              <span className="font-medium text-zinc-300">Back (Previous View)</span>
+              {renderHotkeyRecorder("backHotkey", "Back (Previous View)")}
+            </div>
+          </SectionCard>
+
+          {/* Capture & Quality */}
+          <SectionCard title="Capture & Quality" className="space-y-3">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label htmlFor="clip-length" className="font-medium text-zinc-300">
+                  Clip Length
+                </label>
+                <span className="font-mono font-semibold text-zinc-200">
+                  {formatClipLength(draft.replayBufferSecs)}
+                </span>
+              </div>
+              <input
+                id="clip-length"
+                type="range"
+                aria-valuetext={formatClipLength(draft.replayBufferSecs)}
+                min={15}
+                max={300}
+                step={15}
+                value={draft.replayBufferSecs}
+                onChange={(e) => setDraft({ ...draft, replayBufferSecs: Number(e.target.value) })}
+                className={cx("w-full", ui.input.range)}
+              />
+              <p className="text-[11px] leading-snug text-zinc-400">
+                Save Clip keeps the last {formatClipLength(draft.replayBufferSecs)}. Uses up to{" "}
+                {buffer.maxMb} MB of RAM.
+                {buffer.mayShorten &&
+                  " At this quality, clips of intense scenes can be shorter than chosen."}
+              </p>
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <label htmlFor="video-quality" className="font-medium text-zinc-300">
+                Quality
+              </label>
+              <select
+                id="video-quality"
+                value={draft.videoQuality}
+                onChange={(e) =>
+                  setDraft(
+                    changeCaptureFormat(draft, { videoQuality: e.target.value as VideoQuality })
+                  )
+                }
+                className={cx(ui.input.select, "w-52")}
+              >
+                {VIDEO_QUALITIES.map((q) => (
+                  <option key={q.value} value={q.value}>
+                    {q.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <label htmlFor="resolution" className="font-medium text-zinc-300">
+                Resolution
+              </label>
+              <select
+                id="resolution"
+                value={`${draft.width}x${draft.height}`}
+                onChange={(e) => {
+                  const [w, h] = e.target.value.split("x").map(Number);
+                  setDraft(changeCaptureFormat(draft, { width: w, height: h }));
+                }}
+                className={cx(ui.input.select, "w-52")}
+              >
+                <option value="1920x1080">1080p (1920×1080)</option>
+                <option value="2560x1440">1440p (2560×1440)</option>
+                <option value="1280x720">720p (1280×720)</option>
+              </select>
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <label htmlFor="frame-rate" className="font-medium text-zinc-300">
+                Frame Rate
+              </label>
+              <select
+                id="frame-rate"
+                value={draft.fps}
+                onChange={(e) =>
+                  setDraft(changeCaptureFormat(draft, { fps: Number(e.target.value) }))
+                }
+                className={cx(ui.input.select, "w-52")}
+              >
+                <option value={120}>120 FPS</option>
+                <option value={60}>60 FPS</option>
+                <option value={30}>30 FPS</option>
+              </select>
+            </div>
+            {draft.fps > 60 && (
+              <p className="text-[11px] leading-snug text-zinc-400">
+                Needs a display at 120 Hz or more and a game running at 120 FPS. Otherwise frames
+                repeat.
+              </p>
+            )}
+
+            <div className="flex items-center justify-between gap-4">
+              <label htmlFor="bitrate" className="font-medium text-zinc-300">
+                Max Bitrate (kbps)
+              </label>
+              <input
+                id="bitrate"
+                type="number"
+                min={2000}
+                max={100000}
+                step={1000}
+                value={draft.bitrateKbps}
+                onChange={(e) => setDraft({ ...draft, bitrateKbps: Number(e.target.value) })}
+                className={cx(ui.input.field, "w-52 px-3 py-1.5")}
+              />
+            </div>
+          </SectionCard>
+
+          {/* Audio */}
+          <SectionCard title="Audio" className="space-y-3">
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-zinc-300">Microphone</span>
+                <label className="flex cursor-pointer items-center gap-1.5 text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={draft.micEnabled}
+                    onChange={(e) => setDraft({ ...draft, micEnabled: e.target.checked })}
+                    className={ui.input.checkbox}
+                  />
+                  Record Mic
+                </label>
+              </div>
+              <select
+                aria-label="Microphone"
+                disabled={!draft.micEnabled}
+                value={draft.micDeviceId ?? ""}
+                onChange={(e) => setDraft({ ...draft, micDeviceId: e.target.value || null })}
+                className={cx(ui.input.select, "w-full")}
+              >
+                <option value="">System Default Microphone</option>
+                {mics.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </SectionCard>
+
+          {/* Storage */}
           <SectionCard title="Storage" className="space-y-2.5">
             <div className="space-y-1.5">
-              <label className="block font-medium text-zinc-300">Clips Folder</label>
+              <label htmlFor="clip-folder" className="block font-medium text-zinc-300">Clips Folder</label>
               <div className="flex gap-2">
                 <input
+                  id="clip-folder"
                   type="text"
                   value={draft.clipFolder}
                   onChange={(e) => setDraft({ ...draft, clipFolder: e.target.value })}
@@ -201,123 +393,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
             </div>
           </SectionCard>
 
-          {/* 2. Capture & Quality */}
-          <SectionCard title="Capture & Quality" className="space-y-3">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="font-medium text-zinc-300">RAM Replay Buffer</label>
-                <span className="font-mono font-semibold text-zinc-200">
-                  {draft.replayBufferSecs}s
-                </span>
-              </div>
-              <input
-                type="range"
-                min={30}
-                max={300}
-                step={15}
-                value={draft.replayBufferSecs}
-                onChange={(e) => setDraft({ ...draft, replayBufferSecs: Number(e.target.value) })}
-                className={cx("w-full", ui.input.range)}
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Resolution</label>
-              <select
-                value={`${draft.width}x${draft.height}`}
-                onChange={(e) => {
-                  const [w, h] = e.target.value.split("x").map(Number);
-                  setDraft({ ...draft, width: w, height: h });
-                }}
-                className={cx(ui.input.select, "w-52")}
-              >
-                <option value="1920x1080">1080p (1920×1080)</option>
-                <option value="2560x1440">1440p (2560×1440)</option>
-                <option value="1280x720">720p (1280×720)</option>
-              </select>
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Frame Rate</label>
-              <select
-                value={draft.fps}
-                onChange={(e) => setDraft({ ...draft, fps: Number(e.target.value) })}
-                className={cx(ui.input.select, "w-52")}
-              >
-                <option value={60}>60 FPS</option>
-                <option value={30}>30 FPS</option>
-              </select>
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Video Bitrate (kbps)</label>
-              <input
-                type="number"
-                min={2000}
-                max={50000}
-                step={1000}
-                value={draft.bitrateKbps}
-                onChange={(e) => setDraft({ ...draft, bitrateKbps: Number(e.target.value) })}
-                className={cx(ui.input.field, "w-52 px-3 py-1.5")}
-              />
-            </div>
-          </SectionCard>
-
-          {/* 3. Audio */}
-          <SectionCard title="Audio" className="space-y-3">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="font-medium text-zinc-300">Microphone</label>
-                <label className="flex cursor-pointer items-center gap-1.5 text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={draft.micEnabled}
-                    onChange={(e) => setDraft({ ...draft, micEnabled: e.target.checked })}
-                    className={ui.input.checkbox}
-                  />
-                  Record Mic
-                </label>
-              </div>
-              <select
-                disabled={!draft.micEnabled}
-                value={draft.micDeviceId ?? ""}
-                onChange={(e) => setDraft({ ...draft, micDeviceId: e.target.value || null })}
-                className={cx(ui.input.select, "w-full")}
-              >
-                <option value="">System Default Microphone</option>
-                {mics.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </SectionCard>
-
-          {/* 4. Hotkeys (None binds highlighted in red) */}
-          <SectionCard title="Hotkeys" className="space-y-3">
-            <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Save Clip</label>
-              {renderHotkeyRecorder("clipHotkey", "none")}
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Open clip to Editor</label>
-              {renderHotkeyRecorder("quickEditHotkey", "none")}
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Manual Recording</label>
-              {renderHotkeyRecorder("manualRecordHotkey", "none")}
-            </div>
-
-            <div className="flex items-center justify-between gap-4">
-              <label className="font-medium text-zinc-300">Backwards (Previous View)</label>
-              {renderHotkeyRecorder("backHotkey", "none")}
-            </div>
-          </SectionCard>
-
-          {/* 5. Startup & Behavior */}
+          {/* Startup & Behavior */}
           <SectionCard title="Startup & Behavior" className="space-y-2.5">
             <label className="flex cursor-pointer items-center gap-2.5 text-zinc-300">
               <input
@@ -326,7 +402,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
                 onChange={(e) => setDraft({ ...draft, autoOpenEditor: e.target.checked })}
                 className={ui.input.checkbox}
               />
-              Open editor on clipping
+              Open the editor after saving a clip
             </label>
             <label className="flex cursor-pointer items-center gap-2.5 text-zinc-300">
               <input
@@ -335,7 +411,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
                 onChange={(e) => setDraft({ ...draft, bufferOnStartup: e.target.checked })}
                 className={ui.input.checkbox}
               />
-              Auto start replay-buffer
+              Start the replay buffer automatically
             </label>
             <label className="flex cursor-pointer items-center gap-2.5 text-zinc-300">
               <input
@@ -350,6 +426,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ settings, onSave, 
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-5 py-3">
+          <span className="mr-auto font-mono text-[11px] text-zinc-400">
+            {typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "v0.1.0"}
+          </span>
           <button
             onClick={onClose}
             className={cx(ui.button.secondary, "px-3.5 py-1.5 text-xs font-medium")}

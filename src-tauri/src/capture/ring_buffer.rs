@@ -1300,7 +1300,7 @@ mod tests {
             (dev, t.unwrap())
         };
 
-        let mut enc = NvencSession::new(&device, &tex, 640, 360, 60, 4_000, 30).unwrap();
+        let mut enc = NvencSession::new(&device, &tex, 640, 360, 60, crate::capture::nvenc::EncodeQuality { cq: 24, max_kbps: 4_000 }, 30).unwrap();
         let mut h264_rb = H264GopRingBuffer::new(60, 10.0, 10 * 1024 * 1024);
         for f in 0..60u64 {
             let encoded = enc.encode_frame(f % 30 == 0, f as u32, f * 16_667).unwrap();

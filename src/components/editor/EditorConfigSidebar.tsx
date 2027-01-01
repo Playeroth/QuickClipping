@@ -98,16 +98,32 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
 
     if (configCollapsed) {
       return (
-        <div className="flex shrink-0 flex-col items-center border-l border-zinc-800 bg-zinc-900/90 px-1.5 py-2.5">
+        <div className="flex shrink-0 flex-col items-center justify-between border-l border-zinc-800 bg-zinc-900/90 px-1.5 py-2.5">
           <button
             onClick={onExpand}
             className="flex flex-col items-center gap-2 rounded-control p-1.5 text-zinc-300 hover:bg-zinc-800 hover:text-white"
             title="Expand Config panel"
           >
             <PanelRightOpen className="h-4 w-4" />
-            <span className="text-[10px] font-semibold uppercase tracking-wider [writing-mode:vertical-rl]">
+            <span className="text-[11px] font-semibold uppercase tracking-wider [writing-mode:vertical-rl]">
               Config
             </span>
+          </button>
+          {/* Expands too, so progress, errors and Cancel are visible */}
+          <button
+            onClick={() => {
+              onExpand();
+              if (!exporting) onPrimaryExportOrCopy();
+            }}
+            disabled={isPending}
+            title={exportIsUpToDate ? "Copy Export" : "Export & Copy (replaces the original)"}
+            aria-label={exportIsUpToDate ? "Copy Export" : "Export & Copy"}
+            className={cx(
+              exportIsUpToDate ? ui.button.success : ui.button.primary,
+              "flex h-8 w-8 items-center justify-center"
+            )}
+          >
+            <Copy className="h-4 w-4" />
           </button>
         </div>
       );
@@ -137,8 +153,9 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
             <div className="flex min-w-0 items-center gap-2">
               <button
                 onClick={onCollapse}
-                className="rounded-chip p-1 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                className="rounded-chip p-1.5 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
                 title="Collapse Config panel"
+                aria-label="Collapse Config panel"
               >
                 <PanelRightClose className="h-3.5 w-3.5" />
               </button>
@@ -150,14 +167,16 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
               <span className="truncate text-[11px] font-medium text-zinc-400">
                 {plan.streamCopy && cutoutCount === 0 && zoomOverlayCount === 0
                   ? "Lossless Copy"
-                  : `${plan.outputHeight}p${Math.round(plan.outputFps)}${
+                  : plan.videoCopy && cutoutCount === 0 && zoomOverlayCount === 0
+                    ? "Lossless Video"
+                    : `${plan.outputHeight}p${Math.round(plan.outputFps)}${
                       plan.videoKbps ? ` • ${(plan.videoKbps / 1000).toFixed(1)} Mbps` : ""
                     }`}
               </span>
             )}
           </div>
 
-          <div className="flex-1 space-y-3 overflow-y-auto p-3.5">
+          <div className="flex-1 space-y-3 overflow-y-auto p-3.5" inert={exporting}>
             {/* Audios */}
             <SectionCard variant="sidebar" className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
@@ -166,7 +185,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                   {(soloIndices.length > 0 || audioTracks.some((t) => t.muted)) && (
                     <button
                       onClick={onUnmuteAllAudio}
-                      className="rounded-chip bg-zinc-800 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300 hover:bg-zinc-700 hover:text-white"
+                      className="h-6 rounded-chip bg-zinc-800 px-2 text-[11px] font-medium text-zinc-300 hover:bg-zinc-700 hover:text-white"
                       title="Unmute All"
                     >
                       All On
@@ -176,7 +195,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
               </div>
               <div className="space-y-3">
                 {audioTracks.length === 0 ? (
-                  <p className="text-[11px] text-zinc-500">No audio captured in this clip.</p>
+                  <p className="text-[11px] text-zinc-400">No audio captured in this clip.</p>
                 ) : (
                   audioTracks.map((track, idx) => {
                     const isSoloed = soloIndices.includes(idx);
@@ -193,6 +212,8 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                                   : "bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
                               )}
                               title={track.muted ? "Unmute track" : "Mute track"}
+                              aria-label={`Mute ${track.label}`}
+                              aria-pressed={track.muted}
                             >
                               {track.muted ? (
                                 <VolumeX className="h-3.5 w-3.5" />
@@ -204,7 +225,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                               <button
                                 onClick={() => onToggleAudioOnly(idx)}
                                 className={cx(
-                                  "shrink-0 rounded-chip px-1.5 py-0.5 text-[10px] font-semibold transition",
+                                  "h-6 shrink-0 rounded-chip px-2 text-[11px] font-semibold transition",
                                   isSoloed
                                     ? "bg-zinc-200 text-zinc-950"
                                     : "bg-zinc-800/80 text-zinc-400 hover:bg-zinc-700 hover:text-zinc-200"
@@ -226,6 +247,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                         </div>
                         <input
                           type="range"
+                          aria-label={`${track.label} volume`}
                           min={0}
                           max={2}
                           step={0.05}
@@ -279,6 +301,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                 <input
                   type="text"
                   inputMode="decimal"
+                  aria-label="Target size in MB"
                   value={sizeMbInput}
                   onChange={(e) => onChangeSizeMbInput(e.target.value)}
                   onBlur={() => onCommitSizeMbExpression(sizeMbInput)}
@@ -294,7 +317,7 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
                   }}
                   placeholder="0"
                   title="Target MB (0 = Original, mousewheel or math)"
-                  className="w-full bg-transparent text-center font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none"
+                  className="w-full bg-transparent text-center font-mono text-xs text-zinc-100 placeholder-zinc-400 outline-none"
                 />
                 <span className="text-[11px] text-zinc-400">MB</span>
               </div>
@@ -306,18 +329,19 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
               <div className="flex flex-col gap-2 text-[11px] text-zinc-400">
                 <label
                   className={cx(
-                    "flex cursor-pointer items-center gap-2 transition",
-                    targetMb === null ? "opacity-50" : "opacity-100"
+                    "flex items-center gap-2",
+                    targetMb === null ? "text-zinc-500" : "cursor-pointer"
                   )}
                   title="Automatically lowers FPS or resolution when compressing long clips into small MB targets"
                 >
                   <input
                     type="checkbox"
                     checked={allowAutoDownscale}
+                    disabled={targetMb === null}
                     onChange={(e) => onChangeAllowAutoDownscale(e.target.checked)}
                     className={ui.input.checkbox}
                   />
-                  Auto-scale resolution for crisp quality
+                  Lower resolution if needed to fit size
                 </label>
                 <label
                   className="flex cursor-pointer items-center gap-2"
@@ -389,6 +413,13 @@ export const EditorConfigSidebar: React.FC<EditorConfigSidebarProps> = React.mem
               </div>
             ) : (
               <>
+                {!isPending && !exportIsUpToDate && (
+                  <p className="text-[11px] leading-snug text-zinc-400">
+                    {audioTracks.length > 1
+                      ? "Replaces the original and merges its audio tracks. Can't be undone."
+                      : "Replaces the original clip. Can't be undone."}
+                  </p>
+                )}
                 <button
                   onClick={onPrimaryExportOrCopy}
                   disabled={isPending}

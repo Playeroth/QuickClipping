@@ -44,9 +44,9 @@ export const ui = {
     select:
       "ui-select rounded-control border border-zinc-700 bg-zinc-900 py-1.5 pl-2.5 pr-9 text-zinc-100 outline-none focus:border-accent-border disabled:opacity-40",
     search:
-      "rounded-control border border-zinc-800 bg-zinc-900 text-zinc-100 placeholder-zinc-500 outline-none focus:border-accent-border",
-    range: "accent-accent-bright",
-    checkbox: "accent-accent-bright",
+      "rounded-control border border-zinc-800 bg-zinc-900 text-zinc-100 placeholder-zinc-400 outline-none focus:border-accent-border",
+    range: "accent-accent-control",
+    checkbox: "accent-accent-control",
   },
   heading: {
     section: "text-[11px] font-semibold uppercase tracking-wider text-zinc-400",

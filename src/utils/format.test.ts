@@ -22,6 +22,7 @@ describe("format utilities", () => {
     expect(matchesClipQuery(name, "18-12")).toBe(true);
     expect(matchesClipQuery(name, "clip 0139")).toBe(true);
     expect(matchesClipQuery(name, "99")).toBe(false);
+    expect(matchesClipQuery(name, "é")).toBe(false);
   });
 
   it("skips status updates that would render the same", () => {

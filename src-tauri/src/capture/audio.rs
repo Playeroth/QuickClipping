@@ -17,6 +17,9 @@ pub const CHUNK_BYTES: usize = CHUNK_SAMPLES * 2;
 const PRIME_SAMPLES: usize = CHUNK_SAMPLES * 2;
 /// Maximum queued samples (160 ms) before trimming excess latency.
 const MAX_QUEUED_SAMPLES: usize = CHUNK_SAMPLES * 8;
+/// Queue depth (80 ms) above which one stereo frame is dropped per chunk. This absorbs the drift
+/// between the audio device clock and the PC clock inaudibly, long before an overflow trim.
+const DRIFT_TRIM_SAMPLES: usize = CHUNK_SAMPLES * 4;
 /// Target queue depth (40 ms) after an overflow trim.
 const TRIM_TARGET_SAMPLES: usize = CHUNK_SAMPLES * 2;
 /// Audio named pipe outbound buffer size (256 KB = ~1.3s of 48 kHz stereo s16 PCM).
@@ -90,6 +93,8 @@ impl PcmChunkBuffer {
             if self.queue.len() > MAX_QUEUED_SAMPLES {
                 let drop_n = (self.queue.len() - TRIM_TARGET_SAMPLES) & !1;
                 self.queue.drain(..drop_n);
+            } else if self.queue.len() > DRIFT_TRIM_SAMPLES {
+                self.queue.drain(..AUDIO_CHANNELS as usize);
             }
             Some(peak)
         } else if !self.queue.is_empty() {
@@ -295,6 +300,14 @@ pub fn resolve_ancestor_root_for_pid(entries: &[ProcessEntry], pid: u32) -> Opti
     Some((cur.pid, cur.exe_name.clone()))
 }
 
+fn slot_process_is_running(slot: &AudioSlotState, procs: &[ProcessEntry], exe_lower: &str) -> bool {
+    let pid = slot.pid.load(Ordering::Relaxed);
+    pid != 0
+        && procs
+            .iter()
+            .any(|p| p.pid == pid && p.exe_name.eq_ignore_ascii_case(exe_lower))
+}
+
 /// Reconciles discovered audio-producing apps against the fixed pool of `AudioSlotState` slots.
 /// - Updates root PIDs for already-assigned apps.
 /// - Sets `pid = 0` when an app closes, preserving its display name until `evict_silence_ms` elapses
@@ -322,6 +335,13 @@ pub fn assign_audio_slots(
         };
         if let Some(d) = discovered_by_exe.get(exe_lower.as_str()) {
             set_slot_pid(slot, d.root_pid);
+        } else if slot_process_is_running(slot, running_procs, &exe_lower) {
+            // Unfocused but still running: keep the same process, since another one with the same
+            // exe name may not be the game. Apps that never made a sound give their slot back.
+            if slot.last_active_ms.load(Ordering::Relaxed) == 0 && !is_manual_recording {
+                *slot.app.lock().unwrap() = None;
+                set_slot_pid(slot, 0);
+            }
         } else if let Some(pid) = resolve_root_ancestor_pid(running_procs, &exe_lower) {
             // App still running even if its audio session went temporarily dormant
             set_slot_pid(slot, pid);
@@ -1610,6 +1630,47 @@ mod tests {
         // After replay window passes, closed Browser slot is recycled
         assign_audio_slots(&slots, &discovered[1..], &procs_after, 200_000, 150_000, false);
         assert!(slots[0].app.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_unfocused_app_keeps_its_process_and_silent_app_frees_its_slot() {
+        let slots: Vec<Arc<AudioSlotState>> =
+            (0..2).map(|_| Arc::new(AudioSlotState::new())).collect();
+        let procs = vec![
+            ProcessEntry { pid: 10, parent_pid: 1, exe_name: "javaw.exe".into() },
+            ProcessEntry { pid: 50, parent_pid: 1, exe_name: "javaw.exe".into() },
+            ProcessEntry { pid: 60, parent_pid: 1, exe_name: "notepad.exe".into() },
+        ];
+        let app = |exe: &str, pid: u32| DiscoveredAudioApp {
+            exe_lower: exe.into(),
+            display_name: exe.into(),
+            root_pid: pid,
+            is_active: false,
+            priority: true,
+        };
+        let focused = [app("javaw.exe", 50), app("notepad.exe", 60)];
+        assign_audio_slots(&slots, &focused, &procs, 0, 150_000, false);
+        slots[0].last_active_ms.store(500, Ordering::Relaxed);
+
+        assign_audio_slots(&slots, &[], &procs, 3000, 150_000, false);
+        assert_eq!(slots[0].pid.load(Ordering::Relaxed), 50);
+        assert!(slots[1].app.lock().unwrap().is_none());
+        assert_eq!(slots[1].pid.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_fast_audio_device_drift_is_absorbed_without_jumps() {
+        let mut buf = PcmChunkBuffer::new();
+        let mut out = [0u8; CHUNK_BYTES];
+        buf.queue_mut().extend(std::iter::repeat_n(1000i16, PRIME_SAMPLES));
+        // +100 ppm: about one extra stereo frame every 10 chunks, for two hours
+        for tick in 0..360_000usize {
+            let extra = if tick % 10 == 0 { 2 } else { 0 };
+            buf.queue_mut()
+                .extend(std::iter::repeat_n(1000i16, CHUNK_SAMPLES + extra));
+            assert!(buf.pop_chunk(&mut out).is_some());
+            assert!(buf.queue.len() <= DRIFT_TRIM_SAMPLES + 4);
+        }
     }
 
     #[test]

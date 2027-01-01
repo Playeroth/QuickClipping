@@ -31,12 +31,17 @@ fn shutdown_app_cleanup(app_handle: &AppHandle) {
     st.export_cancel.store(true, Ordering::SeqCst);
     st.prebake.lock().unwrap().clear();
     st.capture.lock().unwrap().stop();
+    commands::finish_saves_on_exit(app_handle);
     commands::drain_pending_remuxes_on_exit();
 }
 
 pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), String> {
+    // Two overlapping registrations would report each other's hotkeys as already taken
+    static REGISTER_LOCK: Mutex<()> = Mutex::new(());
+    let _serialized = REGISTER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
+    let mut failures: Vec<String> = Vec::new();
 
     let clip_key = settings.clip_hotkey.clone();
     if !clip_key.trim().is_empty() {
@@ -51,7 +56,7 @@ pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), S
                 });
             }
         }) {
-            eprintln!("[QuickClipping] Failed to register clip hotkey '{clip_key}': {e}");
+            failures.push(format!("Save Clip ({clip_key}) {}", describe_hotkey_error(&e.to_string())));
         }
     }
 
@@ -63,7 +68,7 @@ pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), S
                 commands::open_editor_for_latest_or_pending(app_handle, &state);
             }
         }) {
-            eprintln!("[QuickClipping] Failed to register edit hotkey '{edit_key}': {e}");
+            failures.push(format!("Quick Edit ({edit_key}) {}", describe_hotkey_error(&e.to_string())));
         }
     }
 
@@ -78,11 +83,29 @@ pub fn register_hotkeys(app: &AppHandle, settings: &AppSettings) -> Result<(), S
                 });
             }
         }) {
-            eprintln!("[QuickClipping] Failed to register manual record hotkey '{rec_key}': {e}");
+            failures.push(format!("Manual Record ({rec_key}) {}", describe_hotkey_error(&e.to_string())));
         }
     }
 
-    Ok(())
+    if failures.is_empty() {
+        commands::set_app_notice(app, None);
+        return Ok(());
+    }
+    let notice = format!(
+        "{}. Pick another hotkey in Settings.",
+        failures.join("; ")
+    );
+    eprintln!("[QuickClipping] {notice}");
+    commands::set_app_notice(app, Some(notice.clone()));
+    Err(notice)
+}
+
+fn describe_hotkey_error(error: &str) -> String {
+    if error.to_ascii_lowercase().contains("already registered") {
+        "is already used by another app or action".to_string()
+    } else {
+        format!("failed: {error}")
+    }
 }
 
 pub fn run() {
@@ -96,6 +119,7 @@ pub fn run() {
         export_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         hotkey_capture_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         prebake: std::sync::Arc::new(Mutex::new(commands::PrebakeSlot::default())),
+        app_notice: Mutex::new(None),
     };
 
     let initial_window_state = Arc::new(SavedWindowState {
@@ -278,9 +302,32 @@ pub fn run() {
             }
 
             if settings.buffer_on_startup && settings.has_capture_bind() {
-                let mut cap = state.capture.lock().unwrap();
-                let _ = cap.start_buffering(&settings);
+                let app_handle = handle.clone();
+                let settings = settings.clone();
+                std::thread::spawn(move || {
+                    let state = app_handle.state::<AppState>();
+                    let started = state.capture.lock().unwrap().start_buffering(&settings);
+                    if let Err(e) = started {
+                        let notice = format!("Could not start the buffer: {e}");
+                        commands::set_app_notice(&app_handle, Some(notice));
+                    }
+                });
             }
+
+            let clip_folder = PathBuf::from(&settings.clip_folder);
+            std::thread::spawn(move || {
+                media::library::remove_stale_clip_temps(&clip_folder, std::time::SystemTime::now());
+                // The first FFmpeg launch is slow (disk load + antivirus scan). Pay for it now
+                // instead of on the first saved clip.
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let _ = sys::status_managed(
+                    sys::hidden_command_with_priority(sys::ffmpeg_exe(), false).args([
+                        "-hide_banner", "-loglevel", "quiet", "-f", "lavfi", "-i",
+                        "anullsrc=r=48000:cl=stereo", "-t", "0.05", "-c:a", "aac", "-f", "null",
+                        "NUL",
+                    ]),
+                );
+            });
 
             Ok(())
         })
@@ -362,6 +409,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
+            commands::get_app_notice,
             commands::save_settings,
             commands::set_hotkeys_paused,
             commands::start_hotkey_capture,

@@ -79,7 +79,7 @@ export function matchesClipQuery(fileName: string, query: string): boolean {
   return tokens.every((tok) => {
     if (lower.includes(tok)) return true;
     const tokCompact = tok.replace(/[^a-z0-9]/g, "");
-    if (!tokCompact) return true;
+    if (!tokCompact) return false;
     if (compact.includes(tokCompact)) return true;
     if (/^\d+$/.test(tokCompact) && digits.includes(tokCompact)) return true;
     return false;

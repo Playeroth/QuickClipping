@@ -7,6 +7,16 @@ interface UseBackHotkeyOptions {
   allowEscape?: boolean;
 }
 
+const NON_TEXT_INPUTS = new Set(["range", "checkbox", "radio", "button"]);
+
+/** True when keystrokes belong to the focused field, so app shortcuts must stay out of the way. */
+export function isTextEntry(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el?.tagName) return false;
+  if (el.tagName === "INPUT") return !NON_TEXT_INPUTS.has((el as HTMLInputElement).type);
+  return el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable;
+}
+
 /**
  * Shared Backwards-navigation hotkey hook (default `Escape` on keydown,
  * optional solo `Shift` tap on keyup, or any configured single key on keydown)
@@ -26,19 +36,12 @@ export function useBackHotkey({
     const normalizedBack = (hotkey || "").trim().toLowerCase();
     let shiftSoloCandidate = false;
 
-    const isEditableTarget = (target: EventTarget | null): boolean => {
-      const el = target as HTMLElement | null;
-      if (!el) return false;
-      const tag = el.tagName;
-      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
-    };
-
     const clearShiftSolo = () => {
       shiftSoloCandidate = false;
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isEditableTarget(e.target)) return;
+      if (isTextEntry(e.target)) return;
       if (allowEscape && e.key === "Escape" && !e.repeat) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -68,7 +71,7 @@ export function useBackHotkey({
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (isEditableTarget(e.target)) {
+      if (isTextEntry(e.target)) {
         shiftSoloCandidate = false;
         return;
       }

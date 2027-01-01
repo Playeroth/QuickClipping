@@ -220,6 +220,23 @@ export function visualToSourceTime(visualTime: number, layout: RippleLayout): nu
  * Finds the timeline item index the playhead should target at `time`.
  * Blank spaces are skipped unless `allowBlanks` is true (after explicitly clicking a blank).
  */
+/**
+ * Finds the segment that Q (edge "start") or E (edge "end") trims. Exactly on a split, Q acts on
+ * the segment that starts there and E on the one that ends there, so neither leaves a sliver.
+ */
+export function findTrimTargetIndex(
+  clips: TimelineItem[],
+  time: number,
+  edge: "start" | "end",
+  allowBlanks: boolean
+): number {
+  return clips.findIndex(
+    (c) =>
+      (c.kind === "clip" || allowBlanks) &&
+      (edge === "start" ? time >= c.start && time < c.end : time > c.start && time <= c.end)
+  );
+}
+
 export function findPlayheadTargetIndex(
   clips: TimelineItem[],
   time: number,
@@ -471,24 +488,31 @@ export function editorReducer(state: EditorState, action: EditorAction): EditorS
       const nextDur = Math.max(0.1, action.totalDuration);
       if (Math.abs(nextDur - state.totalDuration) < 0.01) return state;
       const prevDur = state.totalDuration;
-      const synced = state.clips
-        .map((c, i) => {
-          const isLast = i === state.clips.length - 1;
-          const clampedStart = Math.min(c.start, nextDur);
-          // If the last segment touched the previous end, extend/clamp its end to the exact new end
-          // without pulling its start backward into the previous segment.
-          const nextEnd =
-            isLast && Math.abs(c.end - prevDur) < 0.05 ? nextDur : Math.min(c.end, nextDur);
-          return { ...c, start: clampedStart, end: nextEnd };
-        })
-        .filter((c) => c.end - c.start >= 0.02);
-      const hasClip = synced.some((c) => c.kind === "clip");
-      const nextClips = hasClip
-        ? synced
-        : [{ kind: "clip" as const, start: 0, end: nextDur }];
-      const nextSel =
-        state.selectedIndex !== null ? Math.min(state.selectedIndex, nextClips.length - 1) : null;
-      return withDerived(nextDur, nextClips, nextSel, state.history);
+      const fit = (clips: TimelineItem[]): TimelineItem[] => {
+        const synced = clips
+          .map((c, i) => {
+            const isLast = i === clips.length - 1;
+            const clampedStart = Math.min(c.start, nextDur);
+            // If the last segment touched the previous end, extend/clamp its end to the exact new end
+            // without pulling its start backward into the previous segment.
+            const nextEnd =
+              isLast && Math.abs(c.end - prevDur) < 0.05 ? nextDur : Math.min(c.end, nextDur);
+            return { ...c, start: clampedStart, end: nextEnd };
+          })
+          .filter((c) => c.end - c.start >= 0.02);
+        return synced.some((c) => c.kind === "clip")
+          ? synced
+          : [{ kind: "clip" as const, start: 0, end: nextDur }];
+      };
+      const clampSel = (sel: number | null, clips: TimelineItem[]) =>
+        sel !== null ? Math.min(sel, clips.length - 1) : null;
+      const nextClips = fit(state.clips);
+      // Undo steps must fit the new duration too
+      const history = state.history.map((h) => {
+        const clips = fit(h.clips);
+        return { ...h, clips, selectedIndex: clampSel(h.selectedIndex, clips) };
+      });
+      return withDerived(nextDur, nextClips, clampSel(state.selectedIndex, nextClips), history);
     }
 
     case "RESET_CLIP": {

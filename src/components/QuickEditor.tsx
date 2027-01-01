@@ -18,12 +18,13 @@ import {
   createInitialEditorState,
   editorReducer,
   findPlayheadTargetIndex,
+  findTrimTargetIndex,
   getPlayableBounds,
   getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
 } from "../state/editorReducer";
-import { useBackHotkey } from "../hooks/useBackHotkey";
+import { isTextEntry, useBackHotkey } from "../hooks/useBackHotkey";
 import { useMultiTrackPlayer } from "../hooks/useMultiTrackPlayer";
 import { useRegionDrag } from "../hooks/useRegionDrag";
 import { EditorConfigSidebar } from "./editor/EditorConfigSidebar";
@@ -369,7 +370,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   useBackHotkey({
     hotkey: backHotkey,
     onTrigger: onBack,
-    enabled: !(backHotkey.trim().toLowerCase() === "escape" && escapeHandledLocally),
+    enabled: !exporting && !(backHotkey.trim().toLowerCase() === "escape" && escapeHandledLocally),
   });
 
   // Editor keyboard shortcuts: Space (Play/Pause), W (Split), S (Delete all blanks), Q/E (Trim), D/Del (Delete), Ctrl+Z (Undo)
@@ -385,19 +386,27 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
   };
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      if (tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
-      if (tag === "INPUT") {
-        const inputType = (target as HTMLInputElement).type?.toLowerCase();
-        if (inputType !== "range" || e.code !== "Space") return;
-      }
-      if (dragState !== null) return;
+      if (isTextEntry(e.target)) return;
+      const inputType = (e.target as HTMLInputElement | null)?.type;
+      if (inputType === "checkbox" && e.code === "Space") return;
+      const isArrow = e.key === "ArrowLeft" || e.key === "ArrowRight";
+      if (inputType === "range" && isArrow) return;
+      // Edits made during an export would be lost when the timeline resets to the exported clip
+      if (dragState !== null || exporting) return;
       const { currentTime: curTime, clips: curClips, selectedIndex: curSel } = latestKeyStateRef.current;
 
       if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
+      } else if (isArrow && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        const step = e.shiftKey ? 1 / Math.max(1, clip.fps) : 1;
+        const layout = buildRippleLayout(curClips);
+        const visual =
+          sourceToVisualTime(curTime, layout) + (e.key === "ArrowLeft" ? -step : step);
+        seekTo(
+          visualToSourceTime(Math.max(0, Math.min(layout.totalVisualDuration, visual)), layout)
+        );
       } else if (e.key.toLowerCase() === "w" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         allowBlankTargetRef.current = false;
@@ -408,22 +417,22 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         dispatch({ type: "DELETE_ALL_BLANKS" });
       } else if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        const clipIdx = curClips.findIndex(
-          (c) =>
-            curTime >= c.start &&
-            curTime <= c.end &&
-            (c.kind === "clip" || allowBlankTargetRef.current)
+        const clipIdx = findTrimTargetIndex(
+          curClips,
+          curTime,
+          "start",
+          allowBlankTargetRef.current
         );
         if (clipIdx >= 0) {
           dispatch({ type: "TRIM_CLIP_START", index: clipIdx, value: curTime });
         }
       } else if (e.key.toLowerCase() === "e" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        const clipIdx = curClips.findIndex(
-          (c) =>
-            curTime >= c.start &&
-            curTime <= c.end &&
-            (c.kind === "clip" || allowBlankTargetRef.current)
+        const clipIdx = findTrimTargetIndex(
+          curClips,
+          curTime,
+          "end",
+          allowBlankTargetRef.current
         );
         if (clipIdx >= 0) {
           dispatch({ type: "TRIM_CLIP_END", index: clipIdx, value: curTime });
@@ -453,7 +462,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [togglePlay, dragState]);
+  }, [togglePlay, dragState, exporting, seekTo, clip.fps]);
 
   const ripple = useMemo(() => buildRippleLayout(state.clips), [state.clips]);
   const totalDur = Math.max(0.1, state.totalDuration);
@@ -891,10 +900,13 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     overlayDrag,
   ]);
 
-  // Clean up any staged pre-bake temp file when leaving the editor
+  // Clean up any staged pre-bake temp file when leaving the editor. An export in progress may be
+  // finishing that very pre-bake, so it must not be cancelled.
+  const exportingRef = useRef(false);
+  exportingRef.current = exporting;
   useEffect(() => {
     return () => {
-      api.clearPrebake().catch(() => {});
+      if (!exportingRef.current) api.clearPrebake().catch(() => {});
     };
   }, []);
 
@@ -956,6 +968,13 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         initialSignatureRef.current = resetSig;
         setLastExportSignature(resetSig);
         seekTo(0);
+      }
+      if (res.copyError) {
+        setExportError(`Exported, but not copied: ${res.copyError}`);
+      } else if (res.outputPath !== clip.path) {
+        setExportError(
+          `The original is in use by another app. Saved as ${res.outputPath.split(/[\\/]/).pop()}`
+        );
       }
       onExportComplete(res);
     } catch (err) {
@@ -1036,13 +1055,14 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
           fps={clip.fps}
           backHotkey={backHotkey}
           onBack={onBack}
+          backDisabled={exporting}
         />
       )}
 
       {/* Main 2-Column Workspace: Preview + Timeline (Left) | Collapsible Config Sidebar (Right) */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left: Video Preview + Compact Filmstrip Timeline Dock */}
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="flex min-w-0 flex-1 flex-col" inert={exporting}>
           {/* Video Preview Canvas (Poster stays solidly underneath until decoded video paints to eliminate 1-frame black flicker) */}
           <div
             onMouseDown={(e) => {
@@ -1078,7 +1098,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
                     {pendingError ? (
                       <>
                         <p className="text-xs font-medium text-red-400">Failed to save clip</p>
-                        <p className="max-w-sm text-center text-[11px] text-zinc-500">{pendingError}</p>
+                        <p className="max-w-sm text-center text-[11px] text-zinc-400">{pendingError}</p>
                       </>
                     ) : (
                       <>
@@ -1166,11 +1186,20 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
               </div>
             </div>
 
+            {overlayMode !== "none" && (
+              <div className="pointer-events-none absolute left-1/2 top-2 z-30 -translate-x-1/2 rounded-chip bg-black/80 px-2 py-1 text-[11px] text-zinc-100">
+                {overlayMode === "zoom"
+                  ? "Drag over the area to zoom. Esc when done."
+                  : "Drag over the area to black out. Esc when done."}
+              </div>
+            )}
+
             {/* Bottom-right Zoom / Fill-Window toggle button */}
             <button
               onMouseDown={(e) => e.stopPropagation()}
               onClick={() => setZoomedPreview((z) => !z)}
-              title={zoomedPreview ? "Exit Zoom (Esc)" : "Zoom Preview"}
+              title={zoomedPreview ? "Exit full preview (Esc)" : "Full preview"}
+              aria-label={zoomedPreview ? "Exit full preview" : "Full preview"}
               className="absolute bottom-2 right-2 z-30 flex h-7 w-7 items-center justify-center rounded-control bg-zinc-900/85 text-zinc-300 shadow transition hover:bg-zinc-800 hover:text-white"
             >
               {zoomedPreview ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}

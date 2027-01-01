@@ -11,20 +11,35 @@ import {
 } from "./types/ipc";
 import { ClipLibrary, type PendingClip } from "./components/ClipLibrary";
 import { QuickEditor } from "./components/QuickEditor";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, type HotkeyField } from "./components/SettingsModal";
+import { NoticeBanner } from "./components/ui/primitives";
 import { isSameVisibleStatus } from "./utils/format";
 import { evictAudioBlob, prefetchClipAudioPreviews } from "./utils/audioPreviewCache";
 
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [status, setStatus] = useState<CaptureStatus | null>(null);
-  const applyStatus = useCallback((next: CaptureStatus) => {
+  const [notice, setNotice] = useState<string | null>(null);
+  // Problems reported by the backend itself (hotkey taken by another app, buffer failed to start)
+  const [appNotice, setAppNotice] = useState<string | null>(null);
+  const captureActiveRef = useRef(false);
+  const showStatus = useCallback((next: CaptureStatus) => {
+    captureActiveRef.current = next.state !== "idle";
     setStatus((prev) => (isSameVisibleStatus(prev, next) ? prev : next));
   }, []);
-  const [notice, setNotice] = useState<string | null>(null);
+  // For polled statuses: capture that stops without the user asking is an error worth showing
+  const applyStatus = useCallback(
+    (next: CaptureStatus) => {
+      if (captureActiveRef.current && next.state === "idle" && next.lastError) {
+        setNotice(`Capture stopped: ${next.lastError}`);
+      }
+      showStatus(next);
+    },
+    [showStatus]
+  );
   const [clips, setClips] = useState<ClipInfo[]>([]);
   const [pendingClips, setPendingClips] = useState<PendingClip[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [editingContext, setEditingContext] = useState<{
     editorKey: string;
     clip: ClipInfo;
@@ -36,6 +51,11 @@ export const App: React.FC = () => {
     initialExportResult?: ExportResult | null;
   } | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsField, setSettingsField] = useState<HotkeyField | null>(null);
+  const openSettings = (field: HotkeyField | null = null) => {
+    setSettingsField(field);
+    setShowSettings(true);
+  };
   const deletingPathsRef = useRef<Set<string>>(new Set());
   const pendingDeletedIdsRef = useRef<Set<string>>(new Set());
   const pendingDeleteQueuedPathsRef = useRef<Set<string>>(new Set());
@@ -70,7 +90,8 @@ export const App: React.FC = () => {
   useEffect(() => {
     api.getSettings().then(setSettings).catch(() => {});
     api.getCaptureStatus().then(applyStatus).catch(() => {});
-    refreshClips().catch(() => {});
+    api.getAppNotice().then(setAppNotice).catch(() => {});
+    refreshClips().catch((e) => setNotice(`Could not read the clips folder: ${String(e)}`));
 
     const poll = setInterval(() => {
       if (document.hidden || editingOpenRef.current) return;
@@ -126,6 +147,7 @@ export const App: React.FC = () => {
       "clip-saved",
       async (event) => {
         const { id, path, clip } = event.payload;
+        setNotice((prev) => (prev?.startsWith("Clip not saved") ? null : prev));
         if (pendingDeletedIdsRef.current.has(id)) {
           setPendingClips((prev) => prev.filter((p) => p.id !== id));
           const targetPath = clip?.path ?? path;
@@ -167,14 +189,15 @@ export const App: React.FC = () => {
       "clip-save-failed",
       (event) => {
         const { id, error } = event.payload;
-        pendingDeletedIdsRef.current.delete(id);
+        const wasDeleted =
+          pendingDeletedIdsRef.current.delete(id) || /deleted while saving/i.test(error);
         const msg = error || "Failed to save clip.";
         failedByPendingIdRef.current.set(id, msg);
         if (failedByPendingIdRef.current.size > 20) {
           const oldest = failedByPendingIdRef.current.keys().next().value;
           if (oldest) failedByPendingIdRef.current.delete(oldest);
         }
-        setNotice(`Clip not saved: ${msg}`);
+        if (!wasDeleted) setNotice(`Clip not saved: ${msg}`);
         setPendingClips((prev) => prev.filter((p) => p.id !== id));
         setEditingContext((prev) =>
           prev && prev.isPending && prev.pendingId === id
@@ -223,6 +246,10 @@ export const App: React.FC = () => {
       }
     });
 
+    const unlistenAppNotice = listen<string | null>("app-notice", (event) => {
+      setAppNotice(event.payload);
+    });
+
     const unlistenClips = listen<string>("clips-changed", () => {
       refreshClips().catch(() => {});
     });
@@ -234,13 +261,18 @@ export const App: React.FC = () => {
         const pid = payload.pendingId ?? payload.clip.id;
         const alreadyReady = readyByPendingIdRef.current.get(pid);
         if (alreadyReady) {
-          setEditingContext({
-            editorKey: pid,
-            clip: alreadyReady,
-            isPending: false,
-            pendingId: pid,
-            pendingError: null,
-          });
+          const readyPath = alreadyReady.path.toLowerCase();
+          setEditingContext((prev) =>
+            prev && !prev.isPending && prev.clip.path.toLowerCase() === readyPath
+              ? prev
+              : {
+                  editorKey: pid,
+                  clip: alreadyReady,
+                  isPending: false,
+                  pendingId: pid,
+                  pendingError: null,
+                }
+          );
           return;
         }
         const alreadyFailed = failedByPendingIdRef.current.get(pid) ?? null;
@@ -257,13 +289,18 @@ export const App: React.FC = () => {
       const cached =
         clipsRef.current.find((c) => c.path.toLowerCase() === normTarget) ?? null;
       if (cached) {
-        setEditingContext({
-          editorKey: cached.id,
-          clip: cached,
-          isPending: false,
-          pendingId: null,
-          pendingError: null,
-        });
+        // Already open: keep the editor as it is, remounting would discard the user's edits
+        setEditingContext((prev) =>
+          prev && !prev.isPending && prev.clip.path.toLowerCase() === normTarget
+            ? prev
+            : {
+                editorKey: cached.id,
+                clip: cached,
+                isPending: false,
+                pendingId: null,
+                pendingError: null,
+              }
+        );
         return;
       }
       const list = await refreshClips();
@@ -289,6 +326,7 @@ export const App: React.FC = () => {
       safeUnlisten(unlistenThumbReady);
       safeUnlisten(unlistenClipSaveFailed);
       safeUnlisten(unlistenClipReady);
+      safeUnlisten(unlistenAppNotice);
       safeUnlisten(unlistenClips);
       safeUnlisten(unlistenOpenEditor);
     };
@@ -316,8 +354,9 @@ export const App: React.FC = () => {
         // Serialize behind any in-flight deleteClipFile so instant Ctrl+Z never overtakes the delete IPC
         recycleQueueRef.current = recycleQueueRef.current
           .then(() => api.restoreClipFile(clip.path))
-          .catch(() => {
+          .catch((e) => {
             // If restore failed (e.g. Recycle Bin emptied externally), resync with disk
+            setNotice(`Could not restore clip: ${String(e)}`);
             refreshClips().catch(() => {});
           });
       }
@@ -332,39 +371,51 @@ export const App: React.FC = () => {
 
   const handleToggleBuffer = async () => {
     if (!hasCaptureBind) {
-      setShowSettings(true);
+      openSettings("clipHotkey");
       return;
     }
     if (status?.state === "idle") {
       try {
-        const next = await api.startBuffering();
-        setStatus(next);
+        showStatus(await api.startBuffering());
         setNotice(null);
       } catch (e) {
         setNotice(`Could not start the buffer: ${String(e)}`);
       }
     } else {
       try {
-        const next = await api.stopCapture();
-        setStatus(next);
-      } catch {
-        // ignore transient capture stop error
+        showStatus(await api.stopCapture());
+      } catch (e) {
+        setNotice(`Could not stop the buffer: ${String(e)}`);
       }
     }
   };
 
   const handleToggleManualRec = async () => {
     try {
-      const next = await api.toggleManualRecording();
-      setStatus(next);
+      showStatus(await api.toggleManualRecording());
       refreshClips().catch(() => {});
     } catch (e) {
       setNotice(`Recording failed: ${String(e)}`);
     }
   };
 
+  const visibleNotice = notice ?? appNotice;
+  const withNotice = (screen: React.ReactNode) => (
+    <div className="flex h-full flex-col">
+      {visibleNotice && (
+        <NoticeBanner
+          message={visibleNotice}
+          onDismiss={() => (notice ? setNotice(null) : setAppNotice(null))}
+        />
+      )}
+      <div className="min-h-0 flex-1" inert={showSettings}>
+        {screen}
+      </div>
+    </div>
+  );
+
   if (editingContext) {
-    return (
+    return withNotice(
       <QuickEditor
         key={editingContext.editorKey}
         clip={editingContext.clip}
@@ -402,16 +453,18 @@ export const App: React.FC = () => {
 
   return (
     <>
-      <ClipLibrary
+      {withNotice(<ClipLibrary
         clips={clips}
         pendingClips={pendingClips}
         loading={loading}
         status={status}
-        notice={notice}
-        onDismissNotice={() => setNotice(null)}
         settings={settings}
         hasCaptureBind={hasCaptureBind}
-        onRefresh={() => refreshClips().catch(() => {})}
+        onRefresh={() =>
+          refreshClips().catch((e) =>
+            setNotice(`Could not read the clips folder: ${String(e)}`)
+          )
+        }
         onEditClip={(clip, preview) =>
           setEditingContext({
             editorKey: clip.id,
@@ -423,7 +476,15 @@ export const App: React.FC = () => {
             initialTime: preview?.timeSecs ?? 0,
           })
         }
-        onCopyClip={(c) => api.copyClipToClipboard(c.path).catch(() => {})}
+        onCopyClip={(c) =>
+          api.copyClipToClipboard(c.path).then(
+            () => true,
+            (e) => {
+              setNotice(`Could not copy clip: ${String(e)}`);
+              return false;
+            }
+          )
+        }
         onDeleteClip={(c) => {
           const norm = c.path.toLowerCase();
           const idx = clipsRef.current.findIndex((item) => item.path.toLowerCase() === norm);
@@ -441,7 +502,8 @@ export const App: React.FC = () => {
             .then(() => {
               deletingPathsRef.current.delete(norm);
             })
-            .catch(() => {
+            .catch((e) => {
+              setNotice(`Could not delete clip: ${String(e)}`);
               deletingPathsRef.current.delete(norm);
               deletedStackRef.current = deletedStackRef.current.filter(
                 (entry) => entry.clip.path.toLowerCase() !== norm
@@ -453,18 +515,32 @@ export const App: React.FC = () => {
           pendingDeletedIdsRef.current.add(pending.id);
           setPendingClips((prev) => prev.filter((p) => p.id !== pending.id));
         }}
-        onRevealClip={(c) => api.revealClipInExplorer(c.path).catch(() => {})}
+        onRevealClip={(c) =>
+          api
+            .revealClipInExplorer(c.path)
+            .catch((e) => setNotice(`Could not open the folder: ${String(e)}`))
+        }
         onToggleBuffer={handleToggleBuffer}
         onToggleManualRec={handleToggleManualRec}
-        onOpenSettings={() => setShowSettings(true)}
-      />
+        onOpenSettings={openSettings}
+      />)}
 
       {showSettings && settings && (
         <SettingsModal
           settings={settings}
+          initialField={settingsField}
           onSave={async (next) => {
             const saved = await api.saveSettings(next);
             setSettings(saved);
+            const nowBound = Boolean(saved.clipHotkey.trim() || saved.manualRecordHotkey.trim());
+            if (!hasCaptureBind && nowBound && saved.bufferOnStartup) {
+              // First hotkey: start right away, otherwise it would do nothing until a restart
+              try {
+                showStatus(await api.startBuffering());
+              } catch (e) {
+                setNotice(`Could not start the buffer: ${String(e)}`);
+              }
+            }
             api.getCaptureStatus().then(applyStatus).catch(() => {});
             await refreshClips();
           }}

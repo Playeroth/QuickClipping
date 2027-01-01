@@ -12,7 +12,7 @@ use crate::media::compress::{
 };
 use crate::media::library::{
     cache_dir_for_clips, delete_clip, ensure_preview_audio_tracks, ensure_timeline_filmstrip,
-    prewarm_clip_cache, prewarm_clip_cache_with_thumb_cb, replace_file_atomically,
+    prewarm_clip_cache, prewarm_clip_cache_with_thumb_cb,
     restore_deleted_clip, reveal_in_explorer, seed_clip_info_fast, ClipInfo,
 };
 use serde::Serialize;
@@ -76,6 +76,61 @@ fn validate_export_paths(
     ))
 }
 
+/// Validates a clip path sent by the frontend: inside the clip folder and named like a clip.
+fn validate_clip_path(path: &str, clip_folder: &Path, must_exist: bool) -> Result<PathBuf, String> {
+    let p = validate_path_in_roots(Path::new(path), &[clip_folder.to_path_buf()], must_exist)
+        .map_err(|e| e.to_string())?;
+    if !crate::sys::is_valid_clip_filename(&p) {
+        return Err("Not a clip file".to_string());
+    }
+    Ok(p)
+}
+
+/// Moves a finished export over the original clip. If another program keeps the original locked
+/// (e.g. an upload in progress), the export is saved next to it instead of being thrown away.
+fn commit_export(tmp: &Path, target: &Path, attempts: usize) -> Result<PathBuf, String> {
+    let Err(err) =
+        crate::sys::replace_file_atomically_cancellable(tmp, target, attempts, 75, None)
+    else {
+        return Ok(target.to_path_buf());
+    };
+    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = target.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    let sibling = (1..1000)
+        .map(|n| {
+            let suffix = if n == 1 { String::new() } else { format!("_{n}") };
+            target.with_file_name(format!("{stem}_edited{suffix}.{ext}"))
+        })
+        .find(|p| !p.exists());
+    if let Some(sibling) = sibling {
+        if std::fs::rename(tmp, &sibling).is_ok() {
+            return Ok(sibling);
+        }
+    }
+    let _ = std::fs::remove_file(tmp);
+    Err(err.to_string())
+}
+
+/// Replaces the original with the export and optionally copies it. A clipboard failure is reported
+/// in the result, never as an export failure: the original has already been replaced by then.
+async fn finish_in_place_export(
+    tmp: PathBuf,
+    target: PathBuf,
+    copy: bool,
+    mut result: ExportResult,
+) -> Result<ExportResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let saved = commit_export(&tmp, &target, 40)?;
+        if copy {
+            result.copy_error = copy_file_to_clipboard(&saved).err().map(|e| e.to_string());
+        }
+        result.output_path = saved.to_string_lossy().to_string();
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn active_save_slot() -> &'static Mutex<Option<(String, ClipInfo)>> {
     ACTIVE_SAVE.get_or_init(|| Mutex::new(None))
 }
@@ -110,7 +165,7 @@ fn normalize_clip_key(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_clip_key, validate_export_paths};
+    use super::{commit_export, normalize_clip_key, validate_clip_path, validate_export_paths};
     use std::path::Path;
 
     #[test]
@@ -118,6 +173,45 @@ mod tests {
         let a = Path::new(r"\\?\C:\Vídeos\ÁLBUM\Clip.MP4");
         let b = Path::new(r"C:\vídeos\álbum\clip.mp4");
         assert_eq!(normalize_clip_key(a), normalize_clip_key(b));
+    }
+
+    #[test]
+    fn test_locked_original_keeps_export_next_to_it() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("Clip_a.mp4");
+        let tmp = dir.path().join(".Clip_a.edit_1.tmp.mp4");
+        std::fs::write(&clip, b"original").unwrap();
+        std::fs::write(&tmp, b"edited").unwrap();
+
+        // Another program reads the clip without allowing it to be replaced
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&clip)
+            .unwrap();
+        let saved = commit_export(&tmp, &clip, 2).unwrap();
+        assert_eq!(saved, dir.path().join("Clip_a_edited.mp4"));
+        assert_eq!(std::fs::read(&saved).unwrap(), b"edited");
+        drop(lock);
+        assert_eq!(std::fs::read(&clip).unwrap(), b"original");
+
+        std::fs::write(&tmp, b"edited again").unwrap();
+        assert_eq!(commit_export(&tmp, &clip, 2).unwrap(), clip);
+        assert_eq!(std::fs::read(&clip).unwrap(), b"edited again");
+    }
+
+    #[test]
+    fn test_only_clip_files_can_be_deleted_or_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["Clip_a.mp4", "notes.txt"] {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let check = |name: &str| {
+            validate_clip_path(&dir.path().join(name).to_string_lossy(), dir.path(), true)
+        };
+        assert!(check("Clip_a.mp4").is_ok());
+        assert!(check("notes.txt").is_err());
     }
 
     #[test]
@@ -368,6 +462,25 @@ pub struct AppState {
     pub export_cancel: Arc<AtomicBool>,
     pub hotkey_capture_gen: Arc<AtomicU64>,
     pub prebake: Arc<Mutex<PrebakeSlot>>,
+    /// Problem the user must know about (hotkey not registered, buffer not started). Stored so the
+    /// window can fetch it even when it happened before the frontend was listening.
+    pub app_notice: Mutex<Option<String>>,
+}
+
+/// Stores the current app notice (or clears it with `None`) and tells the window about changes.
+pub fn set_app_notice(app: &AppHandle, notice: Option<String>) {
+    let state = app.state::<AppState>();
+    let mut current = state.app_notice.lock().unwrap();
+    if *current != notice {
+        *current = notice.clone();
+        drop(current);
+        let _ = app.emit("app-notice", notice);
+    }
+}
+
+#[tauri::command]
+pub fn get_app_notice(state: State<'_, AppState>) -> Option<String> {
+    state.app_notice.lock().unwrap().clone()
 }
 
 #[tauri::command]
@@ -376,11 +489,16 @@ pub fn get_settings(state: State<'_, AppState>) -> AppSettings {
 }
 
 #[tauri::command]
-pub fn save_settings(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> Result<AppSettings, String> {
+pub async fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
+    tauri::async_runtime::spawn_blocking(move || save_settings_blocking(&app, settings))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn save_settings_blocking(app: &AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let _serialized = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = app.state::<AppState>();
     let clean = settings.sanitized();
     clean.save_default().map_err(|e| e.to_string())?;
     let _ = clean.ensure_clip_folder();
@@ -389,12 +507,13 @@ pub fn save_settings(
     let restart_capture = guard.width != clean.width
         || guard.height != clean.height
         || guard.fps != clean.fps
+        || guard.video_quality != clean.video_quality
         || guard.bitrate_kbps != clean.bitrate_kbps
         || guard.mic_enabled != clean.mic_enabled
         || guard.mic_device_id != clean.mic_device_id
         || guard.capture_cursor != clean.capture_cursor
         || guard.replay_buffer_secs != clean.replay_buffer_secs;
-    *guard = clean.clone();
+    let previous = std::mem::replace(&mut *guard, clean.clone());
     drop(guard);
 
     if !clean.has_capture_bind() {
@@ -407,29 +526,37 @@ pub fn save_settings(
         let was_running = cap.status().state != crate::capture::CaptureState::Idle;
         if was_running {
             cap.stop();
-            let _ = cap.start_buffering(&clean);
+            if let Err(e) = cap.start_buffering(&clean) {
+                eprintln!("[QuickClipping] Buffer restart failed: {e}");
+            }
         }
     }
+    finish_interrupted_recording_in_background(app, &state, previous);
 
-    let _ = crate::register_hotkeys(&app, &clean);
+    let _ = crate::register_hotkeys(app, &clean);
     crate::config::sync_windows_startup_entry(clean.launch_on_startup);
     Ok(clean)
 }
 
 #[tauri::command]
-pub fn set_hotkeys_paused(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    paused: bool,
-) -> Result<(), String> {
+pub async fn set_hotkeys_paused(app: AppHandle, paused: bool) -> Result<(), String> {
     if paused {
         use tauri_plugin_global_shortcut::GlobalShortcutExt;
         let _ = app.global_shortcut().unregister_all();
-    } else {
-        let settings = state.settings.lock().unwrap().clone();
-        let _ = crate::register_hotkeys(&app, &settings);
+        return Ok(());
     }
-    Ok(())
+    register_current_hotkeys(app).await
+}
+
+/// Registers the saved hotkeys from a worker thread. `register_hotkeys` holds a lock while it waits
+/// for the main thread, so it must never run on the main thread once the app is up.
+async fn register_current_hotkeys(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = app.state::<AppState>().settings.lock().unwrap().clone();
+        let _ = crate::register_hotkeys(&app, &settings);
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -679,18 +806,28 @@ pub fn start_hotkey_capture(
 }
 
 #[tauri::command]
-pub fn stop_hotkey_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.hotkey_capture_gen.fetch_add(1, Ordering::SeqCst);
-    let settings = state.settings.lock().unwrap().clone();
-    let _ = crate::register_hotkeys(&app, &settings);
-    Ok(())
+pub async fn stop_hotkey_capture(app: AppHandle) -> Result<(), String> {
+    app.state::<AppState>()
+        .hotkey_capture_gen
+        .fetch_add(1, Ordering::SeqCst);
+    register_current_hotkeys(app).await
 }
 
 #[tauri::command]
-pub fn get_capture_status(state: State<'_, AppState>) -> CaptureStatus {
-    let mut cap = state.capture.lock().unwrap();
-    cap.check_session_alive();
-    cap.status()
+pub async fn get_capture_status(app: AppHandle) -> Result<CaptureStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let status = {
+            let mut cap = state.capture.lock().unwrap();
+            cap.check_session_alive();
+            cap.status()
+        };
+        let settings = state.settings.lock().unwrap().clone();
+        finish_interrupted_recording_in_background(&app, &state, settings);
+        status
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -713,9 +850,14 @@ pub async fn start_buffering(app: AppHandle) -> Result<CaptureStatus, String> {
 pub async fn stop_capture(app: AppHandle) -> Result<CaptureStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut cap = state.capture.lock().unwrap();
-        cap.stop();
-        Ok(cap.status())
+        let status = {
+            let mut cap = state.capture.lock().unwrap();
+            cap.stop();
+            cap.status()
+        };
+        let settings = state.settings.lock().unwrap().clone();
+        finish_interrupted_recording_in_background(&app, &state, settings);
+        Ok(status)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -775,7 +917,70 @@ pub fn toggle_manual_recording_inner(
         return Ok(status);
     }
 
-    let prepared = prepared_stop.unwrap();
+    finish_recording(app, state, prepared_stop.unwrap(), &settings)?;
+    Ok(state.capture.lock().unwrap().status())
+}
+
+/// Recordings being muxed right now; app exit waits for them.
+static FINISHING_RECORDINGS: AtomicU32 = AtomicU32::new(0);
+
+struct FinishingGuard;
+
+impl FinishingGuard {
+    fn new() -> Self {
+        FINISHING_RECORDINGS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for FinishingGuard {
+    fn drop(&mut self) {
+        FINISHING_RECORDINGS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Saves the manual recording that was running when capture stopped, if there was one.
+fn finish_interrupted_recording_in_background(
+    app: &AppHandle,
+    state: &AppState,
+    settings: AppSettings,
+) {
+    let Some(prepared) = state.capture.lock().unwrap().take_interrupted_recording() else {
+        return;
+    };
+    let guard = FinishingGuard::new();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let _ = finish_recording(&app, &app.state::<AppState>(), prepared, &settings);
+    });
+}
+
+/// Called on exit, after capture stopped: saves an interrupted recording and waits for any clip
+/// or recording that is still being written.
+pub fn finish_saves_on_exit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let interrupted = state.capture.lock().unwrap().take_interrupted_recording();
+    if let Some(prepared) = interrupted {
+        let settings = state.settings.lock().unwrap().clone();
+        let _ = finish_recording(app, &state, prepared, &settings);
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while std::time::Instant::now() < deadline
+        && (FINISHING_RECORDINGS.load(Ordering::SeqCst) > 0
+            || active_save_slot().lock().unwrap().is_some())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+fn finish_recording(
+    app: &AppHandle,
+    state: &AppState,
+    prepared: crate::capture::PreparedManualStop,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    let _finishing = FinishingGuard::new();
     let pending_id = next_pending_clip_id();
     let _ = app.emit(
         "clip-saving",
@@ -820,20 +1025,25 @@ pub fn toggle_manual_recording_inner(
             return Err(err);
         }
     }
-    Ok(state.capture.lock().unwrap().status())
+    Ok(())
 }
 
 #[tauri::command]
-pub fn toggle_manual_recording(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<CaptureStatus, String> {
-    toggle_manual_recording_inner(&app, &state)
+pub async fn toggle_manual_recording(app: AppHandle) -> Result<CaptureStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        toggle_manual_recording_inner(&app, &app.state::<AppState>())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn save_instant_clip(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
-    trigger_save_clip(&app, &state)
+pub async fn save_instant_clip(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        trigger_save_clip(&app, &app.state::<AppState>())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, String> {
@@ -857,20 +1067,23 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
         }
         (is_active, cap.prepare_instant_clip(&settings))
     };
+    finish_interrupted_recording_in_background(app, state, settings.clone());
 
     let prepared = match prepared {
         Ok(p) => p,
         Err(e) => {
-            let err = e.to_string();
-            if is_active {
-                let _ = app.emit(
-                    "clip-save-failed",
-                    ClipSaveFailedPayload {
-                        id: pending_id,
-                        error: err.clone(),
-                    },
-                );
-            }
+            let err = if is_active {
+                e.to_string()
+            } else {
+                "The buffer is off. Start it to save clips.".to_string()
+            };
+            let _ = app.emit(
+                "clip-save-failed",
+                ClipSaveFailedPayload {
+                    id: pending_id,
+                    error: err.clone(),
+                },
+            );
             return Err(err);
         }
     };
@@ -1496,22 +1709,14 @@ pub async fn export_clip(
 
             if let Some(hit) = ready_hit {
                 if is_non_empty_file(&hit.temp_path) {
-                    let temp_path = hit.temp_path;
-                    let orig_out_clone = orig_output.clone();
-                    let do_copy = copy_to_clipboard;
-                    tokio::task::spawn_blocking(move || -> Result<(), String> {
-                        replace_file_atomically(&temp_path, &orig_out_clone)
-                            .map_err(|e| e.to_string())?;
-                        if do_copy {
-                            copy_file_to_clipboard(&orig_out_clone).map_err(|e| e.to_string())?;
-                        }
-                        Ok(())
-                    })
-                    .await
-                    .map_err(|e| e.to_string())??;
-                    let mut result = hit.result;
-                    result.output_path = orig_output.to_string_lossy().to_string();
-                    spawn_prewarm_clip_cache(orig_output.clone(), clip_folder);
+                    let result = finish_in_place_export(
+                        hit.temp_path,
+                        orig_output,
+                        copy_to_clipboard,
+                        hit.result,
+                    )
+                    .await?;
+                    spawn_prewarm_clip_cache(PathBuf::from(&result.output_path), clip_folder);
                     let _ = app.emit("export-progress", 1.0_f32);
                     let _ = app.emit("clips-changed", &result.output_path);
                     return Ok(result);
@@ -1561,25 +1766,15 @@ pub async fn export_clip(
     };
 
     if let Some(tmp) = temp_output {
-        let orig_out_clone = orig_output.clone();
-        let do_copy = copy_to_clipboard;
-        tokio::task::spawn_blocking(move || -> Result<(), String> {
-            replace_file_atomically(&tmp, &orig_out_clone).map_err(|e| e.to_string())?;
-            if do_copy {
-                copy_file_to_clipboard(&orig_out_clone).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        result.output_path = orig_output.to_string_lossy().to_string();
-        spawn_prewarm_clip_cache(orig_output.clone(), clip_folder);
+        result = finish_in_place_export(tmp, orig_output, copy_to_clipboard, result).await?;
+        spawn_prewarm_clip_cache(PathBuf::from(&result.output_path), clip_folder);
     } else if copy_to_clipboard {
         let out_copy = PathBuf::from(&result.output_path);
-        tokio::task::spawn_blocking(move || copy_file_to_clipboard(&out_copy))
+        result.copy_error = tokio::task::spawn_blocking(move || copy_file_to_clipboard(&out_copy))
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+            .err()
+            .map(|e| e.to_string());
     }
     let _ = app.emit("clips-changed", &result.output_path);
     Ok(result)
@@ -1598,8 +1793,7 @@ pub async fn copy_clip_to_clipboard(
 ) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
-            .map_err(|e| e.to_string())?;
+        let p = validate_clip_path(&path, &clip_folder, true)?;
         wait_for_pending_remux(&p);
         copy_file_to_clipboard(&p).map_err(|e| e.to_string())
     })
@@ -1611,8 +1805,7 @@ pub async fn copy_clip_to_clipboard(
 pub async fn delete_clip_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
-            .map_err(|e| e.to_string())?;
+        let p = validate_clip_path(&path, &clip_folder, true)?;
         cancel_and_wait_pending_remux(&p);
         delete_clip(&p).map_err(|e| e.to_string())
     })
@@ -1624,8 +1817,7 @@ pub async fn delete_clip_file(state: State<'_, AppState>, path: String) -> Resul
 pub async fn restore_clip_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
     tokio::task::spawn_blocking(move || {
-        let p = validate_path_in_roots(Path::new(&path), &[clip_folder], false)
-            .map_err(|e| e.to_string())?;
+        let p = validate_clip_path(&path, &clip_folder, false)?;
         restore_deleted_clip(&p).map_err(|e| e.to_string())
     })
     .await
@@ -1635,8 +1827,7 @@ pub async fn restore_clip_file(state: State<'_, AppState>, path: String) -> Resu
 #[tauri::command]
 pub fn reveal_clip_in_explorer(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let clip_folder = PathBuf::from(state.settings.lock().unwrap().clip_folder.clone());
-    let p = validate_path_in_roots(Path::new(&path), &[clip_folder], true)
-        .map_err(|e| e.to_string())?;
+    let p = validate_clip_path(&path, &clip_folder, true)?;
     reveal_in_explorer(&p).map_err(|e| e.to_string())
 }
 

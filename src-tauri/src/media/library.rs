@@ -119,6 +119,32 @@ pub fn prune_stale_cache(
     removed
 }
 
+/// Removes export leftovers (>1 h) that a crash or forced shutdown left hidden in the clip folder.
+/// Raw manual recordings (`.Rec_*.h264.tmp`) are kept because they can still be recovered.
+pub fn remove_stale_clip_temps(clip_folder: &Path, now: SystemTime) -> usize {
+    const TAGS: [&str; 6] = [".prebake_", ".edit_", ".export_", ".mux_", ".remux_", ".raw_"];
+    let Ok(entries) = fs::read_dir(clip_folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            name.starts_with('.')
+                && (name.ends_with(".tmp.mp4") || name.ends_with(".tmp.mkv"))
+                && TAGS.iter().any(|t| name.contains(t))
+                && entry
+                    .metadata()
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age > Duration::from_secs(3600))
+        })
+        .filter(|entry| fs::remove_file(entry.path()).is_ok())
+        .count()
+}
+
 fn unique_cache_temp_path(cache_dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     crate::sys::unique_temp_path_in_dir(cache_dir, stem, "cache", seq, ext)
@@ -186,6 +212,8 @@ pub fn cache_dir_for_clips(clip_folder: &Path) -> PathBuf {
     clip_folder.join(CACHE_DIR_NAME)
 }
 
+const SCAN_WORKERS: usize = 4;
+
 /// Scans `clip_folder` for `.mp4`/`.mkv` clips, sorted newest-first, ignoring temp files & cache dir.
 pub fn scan_clip_folder(
     clip_folder: &Path,
@@ -247,19 +275,19 @@ pub fn scan_clip_folder_with_pending(
         }
     }
 
-    let mut clips = Vec::with_capacity(entries.len());
-    for (path, size_bytes, modified_ms) in entries {
-        let norm_key = strip_verbatim_prefix(&path).to_lowercase();
+    for (path, size_bytes, modified_ms) in &entries {
+        active_ids.insert(clip_cache_key(path, *size_bytes, *modified_ms).to_ascii_lowercase());
+    }
+
+    let describe = |(path, size_bytes, modified_ms): &(PathBuf, u64, u64)| -> Option<ClipInfo> {
+        let (size_bytes, modified_ms) = (*size_bytes, *modified_ms);
+        let norm_key = strip_verbatim_prefix(path).to_lowercase();
         if let Some(maybe_seeded) = pending_remux.get(&norm_key) {
-            if let Some(seeded) = maybe_seeded {
-                clips.push(seeded.clone());
-            }
-            continue;
+            return maybe_seeded.clone();
         }
-        let key = clip_cache_key(&path, size_bytes, modified_ms);
-        active_ids.insert(key.to_ascii_lowercase());
-        let probe = load_or_probe(&path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
-        let thumb_path = ensure_thumbnail(&path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs);
+        let key = clip_cache_key(path, size_bytes, modified_ms);
+        let probe = load_or_probe(path, size_bytes, modified_ms, &key, &cache_dir, ffprobe_exe);
+        let thumb_path = ensure_thumbnail(path, &key, &cache_dir, ffmpeg_exe, probe.duration_secs);
 
         let audio_tracks = probe
             .audio_track_labels
@@ -276,7 +304,7 @@ pub fn scan_clip_folder_with_pending(
             })
             .collect();
 
-        clips.push(ClipInfo {
+        Some(ClipInfo {
             id: key,
             file_name: path
                 .file_name()
@@ -291,8 +319,27 @@ pub fn scan_clip_folder_with_pending(
             fps: probe.fps,
             thumbnail_path: thumb_path.map(|p| p.to_string_lossy().to_string()),
             audio_tracks,
-        });
-    }
+        })
+    };
+
+    // Clips not cached yet cost one ffprobe + one ffmpeg launch each, so describe a few at a time.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = || {
+        let mut found = Vec::new();
+        loop {
+            let position = next.fetch_add(1, Ordering::Relaxed);
+            let Some(entry) = entries.get(position) else {
+                return found;
+            };
+            found.push((position, describe(entry)));
+        }
+    };
+    let mut described: Vec<(usize, Option<ClipInfo>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..entries.len().min(SCAN_WORKERS)).map(|_| s.spawn(worker)).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    described.sort_by_key(|(position, _)| *position);
+    let clips = described.into_iter().filter_map(|(_, clip)| clip).collect();
 
     if !has_unseeded_pending {
         let _ = prune_stale_cache(&cache_dir, &active_ids, SystemTime::now());
@@ -1197,6 +1244,26 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn test_only_old_export_leftovers_are_swept() {
+        let dir = tempdir().unwrap();
+        let names = [
+            ".Clip_a.edit_1.tmp.mp4",
+            ".Rec_a.raw.h264.tmp",
+            "Clip_a.mp4",
+            "my.edit_1.tmp.mp4",
+        ];
+        for name in names {
+            fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let now = SystemTime::now();
+        assert_eq!(remove_stale_clip_temps(dir.path(), now), 0);
+        let later = now + Duration::from_secs(2 * 3600);
+        assert_eq!(remove_stale_clip_temps(dir.path(), later), 1);
+        assert!(!dir.path().join(names[0]).exists());
+        assert!(names[1..].iter().all(|n| dir.path().join(n).exists()));
+    }
+
     #[test]
     fn test_normalize_windows_shell_path_strips_verbatim_prefix() {
         let dir = tempdir().unwrap();

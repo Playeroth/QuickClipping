@@ -293,7 +293,7 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
               />
               <div className="pointer-events-none absolute left-0 top-full z-10 mt-1 flex items-center gap-1 whitespace-nowrap">
                 <span
-                  className={`rounded-[2px] px-1 py-0.5 text-[9px] font-medium ${
+                  className={`rounded-[2px] px-1 py-0.5 text-[11px] font-medium ${
                     isCropping
                       ? "bg-amber-500/95 font-semibold text-zinc-950"
                       : "bg-zinc-900/90 text-violet-200"
@@ -309,7 +309,8 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
                       onToggleCropZoom(idx);
                     }}
                     title={isCropping ? "Done cropping" : "Crop this zoom box"}
-                    className={`flex h-5 w-5 items-center justify-center rounded-[2px] transition ${
+                    aria-label={isCropping ? "Done cropping" : "Crop this zoom box"}
+                    className={`flex h-6 w-6 items-center justify-center rounded-[2px] transition ${
                       isCropping
                         ? "bg-amber-500 text-zinc-950 hover:bg-amber-400"
                         : "bg-zinc-800/90 text-zinc-200 hover:bg-violet-600 hover:text-white"
@@ -324,7 +325,8 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
                       onRemoveZoom(idx);
                     }}
                     title="Remove zoom"
-                    className="flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
+                    aria-label="Remove zoom"
+                    className="flex h-6 w-6 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -369,7 +371,7 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
                   }}
                 />
                 {autoCrop && (
-                  <span className="pointer-events-none absolute left-1 top-1 rounded-[2px] bg-zinc-800/90 px-1 py-0.5 text-[9px] font-medium text-zinc-200">
+                  <span className="pointer-events-none absolute left-1 top-1 rounded-[2px] bg-zinc-800/90 px-1 py-0.5 text-[11px] font-medium text-zinc-200">
                     Auto-Crop
                   </span>
                 )}
@@ -380,7 +382,8 @@ export const RegionOverlayLayer: React.FC<RegionOverlayLayerProps> = ({
                     onRemoveCutout(idx);
                   }}
                   title="Remove cutout"
-                  className="absolute right-1 top-1 z-10 flex h-5 w-5 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
+                  aria-label="Remove cutout"
+                  className="absolute right-1 top-1 z-10 flex h-6 w-6 items-center justify-center rounded-[2px] bg-zinc-800/90 text-zinc-200 hover:bg-red-700 hover:text-white"
                 >
                   <X className="h-3 w-3" />
                 </button>

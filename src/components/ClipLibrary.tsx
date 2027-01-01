@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  Check,
   Circle,
   Copy,
   FolderOpen,
@@ -11,7 +12,6 @@ import {
   Square,
   Trash2,
   TriangleAlert,
-  X,
 } from "lucide-react";
 import {
   getClipPosterUrl,
@@ -20,6 +20,7 @@ import {
   type CaptureStatus,
   type ClipInfo,
 } from "../types/ipc";
+import { formatClipLength } from "../utils/captureQuality";
 import { cx, ui } from "../styles/ui";
 import { prefetchClipAudioPreviews } from "../utils/audioPreviewCache";
 import { Kbd } from "./ui/primitives";
@@ -29,8 +30,6 @@ import {
   formatShortDuration,
   matchesClipQuery,
 } from "../utils/format";
-
-declare const __APP_VERSION__: string;
 
 export interface PreviewCacheEntry {
   timeSecs: number;
@@ -48,20 +47,22 @@ interface ClipLibraryProps {
   pendingClips: PendingClip[];
   loading: boolean;
   status: CaptureStatus | null;
-  notice: string | null;
-  onDismissNotice: () => void;
   settings: AppSettings | null;
   hasCaptureBind: boolean;
   onRefresh: () => void | Promise<unknown>;
   onEditClip: (clip: ClipInfo, preview?: PreviewCacheEntry) => void;
-  onCopyClip: (clip: ClipInfo) => void;
+  /** Resolves to whether the clip really reached the clipboard. */
+  onCopyClip: (clip: ClipInfo) => Promise<boolean>;
   onDeleteClip: (clip: ClipInfo) => void;
   onDeletePendingClip: (pending: PendingClip) => void;
   onRevealClip: (clip: ClipInfo) => void;
   onToggleBuffer: () => void;
   onToggleManualRec: () => void;
-  onOpenSettings: () => void;
+  onOpenSettings: (field?: "clipHotkey" | null) => void;
 }
+
+/** Filter and scroll survive a visit to the editor, which unmounts this screen. */
+const savedView = { query: "", scrollTop: 0 };
 
 const MAX_SAVED_PREVIEW_CLIPS = 25;
 const savedPreviewCache = new Map<string, PreviewCacheEntry>();
@@ -79,13 +80,16 @@ function rememberPreviewState(clipId: string, timeSecs: number, frameDataUrl?: s
   }
 }
 
-function captureVideoFrameToDataUrl(video: HTMLVideoElement | null): string | null {
+function captureVideoFrameToDataUrl(
+  video: HTMLVideoElement | null,
+  maxWidth: number
+): string | null {
   if (!video || video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
     return null;
   }
   try {
     const canvas = document.createElement("canvas");
-    const targetW = Math.min(1280, video.videoWidth);
+    const targetW = Math.min(maxWidth, video.videoWidth);
     const targetH = Math.max(1, Math.round((targetW * video.videoHeight) / video.videoWidth));
     canvas.width = targetW;
     canvas.height = targetH;
@@ -105,8 +109,6 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
   pendingClips,
   loading,
   status,
-  notice,
-  onDismissNotice,
   settings,
   hasCaptureBind,
   onRefresh,
@@ -119,14 +121,36 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
   onToggleManualRec,
   onOpenSettings,
 }) => {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(savedView.query);
+  savedView.query = query;
+  const scrollRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = savedView.scrollTop;
+  }, []);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const hoveredIdRef = useRef<string | null>(null);
   hoveredIdRef.current = hoveredId;
   const leftDuringScrubRef = useRef(false);
   const paintHoverFrameRef = useRef<(() => void) | null>(null);
   const [hoverVideoReady, setHoverVideoReady] = useState(false);
-  const [hoverProgress, setHoverProgress] = useState(0);
+  // Painted straight to the DOM: it changes many times per second while previewing
+  const hoverProgressRef = useRef(0);
+  const progressFillRef = useRef<HTMLDivElement | null>(null);
+  const progressKnobRef = useRef<HTMLDivElement | null>(null);
+  const setHoverProgress = (ratio: number) => {
+    hoverProgressRef.current = ratio;
+    if (progressFillRef.current) progressFillRef.current.style.width = `${ratio * 100}%`;
+    if (progressKnobRef.current) progressKnobRef.current.style.left = `${ratio * 100}%`;
+  };
+  useLayoutEffect(() => {
+    setHoverProgress(hoverProgressRef.current);
+  }, [hoveredId]);
+  // Keeps "5m ago" labels moving while nothing else re-renders the grid
+  const [minute, setMinute] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setMinute((n) => n + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [scrubbingClipId, setScrubbingClipId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -182,7 +206,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
   const endHoverPreview = (clipId: string) => {
     const v = hoverVideoRef.current;
     if (v && Number.isFinite(v.currentTime)) {
-      const frame = captureVideoFrameToDataUrl(v);
+      const frame = captureVideoFrameToDataUrl(v, 640);
       const existing = savedPreviewCache.get(clipId);
       rememberPreviewState(
         clipId,
@@ -349,15 +373,15 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
     };
   }, [hoveredId]);
 
-  const handleCopy = (clip: ClipInfo) => {
-    onCopyClip(clip);
+  const handleCopy = async (clip: ClipInfo) => {
+    if (!(await onCopyClip(clip)) || !mountedRef.current) return;
     setCopiedId(clip.id);
     setTimeout(() => setCopiedId((prev) => (prev === clip.id ? null : prev)), 1500);
   };
 
   const handleOpenEditor = (clip: ClipInfo) => {
     if (hoveredId === clip.id && hoverVideoRef.current) {
-      const frame = captureVideoFrameToDataUrl(hoverVideoRef.current);
+      const frame = captureVideoFrameToDataUrl(hoverVideoRef.current, 1280);
       const t = hoverVideoRef.current.currentTime;
       rememberPreviewState(clip.id, Number.isFinite(t) ? t : 0, frame);
     }
@@ -371,8 +395,240 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
     : status?.noVideoSignal
       ? "No image from your display. Clips saved now will be black. Wake or unlock the screen."
       : (status?.lastError ?? null);
-  // Keep cacheVersion referenced so React re-renders saved preview frames on hover-out
-  void cacheVersion;
+  const captureState: "loading" | "unbound" | "idle" | "recording" | "warning" | "on" = !settings
+    ? "loading"
+    : isRecording
+      ? "recording"
+      : !hasCaptureBind
+        ? "unbound"
+        : !isBuffering
+          ? "idle"
+          : captureWarning
+            ? "warning"
+            : "on";
+  const filtering = query.trim() !== "";
+  const clipLength = formatClipLength(settings?.replayBufferSecs ?? 0);
+
+  // The status poll re-renders this screen every second while buffering; the grid only has to
+  // follow its own inputs. The callbacks from App only touch refs and state setters.
+  const clipCards = useMemo(
+    () =>
+      filtered.map((clip) => {
+        const isHovered = hoveredId === clip.id;
+        const cached = savedPreviewCache.get(clip.id);
+        const displayThumb = getClipPosterUrl(clip, cached?.frameDataUrl);
+
+        return (
+          <div key={clip.id} className={cx("group flex flex-col overflow-hidden", ui.card.clip)}>
+            {/* Thumbnail / Hover Auto-Play Preview with Grabbable Progress Bar */}
+            <div
+              onMouseEnter={() => {
+                prefetchClipAudioPreviews(clip);
+                const saved = savedPreviewCache.get(clip.id)?.timeSecs ?? 0;
+                const initialRatio =
+                  clip.durationSecs > 0
+                    ? Math.max(0, Math.min(1, saved / clip.durationSecs))
+                    : 0;
+                leftDuringScrubRef.current = false;
+                pendingInitialSeekRef.current = saved > 0.05;
+                setHoverVideoReady(false);
+                setHoveredId(clip.id);
+                setHoverProgress(initialRatio);
+              }}
+              onMouseLeave={() => {
+                if (scrubbingClipId === clip.id) {
+                  leftDuringScrubRef.current = true;
+                } else {
+                  endHoverPreview(clip.id);
+                }
+              }}
+              onClick={() => {
+                if (suppressNextClickRef.current) {
+                  suppressNextClickRef.current = false;
+                  return;
+                }
+                handleOpenEditor(clip);
+              }}
+              className="relative aspect-video w-full cursor-pointer overflow-hidden bg-black"
+            >
+              {displayThumb && (
+                <img
+                  src={displayThumb}
+                  alt={clip.fileName}
+                  loading="lazy"
+                  className="h-full w-full object-cover"
+                />
+              )}
+
+              {isHovered && (
+                <>
+                  <canvas
+                    ref={hoverCanvasRef}
+                    className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-100 ${
+                      hoverVideoReady ? "opacity-100" : "opacity-0"
+                    }`}
+                  />
+                  <video
+                    ref={hoverVideoRef}
+                    src={mediaUrl(clip.path, clip.id)}
+                    crossOrigin="anonymous"
+                    autoPlay
+                    loop
+                    playsInline
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      v.muted = false;
+                      v.volume = 1;
+                      v.play().catch(() => {
+                        // Fallback to muted autoplay if WebView2 requires a prior user gesture
+                        v.muted = true;
+                        v.play().catch(() => {});
+                      });
+                      const saved = savedPreviewCache.get(clip.id)?.timeSecs;
+                      const dur =
+                        Number.isFinite(v.duration) && v.duration > 0
+                          ? v.duration
+                          : clip.durationSecs;
+                      if (saved && saved > 0.05 && dur > 0) {
+                        const clamped = Math.min(saved, Math.max(0, dur - 0.05));
+                        v.currentTime = clamped;
+                        setHoverProgress(Math.max(0, Math.min(1, clamped / dur)));
+                      } else {
+                        pendingInitialSeekRef.current = false;
+                      }
+                    }}
+                    onSeeked={() => {
+                      pendingInitialSeekRef.current = false;
+                      paintHoverFrameRef.current?.();
+                    }}
+                    onTimeUpdate={(e) => {
+                      if (scrubbingClipId === clip.id) return;
+                      const v = e.currentTarget;
+                      const dur =
+                        Number.isFinite(v.duration) && v.duration > 0
+                          ? v.duration
+                          : clip.durationSecs;
+                      if (dur > 0) {
+                        rememberPreviewState(clip.id, v.currentTime);
+                        setHoverProgress(Math.max(0, Math.min(1, v.currentTime / dur)));
+                      }
+                    }}
+                    className="pointer-events-none absolute h-px w-px opacity-0"
+                  />
+                </>
+              )}
+
+              {/* Duration & Resolution Badges */}
+              <div className={cx(ui.badge.overlay, "absolute bottom-4 right-2 text-[11px] text-zinc-100")}>
+                {formatShortDuration(clip.durationSecs)}
+              </div>
+              <div className={cx(ui.badge.overlay, "absolute left-2 top-2 text-[11px] text-zinc-300")}>
+                {clip.height}p{Math.round(clip.fps)}
+              </div>
+
+              {/* Grabbable Playback Progress Bar */}
+              {isHovered && (
+                <div
+                  ref={scrubBarRef}
+                  onClick={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    suppressNextClickRef.current = true;
+                    leftDuringScrubRef.current = false;
+                    if (hoverVideoRef.current && !hoverVideoRef.current.paused) {
+                      hoverVideoRef.current.pause();
+                    }
+                    setScrubbingClipId(clip.id);
+                    seekHoverVideo(clip.id, e.clientX, clip.durationSecs);
+                  }}
+                  title="Scrub"
+                  className="group/scrub absolute inset-x-0 bottom-0 z-10 flex h-5 cursor-ew-resize items-end bg-gradient-to-t from-black/75 to-transparent px-0 pb-0"
+                >
+                  <div className="relative h-1.5 w-full bg-zinc-700/80 transition-all group-hover/scrub:h-2">
+                    <div ref={progressFillRef} className="h-full bg-zinc-200" />
+                    <div
+                      ref={progressKnobRef}
+                      className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-chip bg-white shadow ring-1 ring-zinc-900"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Card Info & 1-Click Actions */}
+            <div className="flex flex-col gap-2 p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p
+                    className="truncate text-xs font-medium text-zinc-100"
+                    title={clip.fileName}
+                  >
+                    {clip.fileName}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-zinc-400">
+                    {formatRelativeDate(clip.createdMs)} • {formatDecimalMb(clip.sizeBytes)}
+                    {clip.audioTracks.length > 1 ? ` • ${clip.audioTracks.length} audio tracks` : ""}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 pt-0.5">
+                <button
+                  onClick={() => {
+                    if (suppressNextClickRef.current) {
+                      suppressNextClickRef.current = false;
+                      return;
+                    }
+                    handleOpenEditor(clip);
+                  }}
+                  className={cx(
+                    ui.button.primary,
+                    "flex flex-1 items-center justify-center gap-1.5 py-1.5 text-xs font-medium"
+                  )}
+                >
+                  <Scissors className="h-3.5 w-3.5" />
+                  Quick Edit
+                </button>
+
+                <button
+                  onClick={() => handleCopy(clip)}
+                  className={ui.button.icon}
+                  title={copiedId === clip.id ? "Copied" : "Copy"}
+                  aria-label={copiedId === clip.id ? "Copied" : `Copy ${clip.fileName}`}
+                >
+                  {copiedId === clip.id ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
+                </button>
+
+                <button
+                  onClick={() => onRevealClip(clip)}
+                  className={ui.button.icon}
+                  title="Folder Location"
+                  aria-label={`Show ${clip.fileName} in folder`}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                </button>
+
+                <button
+                  onClick={() => onDeleteClip(clip)}
+                  className={ui.button.iconDanger}
+                  title="Move to Recycle Bin (Ctrl+Z to undo)"
+                  aria-label={`Move ${clip.fileName} to Recycle Bin`}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      }),
+    [filtered, hoveredId, hoverVideoReady, scrubbingClipId, copiedId, cacheVersion, minute]
+  );
 
   return (
     <div className="flex h-full flex-col bg-zinc-950 text-zinc-100">
@@ -381,31 +637,35 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
         <div className="flex items-center gap-3">
           <div>
             <h1 className="text-sm font-semibold tracking-tight text-zinc-100">QuickClipping</h1>
-            <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+            <div className="flex items-center gap-2 text-xs tabular-nums text-zinc-400">
               <span className="flex items-center gap-1.5">
                 <span
                   className={cx(
                     "h-2 w-2 rounded-chip",
-                    !hasCaptureBind
-                      ? "bg-red-500"
-                      : isRecording
-                        ? "animate-pulse bg-red-500"
-                        : isBuffering
-                          ? captureWarning
-                            ? "bg-amber-400"
-                            : "bg-emerald-500"
-                          : "bg-zinc-600"
+                    {
+                      loading: "bg-zinc-600",
+                      unbound: "bg-red-500",
+                      idle: "bg-amber-400",
+                      recording: "animate-pulse bg-red-500",
+                      warning: "bg-amber-400",
+                      on: "bg-emerald-500",
+                    }[captureState]
                   )}
                 />
-                {!hasCaptureBind
-                  ? "Buffer Off"
-                  : isRecording
-                    ? `Recording ${formatShortDuration(status?.manualRecordingSecs ?? 0)}`
-                    : isBuffering
-                      ? `RAM Buffer ${Math.round(status?.bufferedSecs ?? 0)}s (${(
-                          status?.bufferedMb ?? 0
-                        ).toFixed(0)} MB)`
-                      : "Capture Paused"}
+                {
+                  {
+                    loading: "Starting...",
+                    unbound: "Not recording: no hotkey set",
+                    idle: "Buffer off: Save Clip won't work",
+                    recording: `Recording ${formatShortDuration(status?.manualRecordingSecs ?? 0)}`,
+                    warning: status?.noVideoSignal
+                      ? "Buffering, no image"
+                      : "Buffering with a problem",
+                    on: `Buffering last ${Math.round(status?.bufferedSecs ?? 0)}s (${(
+                      status?.bufferedMb ?? 0
+                    ).toFixed(0)} MB)`,
+                  }[captureState]
+                }
               </span>
             </div>
           </div>
@@ -429,37 +689,40 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
             ) : (
               <Circle className="h-3.5 w-3.5 text-red-400" />
             )}
-            {isRecording ? "Stop Rec" : "Record"}
+            {isRecording ? "Stop Recording" : "Record"}
           </button>
 
-          <div className="flex flex-col items-center">
-            <button
-              onClick={onToggleBuffer}
-              className={cx(
-                "flex items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs font-medium transition",
-                !hasCaptureBind
-                  ? "bg-zinc-800 text-red-400 hover:bg-zinc-700"
-                  : isBuffering
-                    ? "bg-emerald-950/70 text-emerald-300 hover:bg-emerald-900/60"
-                    : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
-              )}
-              title={
-                hasCaptureBind
-                  ? "Toggle background RAM Replay Buffer"
-                  : "Set a hotkey in Settings to enable the RAM Replay Buffer"
-              }
-            >
-              <Radio className="h-3.5 w-3.5" />
-              {!hasCaptureBind ? "Buffer Off" : isBuffering ? "Buffer On" : "Start Buffer"}
-            </button>
-            {!hasCaptureBind && (
-              <span className="mt-0.5 text-[10px] font-medium leading-none text-red-400">
-                no bind
-              </span>
+          <button
+            onClick={onToggleBuffer}
+            disabled={!settings}
+            className={cx(
+              "flex items-center gap-1.5 rounded-control px-2.5 py-1.5 text-xs font-medium transition",
+              !hasCaptureBind || !isBuffering
+                ? "bg-zinc-800 text-zinc-200 hover:bg-zinc-700"
+                : captureWarning
+                  ? "bg-amber-950/70 text-amber-200 hover:bg-amber-900/60"
+                  : "bg-emerald-950/70 text-emerald-300 hover:bg-emerald-900/60"
             )}
-          </div>
+            title={
+              hasCaptureBind
+                ? "Start or stop the replay buffer"
+                : "Set a hotkey to enable the replay buffer"
+            }
+          >
+            <Radio className="h-3.5 w-3.5" />
+            {settings && !hasCaptureBind
+              ? "Set Hotkey"
+              : isBuffering
+                ? "Stop Buffer"
+                : "Start Buffer"}
+          </button>
 
-          <button onClick={onOpenSettings} className={ui.button.icon} title="Settings">
+          <button
+            onClick={() => onOpenSettings()}
+            className={ui.button.icon}
+            title="Settings"
+            aria-label="Settings"
+          >
             <Settings className="h-4 w-4" />
           </button>
         </div>
@@ -471,25 +734,17 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
           <span className="min-w-0 flex-1">{captureWarning}</span>
         </div>
       )}
-      {notice && (
-        <div role="alert" className={ui.banner.error}>
-          <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
-          <span className="min-w-0 flex-1">{notice}</span>
-          <button onClick={onDismissNotice} className={ui.button.iconGhost} aria-label="Dismiss">
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
 
       {/* Search & Folder Toolbar */}
       <div className="flex items-center justify-between gap-3 px-5 py-3">
         <div className="relative max-w-sm flex-1">
-          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter clips... (e.g. 18 12 or 1812)"
+            aria-label="Filter clips"
             className={cx(ui.input.search, "w-full py-1.5 pl-8 pr-3 text-xs")}
           />
         </div>
@@ -498,7 +753,9 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
           <span className="truncate max-w-xs" title={settings?.clipFolder}>
             {settings?.clipFolder ?? ""}
           </span>
-          <span>• {filtered.length} clips</span>
+          <span>
+            • {filtered.length} {filtered.length === 1 ? "clip" : "clips"}
+          </span>
           <button
             onClick={handleRefresh}
             disabled={refreshing || loading}
@@ -511,23 +768,45 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
       </div>
 
       {/* Fast Clip Grid (Single Active Hover Video Element + 25-Clip RAM Frame/Time Cache) */}
-      <main className="flex-1 overflow-y-auto px-5 pb-6">
+      <main
+        ref={scrollRef}
+        onScroll={(e) => {
+          savedView.scrollTop = e.currentTarget.scrollTop;
+        }}
+        className="flex-1 overflow-y-auto px-5 pb-6"
+      >
         {filtered.length === 0 && pendingClips.length === 0 ? (
           <div className="flex h-64 flex-col items-center justify-center rounded-panel border border-dashed border-zinc-800 bg-zinc-900/40 text-center">
             <Scissors className="h-8 w-8 text-zinc-600" />
-            <p className="mt-3 text-sm font-medium text-zinc-300">{query.trim() ? "No clips match your filter" : "No clips yet"}</p>
-            <p className="mt-1 text-xs text-zinc-500">
-              {query.trim() ? (
-                <>Try another name or clear the filter.</>
-              ) : settings?.clipHotkey ? (
-                <>
-                  Press <Kbd>{settings.clipHotkey}</Kbd> anytime to save your last{" "}
-                  {settings.replayBufferSecs}s from RAM, or click Record.
-                </>
-              ) : (
-                <>Open Settings to bind a Save Clip hotkey, or click Record to capture manually.</>
-              )}
+            <p className="mt-3 text-sm font-medium text-zinc-300">
+              {filtering
+                ? "No clips match your filter"
+                : !settings || (loading && clips.length === 0)
+                  ? "Loading clips..."
+                  : settings.clipHotkey
+                    ? "No clips yet"
+                    : "Set a hotkey to start clipping"}
             </p>
+            {filtering ? (
+              <p className="mt-1 text-xs text-zinc-400">Try another name or clear the filter.</p>
+            ) : !settings || (loading && clips.length === 0) ? null : settings.clipHotkey ? (
+              <p className="mt-1 text-xs text-zinc-400">
+                {isBuffering ? "Press " : "Start the buffer, then press "}
+                <Kbd>{settings.clipHotkey}</Kbd> to save your last {clipLength}.
+              </p>
+            ) : (
+              <>
+                <p className="mt-1 text-xs text-zinc-400">
+                  QuickClipping keeps the last {clipLength} in RAM. Your hotkey saves it.
+                </p>
+                <button
+                  onClick={() => onOpenSettings("clipHotkey")}
+                  className={cx(ui.button.primary, "mt-3 px-3 py-1.5 text-xs font-medium")}
+                >
+                  Set Save Clip Hotkey
+                </button>
+              </>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
@@ -545,7 +824,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                     <p className="truncate text-xs font-medium text-zinc-300">
                       Preparing clip...
                     </p>
-                    <p className="mt-0.5 text-[11px] text-zinc-500">
+                    <p className="mt-0.5 text-[11px] text-zinc-400">
                       Reserving slot • loading preview
                     </p>
                   </div>
@@ -582,222 +861,10 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
                 </div>
               </div>
             ))}
-            {filtered.map((clip) => {
-              const isHovered = hoveredId === clip.id;
-              const cached = savedPreviewCache.get(clip.id);
-              const displayThumb = getClipPosterUrl(clip, cached?.frameDataUrl);
-
-              return (
-                <div key={clip.id} className={cx("group flex flex-col overflow-hidden", ui.card.clip)}>
-                  {/* Thumbnail / Hover Auto-Play Preview with Grabbable Progress Bar */}
-                  <div
-                    onMouseEnter={() => {
-                      prefetchClipAudioPreviews(clip);
-                      const saved = savedPreviewCache.get(clip.id)?.timeSecs ?? 0;
-                      const initialRatio =
-                        clip.durationSecs > 0
-                          ? Math.max(0, Math.min(1, saved / clip.durationSecs))
-                          : 0;
-                      leftDuringScrubRef.current = false;
-                      pendingInitialSeekRef.current = saved > 0.05;
-                      setHoverVideoReady(false);
-                      setHoveredId(clip.id);
-                      setHoverProgress(initialRatio);
-                    }}
-                    onMouseLeave={() => {
-                      if (scrubbingClipId === clip.id) {
-                        leftDuringScrubRef.current = true;
-                      } else {
-                        endHoverPreview(clip.id);
-                      }
-                    }}
-                    onClick={() => {
-                      if (suppressNextClickRef.current) {
-                        suppressNextClickRef.current = false;
-                        return;
-                      }
-                      handleOpenEditor(clip);
-                    }}
-                    className="relative aspect-video w-full cursor-pointer overflow-hidden bg-black"
-                  >
-                    {displayThumb && (
-                      <img
-                        src={displayThumb}
-                        alt={clip.fileName}
-                        loading="lazy"
-                        className="h-full w-full object-cover"
-                      />
-                    )}
-
-                    {isHovered && (
-                      <>
-                        <canvas
-                          ref={hoverCanvasRef}
-                          className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-100 ${
-                            hoverVideoReady ? "opacity-100" : "opacity-0"
-                          }`}
-                        />
-                        <video
-                          ref={hoverVideoRef}
-                          src={mediaUrl(clip.path, clip.id)}
-                          crossOrigin="anonymous"
-                          autoPlay
-                          loop
-                          playsInline
-                          onLoadedMetadata={(e) => {
-                            const v = e.currentTarget;
-                            v.muted = false;
-                            v.volume = 1;
-                            v.play().catch(() => {
-                              // Fallback to muted autoplay if WebView2 requires a prior user gesture
-                              v.muted = true;
-                              v.play().catch(() => {});
-                            });
-                            const saved = savedPreviewCache.get(clip.id)?.timeSecs;
-                            const dur =
-                              Number.isFinite(v.duration) && v.duration > 0
-                                ? v.duration
-                                : clip.durationSecs;
-                            if (saved && saved > 0.05 && dur > 0) {
-                              const clamped = Math.min(saved, Math.max(0, dur - 0.05));
-                              v.currentTime = clamped;
-                              setHoverProgress(Math.max(0, Math.min(1, clamped / dur)));
-                            } else {
-                              pendingInitialSeekRef.current = false;
-                            }
-                          }}
-                          onSeeked={() => {
-                            pendingInitialSeekRef.current = false;
-                            paintHoverFrameRef.current?.();
-                          }}
-                          onTimeUpdate={(e) => {
-                            if (scrubbingClipId === clip.id) return;
-                            const v = e.currentTarget;
-                            const dur =
-                              Number.isFinite(v.duration) && v.duration > 0
-                                ? v.duration
-                                : clip.durationSecs;
-                            if (dur > 0) {
-                              rememberPreviewState(clip.id, v.currentTime);
-                              setHoverProgress(Math.max(0, Math.min(1, v.currentTime / dur)));
-                            }
-                          }}
-                          className="pointer-events-none absolute h-px w-px opacity-0"
-                        />
-                      </>
-                    )}
-
-                    {/* Duration & Resolution Badges */}
-                    <div className={cx(ui.badge.overlay, "absolute bottom-4 right-2 text-[11px] text-zinc-100")}>
-                      {formatShortDuration(clip.durationSecs)}
-                    </div>
-                    <div className={cx(ui.badge.overlay, "absolute left-2 top-2 text-[10px] text-zinc-300")}>
-                      {clip.height}p{Math.round(clip.fps)}
-                    </div>
-
-                    {/* Grabbable Playback Progress Bar */}
-                    {isHovered && (
-                      <div
-                        ref={scrubBarRef}
-                        onClick={(e) => e.stopPropagation()}
-                        onMouseDown={(e) => {
-                          if (e.button !== 0) return;
-                          e.preventDefault();
-                          e.stopPropagation();
-                          suppressNextClickRef.current = true;
-                          leftDuringScrubRef.current = false;
-                          if (hoverVideoRef.current && !hoverVideoRef.current.paused) {
-                            hoverVideoRef.current.pause();
-                          }
-                          setScrubbingClipId(clip.id);
-                          seekHoverVideo(clip.id, e.clientX, clip.durationSecs);
-                        }}
-                        title="Scrub"
-                        className="group/scrub absolute inset-x-0 bottom-0 z-10 flex h-5 cursor-ew-resize items-end bg-gradient-to-t from-black/75 to-transparent px-0 pb-0"
-                      >
-                        <div className="relative h-1.5 w-full bg-zinc-700/80 transition-all group-hover/scrub:h-2">
-                          <div
-                            className="h-full bg-zinc-200"
-                            style={{ width: `${hoverProgress * 100}%` }}
-                          />
-                          <div
-                            style={{ left: `${hoverProgress * 100}%` }}
-                            className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-chip bg-white shadow ring-1 ring-zinc-900"
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Card Info & 1-Click Actions */}
-                  <div className="flex flex-col gap-2 p-3">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <p
-                          className="truncate text-xs font-medium text-zinc-100"
-                          title={clip.fileName}
-                        >
-                          {clip.fileName}
-                        </p>
-                        <p className="mt-0.5 text-[11px] text-zinc-400">
-                          {formatRelativeDate(clip.createdMs)} • {formatDecimalMb(clip.sizeBytes)}
-                          {clip.audioTracks.length > 1 ? ` • ${clip.audioTracks.length} audio tracks` : ""}
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 pt-0.5">
-                      <button
-                        onClick={() => {
-                          if (suppressNextClickRef.current) {
-                            suppressNextClickRef.current = false;
-                            return;
-                          }
-                          handleOpenEditor(clip);
-                        }}
-                        className={cx(
-                          ui.button.primary,
-                          "flex flex-1 items-center justify-center gap-1.5 py-1.5 text-xs font-medium"
-                        )}
-                      >
-                        <Scissors className="h-3.5 w-3.5" />
-                        Quick Edit
-                      </button>
-
-                      <button
-                        onClick={() => handleCopy(clip)}
-                        className={ui.button.icon}
-                        title="Copy"
-                      >
-                        <Copy className={`h-3.5 w-3.5 ${copiedId === clip.id ? "text-emerald-400" : ""}`} />
-                      </button>
-
-                      <button
-                        onClick={() => onRevealClip(clip)}
-                        className={ui.button.icon}
-                        title="Folder Location"
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                      </button>
-
-                      <button
-                        onClick={() => onDeleteClip(clip)}
-                        className={ui.button.iconDanger}
-                        title="Move to Recycle Bin"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
+            {clipCards}
           </div>
         )}
       </main>
-      <div className="pointer-events-none fixed bottom-1.5 right-3 select-none font-mono text-[10px] text-zinc-600">
-        {typeof __APP_VERSION__ !== "undefined" ? __APP_VERSION__ : "v0.1.0"}
-      </div>
     </div>
   );
 };
