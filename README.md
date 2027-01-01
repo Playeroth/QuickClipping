@@ -65,7 +65,7 @@ pnpm test
 pnpm test:rust
 ```
 
-`pnpm test:rust` runs `cargo test --lib --manifest-path src-tauri/Cargo.toml`. You can also verify driver compatibility with `pnpm check:nvenc`.
+`pnpm test:rust` runs `cargo test --lib --manifest-path src-tauri/Cargo.toml`. These tests need an NVIDIA GPU and the sidecars from `pnpm fetch-ffmpeg`. You can also verify driver compatibility with `pnpm check:nvenc` (requires Python).
 
 ## License
 

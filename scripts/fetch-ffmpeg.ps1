@@ -9,7 +9,11 @@ $TargetTriple = "x86_64-pc-windows-msvc"
 $FfmpegOut = Join-Path $BinDir "ffmpeg-$TargetTriple.exe"
 $FfprobeOut = Join-Path $BinDir "ffprobe-$TargetTriple.exe"
 
-if ((Test-Path $FfmpegOut) -and (Test-Path $FfprobeOut)) {
+# Remembers which build is installed, so a new pinned version replaces the old binaries
+$StampFile = Join-Path $BinDir "ffmpeg.sha256"
+$InstalledSha256 = if (Test-Path $StampFile) { (Get-Content $StampFile -Raw).Trim() } else { "" }
+
+if ((Test-Path $FfmpegOut) -and (Test-Path $FfprobeOut) -and ($InstalledSha256 -eq $ExpectedSha256)) {
     Write-Host "FFmpeg sidecar binaries already present in $BinDir"
     exit 0
 }
@@ -43,6 +47,7 @@ try {
 
     Copy-Item -Path $FfmpegSrc.FullName -Destination $FfmpegOut -Force
     Copy-Item -Path $FfprobeSrc.FullName -Destination $FfprobeOut -Force
+    Set-Content -Path $StampFile -Value $ExpectedSha256 -Encoding ascii
     Write-Host "Installed FFmpeg sidecars to $BinDir"
 } finally {
     if (Test-Path $TempDir) {
