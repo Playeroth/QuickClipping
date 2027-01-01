@@ -650,7 +650,7 @@ pub fn ensure_timeline_filmstrip(
     };
     fs::create_dir_all(cache_dir)?;
     let count = frame_count.clamp(6, 30);
-    let strip_path = cache_dir.join(format!("{safe_id}_strip_{count}_v2.jpg"));
+    let strip_path = cache_dir.join(format!("{safe_id}_strip_{count}_v3.jpg"));
     if is_non_empty_file(&strip_path) {
         return Ok(strip_path);
     }
@@ -663,9 +663,9 @@ pub fn ensure_timeline_filmstrip(
 
         let dur = duration_secs.max(0.5);
         let fps = (count as f64) / dur;
-        let tmp_path = unique_cache_temp_path(cache_dir, &format!("{safe_id}_strip_{count}_v2"), "jpg");
+        let tmp_path = unique_cache_temp_path(cache_dir, &format!("{safe_id}_strip_{count}_v3"), "jpg");
         let vf = format!(
-            "fps={fps:.5}:round=near,scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={count}x1"
+            "fps={fps:.5}:round=near,tpad=stop={count}:stop_mode=clone,scale=160:90:force_original_aspect_ratio=increase,crop=160:90,tile={count}x1"
         );
 
         let mut cmd = hidden_command(ffmpeg_exe);
