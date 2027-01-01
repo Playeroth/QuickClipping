@@ -393,7 +393,7 @@ export const ClipLibrary: React.FC<ClipLibraryProps> = ({
   const captureWarning = !isBuffering
     ? null
     : status?.noVideoSignal
-      ? "No image from your display. Clips saved now will be black. Wake or unlock the screen."
+      ? "No image from your monitor. Clips saved now will be black. Check that it is connected, on and unlocked."
       : (status?.lastError ?? null);
   const captureState:
     | "loading"

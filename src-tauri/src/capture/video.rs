@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::CaptureSource;
+use super::monitors::View;
 
 /// Optional file sink used during manual recording in zero-copy NVENC mode.
 #[cfg(windows)]
@@ -67,12 +67,12 @@ impl SignalMonitor {
 /// (`nvEncodeAPI64.dll`) -> `H264GopRingBuffer`. Zero raw-frame RAM copies and zero FFmpeg processes.
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-pub fn run_video_nvenc_loop(
+pub(crate) fn run_video_nvenc_loop(
     target_width: u32,
     target_height: u32,
     target_fps: u32,
     quality: super::nvenc::EncodeQuality,
-    source: CaptureSource,
+    view: View,
     capture_cursor: bool,
     h264_ring: Arc<Mutex<super::ring_buffer::H264GopRingBuffer>>,
     audio_rings: Vec<Arc<Mutex<super::pcm_ring::PcmRingBuffer>>>,
@@ -135,7 +135,7 @@ pub fn run_video_nvenc_loop(
                 target_width,
                 target_height,
                 false,
-                source,
+                &view,
                 capture_cursor,
             ) {
                 Ok(cap) => {
@@ -339,12 +339,12 @@ fn sleep_unless_stopped(mut remaining_ms: u64, stop_flag: &AtomicBool) {
 /// into Windows Named Pipe 0 (`pipe_name`).
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
-pub fn run_video_pipe_writer(
+pub(crate) fn run_video_pipe_writer(
     pipe_name: String,
     target_width: u32,
     target_height: u32,
     target_fps: u32,
-    source: CaptureSource,
+    view: View,
     capture_cursor: bool,
     waiting_for_game: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -370,7 +370,7 @@ pub fn run_video_pipe_writer(
             target_width,
             target_height,
             true,
-            source,
+            &view,
             capture_cursor,
         )
         .ok()
@@ -453,9 +453,10 @@ enum DuplicationError {
 struct D3d11DuplicationCapturer {
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-    /// Whole-display source; `None` when only the game window is captured through `game`.
+    /// Older way to capture a monitor, for when `monitors` is not available.
     duplication: Option<windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication>,
     game: Option<super::game::GameCapture>,
+    monitors: Option<super::monitors::MonitorCapture>,
     video_device: windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice,
     video_context: windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
     processor: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
@@ -491,7 +492,11 @@ pub(crate) fn choose_primary_output(coords: &[(i32, i32, i32, i32)]) -> Option<u
 }
 
 #[cfg(windows)]
-unsafe fn find_primary_adapter_and_output() -> Option<(
+const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Finds a monitor by device name, or the primary one when `name` is `None`.
+#[cfg(windows)]
+unsafe fn find_adapter_and_output(name: Option<&str>) -> Option<(
     windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
     windows::Win32::Graphics::Dxgi::IDXGIOutput1,
 )> {
@@ -508,7 +513,10 @@ unsafe fn find_primary_adapter_and_output() -> Option<(
         while let Ok(output) = adapter.EnumOutputs(oi) {
             if let Ok(output1) = output.cast::<IDXGIOutput1>() {
                 if let Ok(desc) = output1.GetDesc() {
-                    if desc.AttachedToDesktop.as_bool() {
+                    let len = desc.DeviceName.iter().position(|c| *c == 0).unwrap_or(0);
+                    let wanted = name
+                        .is_none_or(|n| n == String::from_utf16_lossy(&desc.DeviceName[..len]));
+                    if wanted && desc.AttachedToDesktop.as_bool() {
                         let r = desc.DesktopCoordinates;
                         coords.push((r.left, r.top, r.right, r.bottom));
                         candidates.push((adapter.clone(), output1));
@@ -530,7 +538,7 @@ impl D3d11DuplicationCapturer {
         target_width: u32,
         target_height: u32,
         with_staging: bool,
-        source: CaptureSource,
+        view: &View,
         capture_cursor: bool,
     ) -> Result<Self, ()> {
         use windows::core::Interface;
@@ -546,7 +554,25 @@ impl D3d11DuplicationCapturer {
             let mut context = None;
             let mut chosen_output: Option<IDXGIOutput1> = None;
 
-            if let Some((adapter, output1)) = find_primary_adapter_and_output() {
+            let monitor = match view {
+                View::Monitor(id) => id.as_deref(),
+                View::Game | View::AllMonitors => None,
+            };
+            let mut found = find_adapter_and_output(monitor);
+            if monitor.is_some() && found.is_none() {
+                // The chosen monitor is not connected: never record another one in its place
+                return Err(());
+            }
+            // A monitor plugged into the motherboard is still encoded by the NVIDIA card
+            let is_nvidia = |adapter: &windows::Win32::Graphics::Dxgi::IDXGIAdapter1| {
+                adapter.GetDesc1().is_ok_and(|d| d.VendorId == NVIDIA_VENDOR_ID)
+            };
+            if monitor.is_some() && found.as_ref().is_some_and(|(a, _)| !is_nvidia(a)) {
+                if let Some(main) = find_adapter_and_output(None).filter(|(a, _)| is_nvidia(a)) {
+                    found = Some(main);
+                }
+            }
+            if let Some((adapter, output1)) = found {
                 let adapter_base: windows::Win32::Graphics::Dxgi::IDXGIAdapter =
                     adapter.cast().map_err(|_| ())?;
                 if D3D11CreateDevice(
@@ -586,10 +612,28 @@ impl D3d11DuplicationCapturer {
             if let Ok(mt) = device.cast::<ID3D11Multithread>() {
                 let _ = mt.SetMultithreadProtected(true);
             }
-            let (duplication, game, src_w, src_h) = if source == CaptureSource::Game {
-                let game =
-                    super::game::GameCapture::new(&device, capture_cursor).map_err(|_| ())?;
-                (None, Some(game), target_width, target_height)
+            let mut game = None;
+            let mut monitors = None;
+            match view {
+                View::Game => {
+                    game = Some(
+                        super::game::GameCapture::new(&device, capture_cursor).map_err(|_| ())?,
+                    );
+                }
+                View::Monitor(_) | View::AllMonitors => {
+                    let capture =
+                        super::monitors::MonitorCapture::new(&device, view, capture_cursor);
+                    match (capture, view) {
+                        (Ok(capture), _) => monitors = Some(capture),
+                        // Older Windows: the main monitor can still be captured the older way
+                        (Err(_), View::Monitor(None)) => {}
+                        (Err(_), _) => return Err(()),
+                    }
+                }
+            }
+            let use_duplication = game.is_none() && monitors.is_none();
+            let (duplication, src_w, src_h) = if !use_duplication {
+                (None, target_width, target_height)
             } else {
                 let output1 = match chosen_output {
                     Some(o) => o,
@@ -605,7 +649,6 @@ impl D3d11DuplicationCapturer {
                 let duplication = output1.DuplicateOutput(&device).map_err(|_| ())?;
                 (
                     Some(duplication),
-                    None,
                     (r.right - r.left).max(1) as u32,
                     (r.bottom - r.top).max(1) as u32,
                 )
@@ -679,8 +722,8 @@ impl D3d11DuplicationCapturer {
 
             // Clean VRAM copy of the desktop BGRA frame for zero-copy GPU cursor re-compositing
             // (prevents cursor ghost trails when the cursor moves over a static desktop).
-            // The game's texture is created with the first picture, when its size is known.
-            let (desktop_bgra_tex, desktop_in_view) = if !with_staging && game.is_none() {
+            // Other sources create their texture with the first picture, when its size is known.
+            let (desktop_bgra_tex, desktop_in_view) = if !with_staging && use_duplication {
                 let bgra_desc = D3D11_TEXTURE2D_DESC {
                     Width: src_w,
                     Height: src_h,
@@ -745,6 +788,7 @@ impl D3d11DuplicationCapturer {
                 context,
                 duplication,
                 game,
+                monitors,
                 video_device,
                 video_context,
                 processor,
@@ -773,84 +817,107 @@ impl D3d11DuplicationCapturer {
         self.game.as_ref().is_some_and(|g| !g.has_game())
     }
 
-    /// Copies the newest game picture (without title bar and borders) into `desktop_bgra_tex`.
-    /// Returns `true` when there is a new picture to encode.
-    fn acquire_game_frame(&mut self) -> bool {
-        use windows::Win32::Graphics::Direct3D11::*;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-
-        let Some(game) = self.game.as_mut() else {
-            return false;
-        };
-        if game.follow_game() {
-            self.has_desktop_frame = false;
-        }
-        let Some(frame) = game.next_frame() else {
-            return false;
-        };
-        let w = frame.area.right - frame.area.left;
-        let h = frame.area.bottom - frame.area.top;
-
-        unsafe {
-            if self.desktop_bgra_tex.is_none() || (self.src_width, self.src_height) != (w, h) {
-                let desc = D3D11_TEXTURE2D_DESC {
-                    Width: w,
-                    Height: h,
-                    MipLevels: 1,
-                    ArraySize: 1,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: 0,
-                    CPUAccessFlags: 0,
-                    MiscFlags: 0,
-                };
-                let mut tex = None;
-                let _ = self.device.CreateTexture2D(&desc, None, Some(&mut tex));
-                let Some(tex) = tex else { return false };
-                let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_VPIV {
-                            MipSlice: 0,
-                            ArraySlice: 0,
-                        },
-                    },
-                };
-                let mut view = None;
-                let _ = self.video_device.CreateVideoProcessorInputView(
-                    &tex,
-                    &self.processor_enum,
-                    &view_desc,
-                    Some(&mut view),
-                );
-                let Some(view) = view else { return false };
-                self.desktop_bgra_tex = Some(tex);
-                self.desktop_in_view = Some(view);
-                self.src_width = w;
-                self.src_height = h;
-                self.place_game_picture();
+    /// Copies what the game window or the monitors drew since the last call into
+    /// `desktop_bgra_tex`. Returns `true` when there is a new picture to encode.
+    fn acquire_wgc(&mut self) -> Result<bool, DuplicationError> {
+        let (size, frames) = if let Some(monitors) = self.monitors.as_mut() {
+            if monitors.layout_changed() {
+                return Err(DuplicationError::AccessLost);
             }
-            if let Some(ref dst) = self.desktop_bgra_tex {
-                self.context.CopySubresourceRegion(
-                    dst,
-                    0,
-                    0,
-                    0,
-                    0,
-                    &frame.texture,
-                    0,
-                    Some(&frame.area),
-                );
+            (monitors.size(), monitors.next_frames())
+        } else if let Some(game) = self.game.as_mut() {
+            if game.follow_game() {
+                self.has_desktop_frame = false;
+            }
+            let Some(frame) = game.next_frame() else {
+                return Ok(false);
+            };
+            // Only the game itself, without title bar and borders
+            let size = (
+                frame.area.right - frame.area.left,
+                frame.area.bottom - frame.area.top,
+            );
+            (size, vec![(frame.texture, frame.area, (0, 0))])
+        } else {
+            return Ok(false);
+        };
+        if frames.is_empty() || !self.ensure_picture_texture(size) {
+            return Ok(false);
+        }
+        let Some(ref dst) = self.desktop_bgra_tex else {
+            return Ok(false);
+        };
+        for (texture, area, (x, y)) in &frames {
+            unsafe {
+                self.context
+                    .CopySubresourceRegion(dst, 0, *x, *y, 0, texture, 0, Some(area));
             }
         }
         self.has_desktop_frame = true;
+        Ok(true)
+    }
+
+    /// Makes `desktop_bgra_tex` exactly `size`. Returns `false` if the GPU refuses.
+    fn ensure_picture_texture(&mut self, size: (u32, u32)) -> bool {
+        use windows::Win32::Graphics::Direct3D11::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        if self.desktop_bgra_tex.is_some() && (self.src_width, self.src_height) == size {
+            return true;
+        }
+        let (w, h) = size;
+        // Starts black, for the corners that no monitor covers
+        let black = vec![0u8; w as usize * h as usize * 4];
+        let initial = D3D11_SUBRESOURCE_DATA {
+            pSysMem: black.as_ptr() as *const _,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        unsafe {
+            let mut tex = None;
+            let _ = self.device.CreateTexture2D(&desc, Some(&initial), Some(&mut tex));
+            let Some(tex) = tex else { return false };
+            let mut view = None;
+            let _ = self.video_device.CreateVideoProcessorInputView(
+                &tex,
+                &self.processor_enum,
+                &view_desc,
+                Some(&mut view),
+            );
+            let Some(view) = view else { return false };
+            self.desktop_bgra_tex = Some(tex);
+            self.desktop_in_view = Some(view);
+            self.src_width = w;
+            self.src_height = h;
+            self.place_picture();
+        }
         true
     }
 
-    /// Centers the game in the clip, keeping its shape, with black bars where it does not fit.
-    unsafe fn place_game_picture(&self) {
+    /// Centers the picture in the clip, keeping its shape, with black bars where it does not fit.
+    unsafe fn place_picture(&self) {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
@@ -1050,8 +1117,8 @@ impl D3d11DuplicationCapturer {
         out_nv12: &mut [u8],
         capture_cursor: bool,
     ) -> Result<(), DuplicationError> {
-        if self.game.is_some() {
-            if !self.acquire_game_frame() {
+        if self.duplication.is_none() {
+            if !self.acquire_wgc()? {
                 return Err(DuplicationError::Timeout);
             }
             self.render_vram_to_nv12(false);
@@ -1311,8 +1378,8 @@ impl D3d11DuplicationCapturer {
     /// and updates the cached GPU cursor texture on shape changes. Returns `Ok(true)` if either
     /// the desktop or cursor changed and `nv12_gpu_tex` should be re-blitted.
     fn acquire_to_vram(&mut self, capture_cursor: bool) -> Result<bool, DuplicationError> {
-        if self.game.is_some() {
-            return Ok(self.acquire_game_frame());
+        if self.duplication.is_none() {
+            return self.acquire_wgc();
         }
         let Some(duplication) = self.duplication.clone() else {
             return Err(DuplicationError::AccessLost);

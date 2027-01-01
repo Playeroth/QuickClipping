@@ -2,12 +2,24 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type VideoQuality = "compact" | "standard" | "high" | "veryHigh";
 
-/** What ends up in the picture: only the game window, or the whole main display. */
-export type CaptureSource = "game" | "screen";
+/** What ends up in the picture: the game window, one monitor, or all of them in one or more clips. */
+export type CaptureSource = "game" | "monitor" | "allTogether" | "allSeparate";
+
+export interface MonitorInfo {
+  id: string;
+  /** 1 is the main monitor. */
+  number: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
 
 export interface AppSettings {
   clipFolder: string;
   captureSource: CaptureSource;
+  /** Monitor to record when captureSource is "monitor"; null is the main one. */
+  captureMonitor: string | null;
   replayBufferSecs: number;
   width: number;
   height: number;
@@ -222,5 +234,6 @@ export const api = {
   deleteClipFile: (path: string) => invoke<void>("delete_clip_file", { path }),
   restoreClipFile: (path: string) => invoke<void>("restore_clip_file", { path }),
   revealClipInExplorer: (path: string) => invoke<void>("reveal_clip_in_explorer", { path }),
+  listMonitors: () => invoke<MonitorInfo[]>("list_monitors"),
   listAudioDevices: () => invoke<AudioDeviceInfo[]>("list_audio_devices"),
 };

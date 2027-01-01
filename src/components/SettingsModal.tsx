@@ -2,13 +2,15 @@ import React, { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { FolderOpen, Save, X } from "lucide-react";
-import { api, type AppSettings, type AudioDeviceInfo, type CaptureSource, type VideoQuality } from "../types/ipc";
+import { api, type AppSettings, type AudioDeviceInfo, type CaptureSource, type MonitorInfo, type VideoQuality } from "../types/ipc";
 import {
   changeCaptureFormat,
   estimateBufferMb,
+  estimateVideoLoad,
   formatClipLength,
   formatRam,
   VIDEO_QUALITIES,
+  recordedMonitors,
 } from "../utils/captureQuality";
 import { useBackHotkey } from "../hooks/useBackHotkey";
 import { cx, ui } from "../styles/ui";
@@ -34,6 +36,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [mics, setMics] = useState<AudioDeviceInfo[]>([]);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [recordingField, setRecordingField] = useState<HotkeyField | null>(initialField);
@@ -41,6 +44,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   useEffect(() => {
     api.listAudioDevices().then(setMics).catch(() => {});
+  }, []);
+
+  // Monitors can be plugged in while Settings is open
+  useEffect(() => {
+    const load = () => api.listMonitors().then(setMonitors).catch(() => {});
+    load();
+    window.addEventListener("focus", load);
+    return () => window.removeEventListener("focus", load);
   }, []);
 
   // Native Win32 GetAsyncKeyState capture while recording a hotkey so WebView2 browser
@@ -115,7 +126,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     api.getTotalRamMb().then(setTotalRamMb).catch(() => {});
   }, []);
-  const bufferMb = estimateBufferMb(draft);
+  const bufferMb = estimateBufferMb(draft, estimateVideoLoad(recordedMonitors(draft, monitors)));
+  const sourceValue =
+    draft.captureSource === "monitor"
+      ? `monitor:${draft.captureMonitor ?? monitors[0]?.id ?? ""}`
+      : draft.captureSource;
+  const isMonitorMissing =
+    draft.captureSource === "monitor" && !monitors.some((m) => `monitor:${m.id}` === sourceValue);
+  const sourceHelp: Record<CaptureSource, string> = {
+    game: "Finds your game by itself. Your desktop and other windows never show up in clips.",
+    monitor: isMonitorMissing
+      ? "This monitor is not connected. Nothing is recorded until it is back."
+      : "Records everything on this monitor, including other windows and notifications.",
+    allTogether: "Records every monitor side by side, arranged as in Windows, in a single wide clip.",
+    allSeparate: "Each save makes one clip per monitor, with the same sound. Uses more memory.",
+  };
   const isHeavy = totalRamMb > 0 && bufferMb > totalRamMb / 2;
 
   const renderHotkeyRecorder = (field: HotkeyField, label: string) => {
@@ -241,20 +266,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </label>
                 <select
                   id="capture-source"
-                  value={draft.captureSource}
-                  onChange={(e) =>
-                    setDraft({ ...draft, captureSource: e.target.value as CaptureSource })
-                  }
+                  value={sourceValue}
+                  onChange={(e) => {
+                    const [source, id] = e.target.value.split(/:(.*)/s);
+                    setDraft({
+                      ...draft,
+                      captureSource: source as CaptureSource,
+                      // The main monitor is followed even if Windows renames it
+                      captureMonitor: id && id !== monitors[0]?.id ? id : null,
+                    });
+                  }}
                   className={cx(ui.input.select, "w-52")}
                 >
                   <option value="game">Game only</option>
-                  <option value="screen">Entire screen</option>
+                  {monitors.map((m) => (
+                    <option key={m.id} value={`monitor:${m.id}`}>
+                      Monitor {m.number}
+                      {m.number === 1 && monitors.length > 1 ? ", main" : ""} ({m.width}×{m.height})
+                    </option>
+                  ))}
+                  {isMonitorMissing && <option value={sourceValue}>Monitor not connected</option>}
+                  {(monitors.length > 1 || draft.captureSource === "allTogether") && (
+                    <option value="allTogether">All monitors, one clip</option>
+                  )}
+                  {(monitors.length > 1 || draft.captureSource === "allSeparate") && (
+                    <option value="allSeparate">All monitors, separate clips</option>
+                  )}
                 </select>
               </div>
               <p className="text-[11px] leading-snug text-zinc-400">
-                {draft.captureSource === "game"
-                  ? "Finds your game by itself. Your desktop and other windows never show up in clips."
-                  : "Records everything on your main display, including other windows and notifications."}
+                {sourceHelp[draft.captureSource]}
               </p>
             </div>
 

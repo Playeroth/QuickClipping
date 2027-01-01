@@ -1,10 +1,13 @@
 pub mod audio;
 pub mod game;
+pub mod monitors;
 #[cfg(windows)]
 pub mod nvenc;
 pub mod pcm_ring;
 pub mod ring_buffer;
 pub mod video;
+#[cfg(windows)]
+mod wgc;
 
 use crate::config::AppSettings;
 use audio::{
@@ -13,6 +16,7 @@ use audio::{
     resolve_root_ancestor_pid, AudioSlotState, DiscoveredAudioApp, ProcessEntry, WasapiMode,
     is_ancestor_process, MAX_APP_AUDIO_SLOTS,
 };
+use monitors::{Output, View};
 use pcm_ring::{frame_index_to_chunk_index, framed_pcm_log_to_wav, PcmRingBuffer, PcmSnapshot};
 use ring_buffer::{
     mux_h264_and_pcm_to_mp4, mux_h264_file_and_wavs_to_mp4, remux_fmp4_file_to_mp4,
@@ -48,6 +52,8 @@ pub struct PreparedInstantClip {
     pub output_path: PathBuf,
     pub duration_secs: f64,
     pub audio_track_labels: Vec<String>,
+    /// Width and height of the picture.
+    pub size: (u32, u32),
     payload: PreparedPayload,
 }
 
@@ -250,6 +256,8 @@ pub enum CaptureError {
     Io(#[from] std::io::Error),
     #[error("No game to record yet. Open your game and try again")]
     NoGame,
+    #[error("No image from the monitor. Check that it is connected and on, or choose another one in Settings")]
+    NoImage,
     #[error("Ring buffer error: {0}")]
     RingBuffer(#[from] ring_buffer::RingBufferError),
 }
@@ -327,6 +335,15 @@ fn unique_clip_path(clip_dir: &std::path::Path, prefix: &str) -> PathBuf {
     }
 }
 
+/// Adds which monitor a clip shows to its file name.
+fn labeled_path(path: &std::path::Path, label: Option<&str>) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    match label {
+        Some(label) => path.with_file_name(format!("{stem}_{label}.mp4")),
+        None => path.to_path_buf(),
+    }
+}
+
 struct ManualTeeState {
     temp_path: PathBuf,
     final_path: PathBuf,
@@ -341,11 +358,33 @@ struct ManualTeeState {
 /// WAV expansion and FFmpeg muxing run without blocking `state.capture`.
 pub struct PreparedManualStop(PreparedManualStopInner);
 
+/// A finished recording and the size of its picture.
+pub type FinishedRecording = (FlushResult, (u32, u32));
+
+/// Video of a manual recording: where it is written and its final clip.
+#[cfg(windows)]
+struct ManualVideo {
+    h264_path: PathBuf,
+    final_path: PathBuf,
+    size: (u32, u32),
+}
+
+/// One more video recorded next to the main one, with its own buffer.
+#[cfg(windows)]
+struct ExtraVideo {
+    output: Output,
+    ring: Arc<Mutex<H264GopRingBuffer>>,
+    manual_sink: Arc<Mutex<Option<video::ManualVideoSink>>>,
+    force_idr: Arc<AtomicBool>,
+    no_signal: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
 enum PreparedManualStopInner {
     #[cfg(windows)]
     NvencZeroCopy {
         meta: ManualNvencMeta,
-        vid_sink: Option<video::ManualVideoSink>,
+        vid_sinks: Vec<Option<video::ManualVideoSink>>,
         mic_sink: Option<audio::ManualAudioSink>,
         app_sinks: Vec<Option<audio::ManualAudioSink>>,
         app_titles: Vec<String>,
@@ -353,6 +392,7 @@ enum PreparedManualStopInner {
     LegacyFmp4 {
         tee: ManualTeeState,
         active_tracks: Vec<RemuxAudioTrack>,
+        size: (u32, u32),
     },
 }
 
@@ -370,42 +410,28 @@ fn keep_raw_recording(
 }
 
 impl PreparedManualStop {
-    pub fn finish(self) -> Result<FlushResult, CaptureError> {
+    /// Writes the final clip of each recorded video, the main one first.
+    pub fn finish(self) -> Vec<Result<FinishedRecording, CaptureError>> {
         match self.0 {
             #[cfg(windows)]
             PreparedManualStopInner::NvencZeroCopy {
                 meta,
-                vid_sink,
+                vid_sinks,
                 mic_sink,
                 app_sinks,
                 app_titles,
             } => {
-                let mut cleanup_paths = vec![meta.h264_path.clone(), meta.mic_log_path.clone()];
-                cleanup_paths.extend(meta.app_log_paths.iter().cloned());
-                let mut cleanup = crate::sys::TempFileGuard::from_paths(cleanup_paths);
-
-                let mut sink_err: Option<String> = None;
-                let (start_frame, frame_count, gop_count) = match vid_sink {
-                    Some(mut s) => {
-                        if let Err(e) = s.file.flush() {
-                            sink_err = sink_err.or_else(|| Some(format!("Video flush failed: {e}")));
-                        }
-                        if let Some(err) = s.write_error.take() {
-                            sink_err = sink_err.or(Some(err));
-                        }
-                        let out = (s.start_frame_index, s.frame_count, s.gop_count);
-                        drop(s);
-                        out
-                    }
-                    None => (0, 0, 0),
-                };
+                let mut log_paths = vec![meta.mic_log_path.clone()];
+                log_paths.extend(meta.app_log_paths.iter().cloned());
+                let _log_cleanup = crate::sys::TempFileGuard::from_paths(log_paths);
+                let mut audio_err: Option<String> = None;
                 let mic_has_audio = match mic_sink {
                     Some(mut s) => {
                         if let Err(e) = s.file.flush() {
-                            sink_err = sink_err.or_else(|| Some(format!("Mic flush failed: {e}")));
+                            audio_err = audio_err.or_else(|| Some(format!("Mic flush failed: {e}")));
                         }
                         if let Some(err) = s.write_error.take() {
-                            sink_err = sink_err.or(Some(err));
+                            audio_err = audio_err.or(Some(err));
                         }
                         let a = s.has_audio;
                         drop(s);
@@ -417,15 +443,33 @@ impl PreparedManualStop {
                 for (i, sink_opt) in app_sinks.into_iter().enumerate() {
                     if let Some(mut s) = sink_opt {
                         if let Err(e) = s.file.flush() {
-                            sink_err = sink_err.or_else(|| Some(format!("Audio {i} flush failed: {e}")));
+                            audio_err = audio_err.or_else(|| Some(format!("Audio {i} flush failed: {e}")));
                         }
                         if let Some(err) = s.write_error.take() {
-                            sink_err = sink_err.or(Some(err));
+                            audio_err = audio_err.or(Some(err));
                         }
                         app_has_audio[i] = s.has_audio;
                         drop(s);
                     }
                 }
+                let finish_video = |video: &ManualVideo,
+                                    sink: Option<video::ManualVideoSink>|
+                 -> Result<FinishedRecording, CaptureError> {
+                let mut cleanup =
+                    crate::sys::TempFileGuard::from_paths(vec![video.h264_path.clone()]);
+                let mut sink_err = audio_err.clone();
+                let (start_frame, frame_count, gop_count) = match sink {
+                    Some(mut s) => {
+                        if let Err(e) = s.file.flush() {
+                            sink_err = sink_err.or_else(|| Some(format!("Video flush failed: {e}")));
+                        }
+                        if let Some(err) = s.write_error.take() {
+                            sink_err = sink_err.or(Some(err));
+                        }
+                        (s.start_frame_index, s.frame_count, s.gop_count)
+                    }
+                    None => (0, 0, 0),
+                };
                 if frame_count == 0 {
                     return Err(match sink_err {
                         Some(err) => CaptureError::Io(std::io::Error::other(err)),
@@ -433,7 +477,7 @@ impl PreparedManualStop {
                     });
                 }
                 if let Some(err) = sink_err {
-                    return Err(keep_raw_recording(&mut cleanup, &meta.h264_path, err));
+                    return Err(keep_raw_recording(&mut cleanup, &video.h264_path, err));
                 }
 
                 let start_chunk = frame_index_to_chunk_index(start_frame, meta.fps);
@@ -466,20 +510,29 @@ impl PreparedManualStop {
 
                 Ok(mux_h264_file_and_wavs_to_mp4(
                     crate::sys::ffmpeg_exe(),
-                    &meta.h264_path,
+                    &video.h264_path,
                     meta.fps,
                     frame_count,
                     gop_count,
                     &wav_tracks,
-                    &meta.final_path,
+                    &video.final_path,
                 )?)
                 })();
-                muxed.map_err(|e| keep_raw_recording(&mut cleanup, &meta.h264_path, e))
+                muxed
+                    .map(|res| (res, video.size))
+                    .map_err(|e| keep_raw_recording(&mut cleanup, &video.h264_path, e))
+                };
+                meta.videos
+                    .iter()
+                    .zip(vid_sinks)
+                    .map(|(video, sink)| finish_video(video, sink))
+                    .collect()
             }
             PreparedManualStopInner::LegacyFmp4 {
                 mut tee,
                 active_tracks,
-            } => {
+                size,
+            } => vec![(|| {
                 let mut cleanup = crate::sys::TempFileGuard::from_paths(vec![tee.temp_path.clone()]);
                 let flush_err = tee.file.flush().err();
                 let write_err = tee.write_error.take();
@@ -505,16 +558,16 @@ impl PreparedManualStop {
                     tee.fragment_count,
                     Some(&active_tracks),
                 )
+                .map(|res| (res, size))
                 .map_err(|e| keep_raw_recording(&mut cleanup, &tee.temp_path, e))
-            }
+            })()],
         }
     }
 }
 
 #[cfg(windows)]
 struct ManualNvencMeta {
-    h264_path: PathBuf,
-    final_path: PathBuf,
+    videos: Vec<ManualVideo>,
     mic_log_path: PathBuf,
     app_log_paths: Vec<PathBuf>,
     fps: u32,
@@ -553,6 +606,10 @@ pub struct CaptureEngine {
     last_error: Arc<Mutex<Option<String>>>,
     no_video_signal: Arc<AtomicBool>,
     waiting_for_game: Arc<AtomicBool>,
+    /// What the main video shows, and the videos recorded next to it.
+    main_output: Option<Output>,
+    #[cfg(windows)]
+    extra_videos: Vec<ExtraVideo>,
     session: Option<RunningSession>,
     /// Manual recording that was still running when capture stopped, waiting to be muxed.
     interrupted_recording: Option<PreparedManualStop>,
@@ -607,6 +664,9 @@ impl CaptureEngine {
             last_error: Arc::new(Mutex::new(None)),
             no_video_signal: Arc::new(AtomicBool::new(false)),
             waiting_for_game: Arc::new(AtomicBool::new(false)),
+            main_output: None,
+            #[cfg(windows)]
+            extra_videos: Vec::new(),
             session: None,
             interrupted_recording: None,
         }
@@ -631,7 +691,7 @@ impl CaptureEngine {
             .map(|s| s.is_zero_copy)
             .unwrap_or(false);
 
-        let (buffered_secs, buffered_bytes) = if is_zero_copy {
+        let (buffered_secs, mut buffered_bytes) = if is_zero_copy {
             let h264 = self.h264_ring.lock().unwrap();
             let mut total_b = h264.buffered_bytes();
             let dur = h264.buffered_duration_secs();
@@ -660,14 +720,22 @@ impl CaptureEngine {
             }
         }
 
+        let mut last_error = self.last_error.lock().unwrap().clone();
+        let mut no_video_signal = self.no_video_signal.load(Ordering::Relaxed);
+        #[cfg(windows)]
+        for extra in &self.extra_videos {
+            last_error = last_error.or_else(|| extra.last_error.lock().unwrap().clone());
+            no_video_signal |= extra.no_signal.load(Ordering::Relaxed);
+            buffered_bytes += extra.ring.lock().unwrap().buffered_bytes();
+        }
+
         CaptureStatus {
             state: self.state,
             buffered_secs,
             buffered_mb: (buffered_bytes as f64) / 1_000_000.0,
             manual_recording_secs: manual_secs,
-            last_error: self.last_error.lock().unwrap().clone(),
-            no_video_signal: self.state != CaptureState::Idle
-                && self.no_video_signal.load(Ordering::Relaxed),
+            last_error,
+            no_video_signal: self.state != CaptureState::Idle && no_video_signal,
             waiting_for_game: self.state != CaptureState::Idle
                 && self.waiting_for_game.load(Ordering::Relaxed),
         }
@@ -727,7 +795,16 @@ impl CaptureEngine {
         Self::validate_transition(self.state, CaptureState::Buffering)?;
         *self.last_error.lock().unwrap() = None;
 
-        let max_bytes = video_buffer_budget(settings);
+        let mut outputs = monitors::plan(settings, &monitors::list());
+        let extra_outputs = outputs.split_off(1);
+        let main_output = outputs.remove(0);
+        let requested_size = (settings.width, settings.height);
+        let requested_kbps = settings.bitrate_kbps;
+        let mut settings = settings.clone();
+        main_output.apply_to(&mut settings);
+        self.main_output = Some(main_output.clone());
+
+        let max_bytes = video_buffer_budget(&settings);
 
         {
             let mut rb = self.ring_buffer.lock().unwrap();
@@ -778,50 +855,98 @@ impl CaptureEngine {
             self.session_start = Some(start_instant);
             let mut threads = Vec::new();
 
-            // Zero-copy GPU video thread
-            {
+            // Zero-copy GPU video threads: the main picture and, when asked, one per extra monitor
+            self.no_video_signal.store(false, Ordering::Relaxed);
+            let mut audio_rings = vec![Arc::clone(&self.mic_pcm_ring)];
+            audio_rings.extend(self.app_pcm_rings.iter().cloned());
+            self.extra_videos = extra_outputs
+                .iter()
+                .map(|output| {
+                    let mut own = settings.clone();
+                    output.apply_to(&mut own);
+                    ExtraVideo {
+                        output: output.clone(),
+                        ring: Arc::new(Mutex::new(H264GopRingBuffer::new(
+                            own.fps,
+                            own.replay_buffer_secs as f64,
+                            video_buffer_budget(&own),
+                        ))),
+                        manual_sink: Arc::new(Mutex::new(None)),
+                        force_idr: Arc::new(AtomicBool::new(false)),
+                        no_signal: Arc::new(AtomicBool::new(false)),
+                        last_error: Arc::new(Mutex::new(None)),
+                    }
+                })
+                .collect();
+            let (fps, cq, capture_cursor) = (
+                settings.fps,
+                settings.video_quality.cq(),
+                settings.capture_cursor,
+            );
+            let mut spawn_video = |output: &Output,
+                                   ring: &Arc<Mutex<H264GopRingBuffer>>,
+                                   manual_sink: &Arc<Mutex<Option<video::ManualVideoSink>>>,
+                                   force_idr: &Arc<AtomicBool>,
+                                   alive: Arc<AtomicBool>,
+                                   error: &Arc<Mutex<Option<String>>>,
+                                   no_signal: &Arc<AtomicBool>,
+                                   waiting: Arc<AtomicBool>,
+                                   audio_rings: Vec<Arc<Mutex<PcmRingBuffer>>>| {
+                let output = output.clone();
+                let ring = Arc::clone(ring);
+                let manual_sink = Arc::clone(manual_sink);
+                let force_idr = Arc::clone(force_idr);
+                let error = Arc::clone(error);
+                let no_signal = Arc::clone(no_signal);
                 let sf = Arc::clone(&stop_flag);
-                let h264_ring = Arc::clone(&self.h264_ring);
-                let manual_sink = Arc::clone(&self.manual_video_sink);
-                let force_idr = Arc::clone(&self.force_manual_idr);
-                let alive = Arc::clone(&video_alive);
-                let no_signal = Arc::clone(&self.no_video_signal);
-                no_signal.store(false, Ordering::Relaxed);
-                let err_arc = Arc::clone(&self.last_error);
-                let waiting = Arc::clone(&self.waiting_for_game);
-                let mut audio_rings = vec![Arc::clone(&self.mic_pcm_ring)];
-                audio_rings.extend(self.app_pcm_rings.iter().cloned());
-                let source = settings.capture_source;
-                let (w, h, fps, quality, capture_cursor) = (
-                    settings.width,
-                    settings.height,
-                    settings.fps,
-                    nvenc::EncodeQuality {
-                        cq: settings.video_quality.cq(),
-                        max_kbps: settings.bitrate_kbps,
-                    },
-                    settings.capture_cursor,
-                );
                 threads.push(std::thread::spawn(move || {
                     video::run_video_nvenc_loop(
-                        w,
-                        h,
+                        output.size.0,
+                        output.size.1,
                         fps,
-                        quality,
-                        source,
+                        nvenc::EncodeQuality {
+                            cq,
+                            max_kbps: output.bitrate_kbps,
+                        },
+                        output.view,
                         capture_cursor,
-                        h264_ring,
+                        ring,
                         audio_rings,
                         manual_sink,
                         force_idr,
                         alive,
-                        err_arc,
+                        error,
                         no_signal,
                         waiting,
                         sf,
                         start_instant,
                     );
                 }));
+            };
+            spawn_video(
+                &main_output,
+                &self.h264_ring,
+                &self.manual_video_sink,
+                &self.force_manual_idr,
+                Arc::clone(&video_alive),
+                &self.last_error,
+                &self.no_video_signal,
+                Arc::clone(&self.waiting_for_game),
+                audio_rings,
+            );
+            for extra in &self.extra_videos {
+                // Only the main video decides whether the session lives and the audio is paused
+                spawn_video(
+                    &extra.output,
+                    &extra.ring,
+                    &extra.manual_sink,
+                    &extra.force_idr,
+                    Arc::new(AtomicBool::new(false)),
+                    &extra.last_error,
+                    &extra.no_signal,
+                    Arc::new(AtomicBool::new(false)),
+                    Vec::new(),
+                );
             }
 
             // Track 0: Microphone sparse PCM ring writer
@@ -938,6 +1063,23 @@ impl CaptureEngine {
             }
             *self.last_error.lock().unwrap() = None;
             self.no_video_signal.store(false, Ordering::Relaxed);
+            self.extra_videos.clear();
+        }
+
+        // FFmpeg encodes a single video: separate monitors share one clip here
+        if !extra_outputs.is_empty() {
+            settings.width = requested_size.0;
+            settings.height = requested_size.1;
+            settings.bitrate_kbps = requested_kbps;
+            settings.capture_source = crate::config::CaptureSource::AllTogether;
+            let together = monitors::plan(&settings, &monitors::list()).remove(0);
+            together.apply_to(&mut settings);
+            let max_bytes = video_buffer_budget(&settings);
+            self.ring_buffer
+                .lock()
+                .unwrap()
+                .update_limits(settings.replay_buffer_secs as f64, max_bytes);
+            self.main_output = Some(together);
         }
 
         let id = Uuid::new_v4().simple().to_string();
@@ -957,7 +1099,7 @@ impl CaptureEngine {
         {
             let sf = Arc::clone(&stop_flag);
             let vp = vid_pipe.clone();
-            let source = settings.capture_source;
+            let view = self.main_output.as_ref().map_or(View::Game, |o| o.view.clone());
             let waiting = Arc::clone(&self.waiting_for_game);
             let (w, h, fps, capture_cursor) = (
                 settings.width,
@@ -967,7 +1109,7 @@ impl CaptureEngine {
             );
             threads.push(std::thread::spawn(move || {
                 video::run_video_pipe_writer(
-                    vp, w, h, fps, source, capture_cursor, waiting, sf, start_instant,
+                    vp, w, h, fps, view, capture_cursor, waiting, sf, start_instant,
                 );
             }));
 
@@ -1292,21 +1434,25 @@ impl CaptureEngine {
             }
         }
         self.clear_buffers();
+        #[cfg(windows)]
+        self.extra_videos.clear();
         self.state = CaptureState::Idle;
     }
 
     fn clear_buffers(&self) {
         self.ring_buffer.lock().unwrap().clear();
         self.h264_ring.lock().unwrap().clear();
+        #[cfg(windows)]
+        for extra in &self.extra_videos {
+            extra.ring.lock().unwrap().clear();
+        }
         self.mic_pcm_ring.lock().unwrap().clear();
         for r in &self.app_pcm_rings {
             r.lock().unwrap().clear();
         }
     }
 
-    /// Captures a zero-copy `Arc` snapshot of the RAM GOP ring buffer in microseconds so callers
-    /// can drop the `CaptureManager` lock before running the FFmpeg remux.
-    /// An empty buffer while waiting for a game is not a failure: say what to do instead.
+    /// Says what to do about an empty buffer.
     fn explain_empty(&self, error: ring_buffer::RingBufferError) -> CaptureError {
         match error {
             ring_buffer::RingBufferError::EmptyBuffer
@@ -1314,73 +1460,47 @@ impl CaptureEngine {
             {
                 CaptureError::NoGame
             }
+            ring_buffer::RingBufferError::EmptyBuffer
+                if self.no_video_signal.load(Ordering::Relaxed) =>
+            {
+                CaptureError::NoImage
+            }
             other => other.into(),
         }
     }
 
-    pub fn prepare_instant_clip(
+    fn main_size(&self, settings: &AppSettings) -> (u32, u32) {
+        self.main_output
+            .as_ref()
+            .map_or((settings.width, settings.height), |o| o.size)
+    }
+
+    /// Captures zero-copy `Arc` snapshots of the RAM buffers in microseconds so callers can drop
+    /// the `CaptureManager` lock before running FFmpeg. Returns one clip, or one per monitor when
+    /// they are recorded separately; a monitor without any picture is left out.
+    pub fn prepare_instant_clips(
         &self,
         settings: &AppSettings,
-    ) -> Result<PreparedInstantClip, CaptureError> {
+    ) -> Result<Vec<PreparedInstantClip>, CaptureError> {
         let clip_dir = settings
             .ensure_clip_folder()
             .map_err(|e| CaptureError::Io(std::io::Error::other(e.to_string())))?;
         let output_path = unique_clip_path(&clip_dir, "Clip");
+        let size = self.main_size(settings);
 
-        let is_zero_copy = self
-            .session
-            .as_ref()
-            .map(|s| s.is_zero_copy)
-            .unwrap_or(false);
-
-        if is_zero_copy {
-            let video = {
-                let h264 = self.h264_ring.lock().unwrap();
-                h264.snapshot().map_err(|e| self.explain_empty(e))?
-            };
-            let start_chunk = frame_index_to_chunk_index(video.start_frame_index, video.fps);
-            let end_chunk = frame_index_to_chunk_index(
-                video.start_frame_index.saturating_add(video.total_frames),
-                video.fps,
-            );
-
-            let mut audio_tracks: Vec<(String, PcmSnapshot)> = Vec::new();
-            for (i, slot) in self.app_slots.iter().enumerate() {
-                let snap = self.app_pcm_rings[i]
-                    .lock()
-                    .unwrap()
-                    .snapshot(start_chunk, end_chunk);
-                if snap.is_audible() {
-                    let title = slot
-                        .app
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map(|a| a.display_name.clone())
-                        .unwrap_or_else(|| format!("App {}", i + 1));
-                    audio_tracks.push((title, snap));
-                }
+        #[cfg(windows)]
+        if self.session.as_ref().is_some_and(|s| s.is_zero_copy) {
+            let label = self.main_output.as_ref().and_then(|o| o.label.as_deref());
+            let path = labeled_path(&output_path, label);
+            let mut clips = vec![self.zero_copy_clip(&self.h264_ring, path, size)];
+            for extra in &self.extra_videos {
+                let path = labeled_path(&output_path, extra.output.label.as_deref());
+                clips.push(self.zero_copy_clip(&extra.ring, path, extra.output.size));
             }
-            let mic_snap = self
-                .mic_pcm_ring
-                .lock()
-                .unwrap()
-                .snapshot(start_chunk, end_chunk);
-            if mic_snap.is_audible() {
-                audio_tracks.push(("Microphone".to_string(), mic_snap));
+            if clips.iter().all(|c| c.is_err()) {
+                return clips.remove(0).map(|c| vec![c]);
             }
-
-            let duration_secs = video.duration_secs;
-            let audio_track_labels = audio_tracks.iter().map(|(t, _)| t.clone()).collect();
-            return Ok(PreparedInstantClip {
-                output_path,
-                duration_secs,
-                audio_track_labels,
-                payload: PreparedPayload::NvencZeroCopy {
-                    video,
-                    audio_tracks,
-                },
-            });
+            return Ok(clips.into_iter().flatten().collect());
         }
 
         let snapshot = {
@@ -1392,20 +1512,72 @@ impl CaptureEngine {
             self.collect_active_audio_tracks(Some(((snapshot.duration_secs + 5.0) * 1000.0) as u64));
         let duration_secs = snapshot.duration_secs;
         let audio_track_labels = active_tracks.iter().map(|t| t.title.clone()).collect();
-        Ok(PreparedInstantClip {
+        Ok(vec![PreparedInstantClip {
             output_path,
             duration_secs,
             audio_track_labels,
+            size,
             payload: PreparedPayload::Fmp4 {
                 snapshot,
                 active_tracks,
             },
-        })
+        }])
     }
 
-    /// Flushes the RAM GOP ring buffer to a clean zero-PTS `.mp4` clip.
-    pub fn save_instant_clip(&self, settings: &AppSettings) -> Result<FlushResult, CaptureError> {
-        self.prepare_instant_clip(settings)?.finish()
+    #[cfg(windows)]
+    fn zero_copy_clip(
+        &self,
+        ring: &Mutex<H264GopRingBuffer>,
+        output_path: PathBuf,
+        size: (u32, u32),
+    ) -> Result<PreparedInstantClip, CaptureError> {
+        let video = ring
+            .lock()
+            .unwrap()
+            .snapshot()
+            .map_err(|e| self.explain_empty(e))?;
+        let start_chunk = frame_index_to_chunk_index(video.start_frame_index, video.fps);
+        let end_chunk = frame_index_to_chunk_index(
+            video.start_frame_index.saturating_add(video.total_frames),
+            video.fps,
+        );
+
+        let mut audio_tracks: Vec<(String, PcmSnapshot)> = Vec::new();
+        for (i, slot) in self.app_slots.iter().enumerate() {
+            let snap = self.app_pcm_rings[i]
+                .lock()
+                .unwrap()
+                .snapshot(start_chunk, end_chunk);
+            if snap.is_audible() {
+                let title = slot
+                    .app
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|a| a.display_name.clone())
+                    .unwrap_or_else(|| format!("App {}", i + 1));
+                audio_tracks.push((title, snap));
+            }
+        }
+        let mic_snap = self
+            .mic_pcm_ring
+            .lock()
+            .unwrap()
+            .snapshot(start_chunk, end_chunk);
+        if mic_snap.is_audible() {
+            audio_tracks.push(("Microphone".to_string(), mic_snap));
+        }
+
+        Ok(PreparedInstantClip {
+            output_path,
+            duration_secs: video.duration_secs,
+            audio_track_labels: audio_tracks.iter().map(|(t, _)| t.clone()).collect(),
+            size,
+            payload: PreparedPayload::NvencZeroCopy {
+                video,
+                audio_tracks,
+            },
+        })
     }
 
     /// Starts manual recording (zero-copy streams Annex-B + framed PCM logs; fallback tees fMP4).
@@ -1441,15 +1613,33 @@ impl CaptureEngine {
                 .as_ref()
                 .map(|s| s.fps)
                 .unwrap_or(settings.fps);
-            let h264_path = clip_dir.join(format!(".{stamp}.h264.tmp"));
             let mic_log_path = clip_dir.join(format!(".{stamp}.mic.fpcm.tmp"));
             let mut app_log_paths = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
             let mut app_files = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
             let mut cleanup = crate::sys::TempFileGuard::new();
 
             // Create all temp files before arming any sinks so partial I/O errors leave no orphans
-            let vid_file = File::create(&h264_path)?;
-            cleanup.track(h264_path.clone());
+            let main_label = self.main_output.as_ref().and_then(|o| o.label.clone());
+            let mut targets = vec![(main_label, self.main_size(settings))];
+            targets.extend(
+                self.extra_videos
+                    .iter()
+                    .map(|e| (e.output.label.clone(), e.output.size)),
+            );
+            let mut videos = Vec::with_capacity(targets.len());
+            let mut vid_files = Vec::with_capacity(targets.len());
+            for (label, size) in targets {
+                let final_path = labeled_path(&final_path, label.as_deref());
+                let name = final_path.file_stem().unwrap_or_default().to_string_lossy();
+                let h264_path = clip_dir.join(format!(".{name}.h264.tmp"));
+                vid_files.push(File::create(&h264_path)?);
+                cleanup.track(h264_path.clone());
+                videos.push(ManualVideo {
+                    h264_path,
+                    final_path,
+                    size,
+                });
+            }
             let mic_file = File::create(&mic_log_path)?;
             cleanup.track(mic_log_path.clone());
             for i in 0..MAX_APP_AUDIO_SLOTS {
@@ -1460,14 +1650,18 @@ impl CaptureEngine {
                 app_files.push(f);
             }
 
-            *self.manual_video_sink.lock().unwrap() = Some(video::ManualVideoSink {
-                file: std::io::BufWriter::with_capacity(512 * 1024, vid_file),
-                started_idr: false,
-                start_frame_index: 0,
-                frame_count: 0,
-                gop_count: 0,
-                write_error: None,
-            });
+            let extra_sinks = self.extra_videos.iter().map(|e| &e.manual_sink);
+            let sinks = std::iter::once(&self.manual_video_sink).chain(extra_sinks);
+            for (sink, vid_file) in sinks.zip(vid_files) {
+                *sink.lock().unwrap() = Some(video::ManualVideoSink {
+                    file: std::io::BufWriter::with_capacity(512 * 1024, vid_file),
+                    started_idr: false,
+                    start_frame_index: 0,
+                    frame_count: 0,
+                    gop_count: 0,
+                    write_error: None,
+                });
+            }
             *self.manual_mic_sink.lock().unwrap() = Some(audio::ManualAudioSink {
                 file: std::io::BufWriter::with_capacity(64 * 1024, mic_file),
                 has_audio: false,
@@ -1482,9 +1676,11 @@ impl CaptureEngine {
             }
             cleanup.disarm();
             self.force_manual_idr.store(true, Ordering::Release);
+            for extra in &self.extra_videos {
+                extra.force_idr.store(true, Ordering::Release);
+            }
             self.manual_nvenc_meta = Some(ManualNvencMeta {
-                h264_path,
-                final_path,
+                videos,
                 mic_log_path,
                 app_log_paths,
                 fps,
@@ -1530,7 +1726,10 @@ impl CaptureEngine {
         #[cfg(windows)]
         if let Some(meta) = self.manual_nvenc_meta.take() {
             self.state = CaptureState::Buffering;
-            let vid_sink = self.manual_video_sink.lock().unwrap().take();
+            let mut vid_sinks = vec![self.manual_video_sink.lock().unwrap().take()];
+            for extra in &self.extra_videos {
+                vid_sinks.push(extra.manual_sink.lock().unwrap().take());
+            }
             let mic_sink = self.manual_mic_sink.lock().unwrap().take();
             let mut app_sinks = Vec::with_capacity(MAX_APP_AUDIO_SLOTS);
             for s in &self.manual_app_sinks {
@@ -1549,7 +1748,7 @@ impl CaptureEngine {
             }
             return Ok(PreparedManualStop(PreparedManualStopInner::NvencZeroCopy {
                 meta,
-                vid_sink,
+                vid_sinks,
                 mic_sink,
                 app_sinks,
                 app_titles,
@@ -1564,12 +1763,12 @@ impl CaptureEngine {
             .ok_or(CaptureError::NotRunning)?;
         self.state = CaptureState::Buffering;
         let active_tracks = self.collect_active_audio_tracks(None);
-        Ok(PreparedManualStop(PreparedManualStopInner::LegacyFmp4 { tee, active_tracks }))
-    }
-
-    /// Stops manual recording and muxes directly from disk (no multi-GB RAM load).
-    pub fn stop_manual_recording(&mut self) -> Result<FlushResult, CaptureError> {
-        self.prepare_stop_manual_recording()?.finish()
+        let size = self.main_output.as_ref().map_or((1920, 1080), |o| o.size);
+        Ok(PreparedManualStop(PreparedManualStopInner::LegacyFmp4 {
+            tee,
+            active_tracks,
+            size,
+        }))
     }
 }
 

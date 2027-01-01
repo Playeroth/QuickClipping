@@ -49,8 +49,12 @@ pub enum CaptureSource {
     /// Only the window of the game being played.
     #[default]
     Game,
-    /// Everything on the main display.
-    Screen,
+    /// One monitor, chosen by `capture_monitor`.
+    Monitor,
+    /// Every monitor side by side in the same clip.
+    AllTogether,
+    /// Every monitor in its own clip.
+    AllSeparate,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -58,6 +62,8 @@ pub enum CaptureSource {
 pub struct AppSettings {
     pub clip_folder: String,
     pub capture_source: CaptureSource,
+    /// Windows device name of the monitor to record; `None` is the main one.
+    pub capture_monitor: Option<String>,
     pub replay_buffer_secs: u32,
     pub width: u32,
     pub height: u32,
@@ -90,6 +96,7 @@ impl Default for AppSettings {
         Self {
             clip_folder: default_folder,
             capture_source: CaptureSource::default(),
+            capture_monitor: None,
             replay_buffer_secs: 150,
             width: 1920,
             height: 1080,

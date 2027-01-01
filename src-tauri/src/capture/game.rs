@@ -78,18 +78,14 @@ pub(crate) use win::GameCapture;
 mod win {
     use super::looks_like_game;
     use std::time::{Duration, Instant};
-    use windows::core::{Interface, PWSTR};
-    use windows::Foundation::TimeSpan;
-    use windows::Graphics::Capture::{
-        Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
-    };
+    use crate::capture::wgc::{item_factory, winrt_device, Stream};
+    use windows::core::PWSTR;
+    use windows::Graphics::Capture::GraphicsCaptureItem;
     use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
-    use windows::Graphics::DirectX::DirectXPixelFormat;
     use windows::Graphics::SizeInt32;
     use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
     use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D, D3D11_BOX};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-    use windows::Win32::Graphics::Dxgi::IDXGIDevice;
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
@@ -101,10 +97,6 @@ mod win {
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
-    use windows::Win32::System::WinRT::Direct3D11::{
-        CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
-    };
-    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClientRect, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindow,
         IsWindowVisible, GW_OWNER,
@@ -114,7 +106,6 @@ mod win {
     const POLL: Duration = Duration::from_millis(500);
     /// Smaller windows are splash screens or dialogs.
     const MIN_CLIENT: (i32, i32) = (480, 270);
-    const BUFFERS: i32 = 3;
 
     pub(crate) struct GameFrame {
         pub texture: ID3D11Texture2D,
@@ -124,17 +115,7 @@ mod win {
 
     struct Target {
         hwnd: HWND,
-        pool: Direct3D11CaptureFramePool,
-        session: GraphicsCaptureSession,
-        size: SizeInt32,
-        cursor_on: bool,
-    }
-
-    impl Drop for Target {
-        fn drop(&mut self) {
-            let _ = self.session.Close();
-            let _ = self.pool.Close();
-        }
+        stream: Stream,
     }
 
     pub(crate) struct GameCapture {
@@ -148,10 +129,8 @@ mod win {
 
     impl GameCapture {
         pub fn new(device: &ID3D11Device, capture_cursor: bool) -> windows::core::Result<Self> {
-            let dxgi: IDXGIDevice = device.cast()?;
-            let device = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
             Ok(Self {
-                device,
+                device: winrt_device(device)?,
                 capture_cursor,
                 target: None,
                 last_poll: None,
@@ -177,10 +156,7 @@ mod win {
             let front = unsafe { GetForegroundWindow() };
             if let Some(t) = self.target.as_mut() {
                 // The pointer belongs in the clip only while the game is in front
-                let want = self.capture_cursor && t.hwnd == front;
-                if want != t.cursor_on && t.session.SetIsCursorCaptureEnabled(want).is_ok() {
-                    t.cursor_on = want;
-                }
+                t.stream.show_cursor(self.capture_cursor && t.hwnd == front);
                 if t.hwnd == front {
                     return false;
                 }
@@ -231,62 +207,16 @@ mod win {
         }
 
         fn open(&self, hwnd: HWND) -> windows::core::Result<Target> {
-            let interop =
-                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd)? };
-            let size = item.Size()?;
-            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &self.device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                BUFFERS,
-                size,
-            )?;
-            let session = pool.CreateCaptureSession(&item)?;
-            // Older Windows versions lack these options and keep their defaults
-            let _ = session.SetIsBorderRequired(false);
-            let _ = session.SetIsCursorCaptureEnabled(self.capture_cursor);
-            // Without this, recent Windows versions deliver at most 60 images per second
-            let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
-            session.StartCapture()?;
-            Ok(Target {
-                hwnd,
-                pool,
-                session,
-                size,
-                cursor_on: self.capture_cursor,
-            })
+            let item: GraphicsCaptureItem = unsafe { item_factory()?.CreateForWindow(hwnd)? };
+            let stream = Stream::start(&self.device, &item, self.capture_cursor)?;
+            Ok(Target { hwnd, stream })
         }
 
         /// Newest picture of the game, or `None` when nothing was drawn since the last call.
         pub fn next_frame(&mut self) -> Option<GameFrame> {
             let t = self.target.as_mut()?;
-            let mut newest = None;
-            while let Ok(frame) = t.pool.TryGetNextFrame() {
-                newest = Some(frame);
-            }
-            let frame = newest?;
-            let size = frame.ContentSize().ok()?;
-            if size != t.size {
-                // The window was resized: this picture may be cut, the next one will not be
-                drop(frame);
-                if size.Width > 0
-                    && size.Height > 0
-                    && t.pool
-                        .Recreate(
-                            &self.device,
-                            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                            BUFFERS,
-                            size,
-                        )
-                        .is_ok()
-                {
-                    t.size = size;
-                }
-                return None;
-            }
-            let access: IDirect3DDxgiInterfaceAccess = frame.Surface().ok()?.cast().ok()?;
-            let texture: ID3D11Texture2D = unsafe { access.GetInterface().ok()? };
-            let area = client_area(t.hwnd, size)?;
+            let texture = t.stream.next(&self.device)?;
+            let area = client_area(t.hwnd, t.stream.size())?;
             Some(GameFrame { texture, area })
         }
     }

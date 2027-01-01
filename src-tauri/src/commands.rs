@@ -758,6 +758,7 @@ fn save_settings_blocking(app: &AppHandle, settings: AppSettings) -> Result<AppS
         || guard.mic_device_id != clean.mic_device_id
         || guard.capture_cursor != clean.capture_cursor
         || guard.capture_source != clean.capture_source
+        || guard.capture_monitor != clean.capture_monitor
         || guard.replay_buffer_secs != clean.replay_buffer_secs;
     let previous = std::mem::replace(&mut *guard, clean.clone());
     drop(guard);
@@ -1228,50 +1229,20 @@ fn finish_recording(
 ) -> Result<(), String> {
     let _finishing = FinishingGuard::new();
     let pending_id = next_pending_clip_id();
-    let _ = app.emit(
-        "clip-saving",
-        ClipSavingPayload {
-            id: pending_id.clone(),
-            label: "Saving recording...".to_string(),
-        },
-    );
-    match prepared.finish() {
-        Ok(res) => {
-            let path_str = res.output_path.to_string_lossy().to_string();
-            let clip_folder = PathBuf::from(&settings.clip_folder);
-            let clip_info = seed_clip_info_fast(
-                &res.output_path,
-                &clip_folder,
-                res.duration_secs,
-                settings.width,
-                settings.height,
-                settings.fps as f64,
-                res.audio_track_labels,
-            );
-            *state.latest_clip_path.lock().unwrap() = Some(path_str.clone());
-            let _ = app.emit(
-                "clip-saved",
-                ClipSavedPayload {
-                    id: pending_id,
-                    path: path_str,
-                    clip: clip_info,
-                },
-            );
-            spawn_prewarm_clip_cache_with_event(app.clone(), res.output_path, clip_folder);
-        }
-        Err(e) => {
-            let err = e.to_string();
-            let _ = app.emit(
-                "clip-save-failed",
-                ClipSaveFailedPayload {
-                    id: pending_id,
-                    error: err.clone(),
-                },
-            );
-            return Err(err);
-        }
+    emit_clip_saving(app, &pending_id, "Saving recording...");
+    let mut results = prepared.finish().into_iter();
+    let main = match results.next() {
+        Some(result) => publish_finished(app, settings, pending_id, result),
+        None => Ok(String::new()),
+    };
+    if let Ok(path) = &main {
+        *state.latest_clip_path.lock().unwrap() = Some(path.clone());
     }
-    Ok(())
+    // Recordings of the other monitors
+    for result in results {
+        let _ = publish_finished(app, settings, next_pending_clip_id(), result);
+    }
+    main.map(|_| ())
 }
 
 #[tauri::command]
@@ -1290,6 +1261,81 @@ pub async fn save_instant_clip(app: AppHandle) -> Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Saves the clips of the other monitors while the main one is written.
+fn save_extra_clips(
+    app: &AppHandle,
+    settings: &AppSettings,
+    clips: Vec<crate::capture::PreparedInstantClip>,
+) {
+    for clip in clips {
+        let pending_id = next_pending_clip_id();
+        emit_clip_saving(app, &pending_id, "Saving clip...");
+        let guard = FinishingGuard::new();
+        let (app, settings) = (app.clone(), settings.clone());
+        std::thread::spawn(move || {
+            let _guard = guard;
+            let size = clip.size;
+            let result = clip.finish().map(|res| (res, size));
+            let _ = publish_finished(&app, &settings, pending_id, result);
+        });
+    }
+}
+
+fn emit_clip_saving(app: &AppHandle, id: &str, label: &str) {
+    let _ = app.emit(
+        "clip-saving",
+        ClipSavingPayload {
+            id: id.to_string(),
+            label: label.to_string(),
+        },
+    );
+}
+
+/// Tells the window that a clip is ready or why it failed. Returns its path.
+fn publish_finished(
+    app: &AppHandle,
+    settings: &AppSettings,
+    pending_id: String,
+    result: Result<crate::capture::FinishedRecording, crate::capture::CaptureError>,
+) -> Result<String, String> {
+    match result {
+        Ok((res, (width, height))) => {
+            let path_str = res.output_path.to_string_lossy().to_string();
+            let clip_folder = PathBuf::from(&settings.clip_folder);
+            let clip = seed_clip_info_fast(
+                &res.output_path,
+                &clip_folder,
+                res.duration_secs,
+                width,
+                height,
+                settings.fps as f64,
+                res.audio_track_labels,
+            );
+            let _ = app.emit(
+                "clip-saved",
+                ClipSavedPayload {
+                    id: pending_id,
+                    path: path_str.clone(),
+                    clip,
+                },
+            );
+            spawn_prewarm_clip_cache_with_event(app.clone(), res.output_path, clip_folder);
+            Ok(path_str)
+        }
+        Err(e) => {
+            let error = e.to_string();
+            let _ = app.emit(
+                "clip-save-failed",
+                ClipSaveFailedPayload {
+                    id: pending_id,
+                    error: error.clone(),
+                },
+            );
+            Err(error)
+        }
+    }
 }
 
 pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, String> {
@@ -1311,12 +1357,16 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
                 },
             );
         }
-        (is_active, cap.prepare_instant_clip(&settings))
+        (is_active, cap.prepare_instant_clips(&settings))
     };
     finish_interrupted_recording_in_background(app, state, settings.clone());
 
     let prepared = match prepared {
-        Ok(p) => p,
+        Ok(mut clips) => {
+            let extra = clips.split_off(1);
+            save_extra_clips(app, &settings, extra);
+            clips.remove(0)
+        }
         Err(e) => {
             let err = if is_active {
                 e.to_string()
@@ -1333,6 +1383,9 @@ pub fn trigger_save_clip(app: &AppHandle, state: &AppState) -> Result<String, St
             return Err(err);
         }
     };
+
+    let mut settings = settings;
+    (settings.width, settings.height) = prepared.size;
 
     // Publish the reserved ClipInfo immediately (<1 ms from RAM snapshot, before any HDD write)
     // so pressing "Open clip to Editor" opens a live reserved editor with exact duration and audio tracks.
@@ -2133,6 +2186,12 @@ pub fn reveal_clip_in_explorer(state: State<'_, AppState>, path: String) -> Resu
         _ => validate_clip_path(&path, &clip_folder, true)?,
     };
     reveal_in_explorer(&p).map_err(|e| e.to_string())
+}
+
+/// Monitors that can be recorded, the main one first.
+#[tauri::command]
+pub fn list_monitors() -> Vec<crate::capture::monitors::Monitor> {
+    crate::capture::monitors::list()
 }
 
 #[tauri::command]

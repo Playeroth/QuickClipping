@@ -3,8 +3,10 @@ import {
   changeCaptureFormat,
   estimateBufferMb,
   formatClipLength,
+  estimateVideoLoad,
   formatRam,
   recommendedBitrateKbps,
+  recordedMonitors,
 } from "./captureQuality";
 
 const base = {
@@ -17,6 +19,21 @@ const base = {
 };
 
 describe("capture quality", () => {
+  it("counts the monitors being recorded", () => {
+    const main = { id: "A", number: 1, x: 0, y: 0, width: 1920, height: 1080 };
+    const wide = { id: "B", number: 2, x: 1920, y: 0, width: 3440, height: 1440 };
+    const pick = (captureSource: "game" | "monitor" | "allSeparate", captureMonitor: string | null) =>
+      recordedMonitors({ captureSource, captureMonitor }, [main, wide]).map((m) => m.id);
+    expect(pick("game", "B")).toEqual([]);
+    expect(pick("monitor", null)).toEqual(["A"]);
+    expect(pick("monitor", "B")).toEqual(["B"]);
+    expect(pick("monitor", "unplugged")).toEqual([]);
+    expect(pick("allSeparate", null)).toEqual(["A", "B"]);
+    expect(estimateVideoLoad([])).toBe(1);
+    expect(estimateVideoLoad([main, main])).toBe(2);
+    expect(estimateVideoLoad([wide])).toBeGreaterThan(1.2);
+  });
+
   it("matches the app default and grows with fps, size and quality", () => {
     expect(recommendedBitrateKbps(base)).toBe(10_000);
     expect(recommendedBitrateKbps({ ...base, fps: 120 })).toBe(16_000);

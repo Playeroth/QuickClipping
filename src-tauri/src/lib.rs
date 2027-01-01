@@ -436,6 +436,7 @@ pub fn run() {
             commands::restore_clip_file,
             commands::reveal_clip_in_explorer,
             commands::list_audio_devices,
+            commands::list_monitors,
         ])
         .run(tauri::generate_context!())
         .expect("error while running QuickClipping");
