@@ -23,6 +23,7 @@ import {
   sourceToVisualTime,
   visualToSourceTime,
 } from "../state/editorReducer";
+import { resolveEditorShortcut } from "../state/editorShortcuts";
 import { useBackHotkey } from "../hooks/useBackHotkey";
 import { useMultiTrackPlayer } from "../hooks/useMultiTrackPlayer";
 import { useRegionDrag } from "../hooks/useRegionDrag";
@@ -383,6 +384,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     clips: state.clips,
     selectedIndex: state.selectedIndex,
   };
+  const dragKind = dragState?.kind ?? null;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -392,68 +394,29 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         const inputType = (target as HTMLInputElement).type?.toLowerCase();
         if (inputType !== "range" || e.code !== "Space") return;
       }
-      if (dragState !== null) return;
       const { currentTime: curTime, clips: curClips, selectedIndex: curSel } = latestKeyStateRef.current;
+      const outcome = resolveEditorShortcut(e, {
+        dragKind,
+        currentTime: curTime,
+        clips: curClips,
+        selectedIndex: curSel,
+        allowBlankTarget: allowBlankTargetRef.current,
+      });
+      if (!outcome) return;
 
-      if (e.code === "Space") {
-        e.preventDefault();
+      e.preventDefault();
+      if (outcome.kind === "togglePlay") {
         togglePlay();
-      } else if (e.key.toLowerCase() === "w" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        allowBlankTargetRef.current = false;
-        dispatch({ type: "SPLIT_AT", time: curTime });
-      } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        allowBlankTargetRef.current = false;
-        dispatch({ type: "DELETE_ALL_BLANKS" });
-      } else if (e.key.toLowerCase() === "q" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        const clipIdx = curClips.findIndex(
-          (c) =>
-            curTime >= c.start &&
-            curTime <= c.end &&
-            (c.kind === "clip" || allowBlankTargetRef.current)
-        );
-        if (clipIdx >= 0) {
-          dispatch({ type: "TRIM_CLIP_START", index: clipIdx, value: curTime });
-        }
-      } else if (e.key.toLowerCase() === "e" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        const clipIdx = curClips.findIndex(
-          (c) =>
-            curTime >= c.start &&
-            curTime <= c.end &&
-            (c.kind === "clip" || allowBlankTargetRef.current)
-        );
-        if (clipIdx >= 0) {
-          dispatch({ type: "TRIM_CLIP_END", index: clipIdx, value: curTime });
-        }
-      } else if (e.key.toLowerCase() === "z" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        dispatch({ type: "UNDO" });
-      } else if (
-        (e.key === "Delete" ||
-          e.key === "Backspace" ||
-          (e.key.toLowerCase() === "d" && !e.ctrlKey && !e.metaKey && !e.altKey)) &&
-        curSel !== null
-      ) {
-        const idx = curSel;
-        const targetClip = curClips[idx];
-        const canDeleteTarget =
-          targetClip &&
-          (targetClip.kind === "blank" || curClips.filter((c) => c.kind === "clip").length > 1);
-        if (canDeleteTarget) {
-          e.preventDefault();
-          autoSelectActiveRef.current = true;
-          allowBlankTargetRef.current = false;
-          dispatch({ type: "DELETE_CLIP", index: idx });
-        }
+      } else if (outcome.kind === "dispatch") {
+        if (outcome.enableAutoSelect) autoSelectActiveRef.current = true;
+        if (outcome.resetAllowBlankTarget) allowBlankTargetRef.current = false;
+        dispatch(outcome.action);
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [togglePlay, dragState]);
+  }, [togglePlay, dragKind]);
 
   const ripple = useMemo(() => buildRippleLayout(state.clips), [state.clips]);
   const totalDur = Math.max(0.1, state.totalDuration);
