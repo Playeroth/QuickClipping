@@ -19,13 +19,13 @@ import {
   createInitialEditorState,
   editorReducer,
   findPlayheadTargetIndex,
-  findTrimTargetIndex,
   getKeptDuration,
   getPlayableBounds,
   getTrimBounds,
   sourceToVisualTime,
   visualToSourceTime,
 } from "../state/editorReducer";
+import { resolveEditorShortcut } from "../state/editorShortcuts";
 import { isTextEntry, useBackHotkey } from "../hooks/useBackHotkey";
 import { useMultiTrackPlayer } from "../hooks/useMultiTrackPlayer";
 import { useRegionDrag } from "../hooks/useRegionDrag";
@@ -482,6 +482,7 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
     deleteClip: () => {},
     restoreDeleted: () => {},
   });
+  const dragKind = dragState?.kind ?? null;
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isTextEntry(e.target)) return;
@@ -495,8 +496,35 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         api.cancelExport();
         return;
       }
-      if (dragState !== null || exporting) return;
+      if (exporting) return;
       const { currentTime: curTime, clips: curClips, selectedIndex: curSel } = latestKeyStateRef.current;
+      const runTimelineShortcut = () => {
+        const outcome = resolveEditorShortcut(e, {
+          dragKind,
+          currentTime: curTime,
+          clips: curClips,
+          selectedIndex: curSel,
+          allowBlankTarget: allowBlankTargetRef.current,
+        });
+        if (!outcome) return;
+        e.preventDefault();
+        if (outcome.kind === "togglePlay") {
+          togglePlay();
+        } else if (outcome.kind === "dispatch") {
+          if (outcome.action.type === "UNDO" && !latestKeyStateRef.current.canUndo) {
+            if (!e.repeat) keyActionsRef.current.restoreDeleted();
+            return;
+          }
+          if (outcome.enableAutoSelect) autoSelectActiveRef.current = true;
+          if (outcome.resetAllowBlankTarget) allowBlankTargetRef.current = false;
+          dispatch(outcome.action);
+        }
+      };
+      // While the playhead is held only the timeline shortcuts work
+      if (dragKind !== null) {
+        if (!(e.key === "Delete" && e.shiftKey)) runTimelineShortcut();
+        return;
+      }
       const actions = keyActionsRef.current;
       const key = e.key.toLowerCase();
       const ctrl = e.ctrlKey || e.metaKey;
@@ -523,9 +551,6 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
       } else if (plain && (e.key === "Home" || e.key === "End") && inputType !== "range") {
         e.preventDefault();
         seekTo(e.key === "Home" ? 0 : Number.MAX_SAFE_INTEGER);
-      } else if (e.code === "Space") {
-        e.preventDefault();
-        togglePlay();
       } else if (isArrow && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         const step = e.shiftKey ? 1 / Math.max(1, clip.fps) : 1;
@@ -535,63 +560,14 @@ export const QuickEditor: React.FC<QuickEditorProps> = ({
         seekTo(
           visualToSourceTime(Math.max(0, Math.min(layout.totalVisualDuration, visual)), layout)
         );
-      } else if (e.key.toLowerCase() === "w" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        allowBlankTargetRef.current = false;
-        dispatch({ type: "SPLIT_AT", time: curTime });
-      } else if (e.key.toLowerCase() === "s" && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        e.preventDefault();
-        allowBlankTargetRef.current = false;
-        dispatch({ type: "DELETE_ALL_BLANKS" });
-      } else if (plain && (key === "q" || key === "i")) {
-        e.preventDefault();
-        const clipIdx = findTrimTargetIndex(
-          curClips,
-          curTime,
-          "start",
-          allowBlankTargetRef.current
-        );
-        if (clipIdx >= 0) {
-          dispatch({ type: "TRIM_CLIP_START", index: clipIdx, value: curTime });
-        }
-      } else if (plain && (key === "e" || key === "o")) {
-        e.preventDefault();
-        const clipIdx = findTrimTargetIndex(
-          curClips,
-          curTime,
-          "end",
-          allowBlankTargetRef.current
-        );
-        if (clipIdx >= 0) {
-          dispatch({ type: "TRIM_CLIP_END", index: clipIdx, value: curTime });
-        }
-      } else if (e.key.toLowerCase() === "z" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        if (latestKeyStateRef.current.canUndo) dispatch({ type: "UNDO" });
-        else if (!e.repeat) actions.restoreDeleted();
-      } else if (
-        (e.key === "Delete" ||
-          e.key === "Backspace" ||
-          (e.key.toLowerCase() === "d" && !e.ctrlKey && !e.metaKey && !e.altKey)) &&
-        curSel !== null
-      ) {
-        const idx = curSel;
-        const targetClip = curClips[idx];
-        const canDeleteTarget =
-          targetClip &&
-          (targetClip.kind === "blank" || curClips.filter((c) => c.kind === "clip").length > 1);
-        if (canDeleteTarget) {
-          e.preventDefault();
-          autoSelectActiveRef.current = true;
-          allowBlankTargetRef.current = false;
-          dispatch({ type: "DELETE_CLIP", index: idx });
-        }
+      } else {
+        runTimelineShortcut();
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [togglePlay, dragState, exporting, seekTo, clip.fps]);
+  }, [togglePlay, dragKind, exporting, seekTo, clip.fps]);
 
   const ripple = useMemo(() => buildRippleLayout(state.clips), [state.clips]);
   const totalDur = Math.max(0.1, state.totalDuration);
