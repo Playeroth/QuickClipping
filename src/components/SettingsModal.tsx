@@ -5,10 +5,9 @@ import { FolderOpen, Save, X } from "lucide-react";
 import { api, type AppSettings, type AudioDeviceInfo, type VideoQuality } from "../types/ipc";
 import {
   changeCaptureFormat,
-  estimateBuffer,
+  estimateBufferMb,
   formatClipLength,
   formatRam,
-  MIN_VIDEO_BUFFER_CAP_MB,
   VIDEO_QUALITIES,
 } from "../utils/captureQuality";
 import { useBackHotkey } from "../hooks/useBackHotkey";
@@ -112,11 +111,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     allowEscape: true,
   });
 
-  const [videoCapMb, setVideoCapMb] = useState(MIN_VIDEO_BUFFER_CAP_MB);
+  const [totalRamMb, setTotalRamMb] = useState(0);
   useEffect(() => {
-    api.getMaxVideoBufferMb().then(setVideoCapMb).catch(() => {});
+    api.getTotalRamMb().then(setTotalRamMb).catch(() => {});
   }, []);
-  const buffer = estimateBuffer(draft, videoCapMb);
+  const bufferMb = estimateBufferMb(draft);
+  const isHeavy = totalRamMb > 0 && bufferMb > totalRamMb / 2;
 
   const renderHotkeyRecorder = (field: HotkeyField, label: string) => {
     const val = draft[field];
@@ -254,11 +254,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onChange={(e) => setDraft({ ...draft, replayBufferSecs: Number(e.target.value) })}
                 className={cx("w-full", ui.input.range)}
               />
-              <p className="text-[11px] leading-snug text-zinc-400">
+              <p
+                className={cx(
+                  "text-[11px] leading-snug",
+                  isHeavy ? "text-amber-300" : "text-zinc-400"
+                )}
+              >
                 Save Clip keeps the last {formatClipLength(draft.replayBufferSecs)}. Uses up to{" "}
-                {formatRam(buffer.maxMb)} of RAM.
-                {buffer.mayShorten &&
-                  " At this quality, clips of intense scenes can be shorter than chosen."}
+                {formatRam(bufferMb)} of RAM.
+                {isHeavy && " That is over half of this PC's memory and can slow down games."}
               </p>
             </div>
 

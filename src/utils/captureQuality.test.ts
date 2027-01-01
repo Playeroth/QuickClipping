@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   changeCaptureFormat,
-  estimateBuffer,
+  estimateBufferMb,
   formatClipLength,
   formatRam,
   recommendedBitrateKbps,
@@ -33,11 +33,9 @@ describe("capture quality", () => {
     expect(changeCaptureFormat(typed, { videoQuality: "high" }).bitrateKbps).toBe(20_000);
   });
 
-  it("estimates buffer memory and flags the limit", () => {
-    expect(estimateBuffer(base, 1610)).toEqual({ maxMb: 245, mayShorten: false });
-    const long = { ...base, bitrateKbps: 32_000, replayBufferSecs: 900 };
-    expect(estimateBuffer(long, 1610)).toEqual({ maxMb: 1956, mayShorten: true });
-    expect(estimateBuffer(long, 8000)).toEqual({ maxMb: 3946, mayShorten: false });
+  it("estimates buffer memory", () => {
+    expect(estimateBufferMb(base)).toBe(245);
+    expect(estimateBufferMb({ ...base, bitrateKbps: 32_000, replayBufferSecs: 900 })).toBe(3946);
     expect([245, 3946].map(formatRam)).toEqual(["245 MB", "3.9 GB"]);
   });
 

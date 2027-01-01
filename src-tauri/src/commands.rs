@@ -483,10 +483,10 @@ pub fn get_app_notice(state: State<'_, AppState>) -> Option<String> {
     state.app_notice.lock().unwrap().clone()
 }
 
-/// Cap of the video replay buffer on this PC, in decimal MB.
+/// Memory installed in this PC, in decimal MB (0 when unknown).
 #[tauri::command]
-pub fn get_max_video_buffer_mb() -> f64 {
-    crate::capture::max_video_buffer_bytes() as f64 / 1_000_000.0
+pub fn get_total_ram_mb() -> f64 {
+    crate::capture::total_ram_bytes() as f64 / 1_000_000.0
 }
 
 #[tauri::command]

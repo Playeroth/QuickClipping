@@ -262,20 +262,15 @@ pub struct CaptureStatus {
     pub no_video_signal: bool,
 }
 
-const MIN_VIDEO_BUFFER_CAP: u64 = 1_536 * 1024 * 1024;
-const MAX_VIDEO_BUFFER_CAP: u64 = 8 * 1024 * 1024 * 1024;
-
-/// Most RAM the video replay buffer may use: a quarter of the PC's memory, from 1.5 to 8 GB.
-pub fn max_video_buffer_bytes() -> usize {
-    video_buffer_cap(total_ram_bytes()) as usize
+/// Byte budget that always fits the chosen clip length: the bitrate ceiling plus 35% headroom.
+/// There is no fixed cap, which would silently shorten clips; Settings warns about heavy choices.
+fn video_buffer_budget(settings: &AppSettings) -> usize {
+    let bytes = (settings.bitrate_kbps as u64 + 512) * 1000 / 8 * settings.replay_buffer_secs as u64;
+    ((bytes as f64 * 1.35) as usize).max(32 * 1024 * 1024)
 }
 
-fn video_buffer_cap(total_ram: u64) -> u64 {
-    (total_ram / 4).clamp(MIN_VIDEO_BUFFER_CAP, MAX_VIDEO_BUFFER_CAP)
-}
-
-/// 0 when Windows does not answer, which selects the smallest cap.
-fn total_ram_bytes() -> u64 {
+/// Memory installed in the PC, or 0 when Windows does not answer.
+pub fn total_ram_bytes() -> u64 {
     #[cfg(windows)]
     {
         use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -714,10 +709,7 @@ impl CaptureEngine {
         Self::validate_transition(self.state, CaptureState::Buffering)?;
         *self.last_error.lock().unwrap() = None;
 
-        // Budget RAM generously for bitrate * buffer_secs * 1.35, within what this PC can spare
-        let est_bytes = ((settings.bitrate_kbps as u64 + 512) * 1000 / 8)
-            * (settings.replay_buffer_secs as u64);
-        let max_bytes = ((est_bytes as f64 * 1.35) as usize).clamp(32 * 1024 * 1024, max_video_buffer_bytes());
+        let max_bytes = video_buffer_budget(settings);
 
         {
             let mut rb = self.ring_buffer.lock().unwrap();
@@ -1791,12 +1783,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_video_buffer_cap_follows_installed_ram() {
-        const GB: u64 = 1024 * 1024 * 1024;
-        assert_eq!(video_buffer_cap(0), MIN_VIDEO_BUFFER_CAP);
-        assert_eq!(video_buffer_cap(16 * GB), 4 * GB);
-        assert_eq!(video_buffer_cap(128 * GB), MAX_VIDEO_BUFFER_CAP);
-        assert!(total_ram_bytes() > GB);
+    fn test_video_buffer_budget_never_shortens_the_clip() {
+        let settings = AppSettings {
+            bitrate_kbps: 100_000,
+            replay_buffer_secs: 900,
+            ..Default::default()
+        };
+        let full_clip_bytes = 100_000usize * 1000 / 8 * 900;
+        assert!(video_buffer_budget(&settings) > full_clip_bytes);
+        assert!(total_ram_bytes() > 0);
     }
 
     #[test]

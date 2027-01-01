@@ -7,8 +7,6 @@ export const VIDEO_QUALITIES: { value: VideoQuality; label: string; bitrateFacto
   { value: "veryHigh", label: "Very high (largest files)", bitrateFactor: 3.5 },
 ];
 
-/** Smallest video buffer cap the backend uses; the real one depends on the PC's memory. */
-export const MIN_VIDEO_BUFFER_CAP_MB = 1610;
 /** Audio is kept uncompressed: 48 kHz stereo for the game and the microphone. */
 const AUDIO_KBPS = 2 * 1536;
 
@@ -42,17 +40,9 @@ export function changeCaptureFormat<T extends CaptureFormat>(
   return next;
 }
 
-/** Worst-case RAM of the replay buffer, and whether the video cap could shorten a clip. */
-export function estimateBuffer(
-  format: CaptureFormat,
-  videoCapMb: number
-): { maxMb: number; mayShorten: boolean } {
-  const toMb = (kbps: number) => (kbps * format.replayBufferSecs) / 8 / 1000;
-  const videoMb = toMb(format.bitrateKbps);
-  return {
-    maxMb: Math.round(Math.min(videoMb, videoCapMb) + toMb(AUDIO_KBPS)),
-    mayShorten: videoMb > videoCapMb,
-  };
+/** Worst-case RAM of the replay buffer in MB. */
+export function estimateBufferMb(format: CaptureFormat): number {
+  return Math.round(((format.bitrateKbps + AUDIO_KBPS) * format.replayBufferSecs) / 8 / 1000);
 }
 
 export function formatRam(mb: number): string {
